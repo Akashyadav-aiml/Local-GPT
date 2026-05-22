@@ -14,6 +14,9 @@ import {
   Download,
   Smile,
   Search,
+  Film,
+  Music,
+  Play,
 } from "lucide-react";
 import type { Chat, Message } from "@/lib/types";
 import { postJSON, postForm, mediaUrl, lazyMediaUrl } from "@/lib/api";
@@ -679,44 +682,59 @@ function MediaSlot({
   const [loaded, setLoaded] = useState(false);
 
   if (m.type === "text") return null;
-  if (m.type !== "image" && m.type !== "document") {
-    return (
-      <div className="flex items-center gap-2 rounded-md p-2 mb-1 text-[12.5px] bg-wa-panel">
-        <FileText size={16} className="text-wa-text-muted" />
-        <span className="text-wa-text-muted italic">Unsupported media type</span>
-      </div>
-    );
-  }
 
   const hasCached = !!m.mediaUrl && m.mediaDownloaded !== false;
   if (hasCached) return <CachedMedia m={m} me={me} />;
 
+  // Not cached on disk yet (older / TTL-expired media). Defer the on-demand
+  // byte fetch behind a tap — mirrors the prior image behavior, now for every
+  // viewable/playable type — then render the inline player from the lazy URL.
   const lazy = lazyMediaUrl(sessionId, m.chatId, m.id);
   const dl = lazyMediaUrl(sessionId, m.chatId, m.id, true);
+  if (loaded) return <InlineMedia m={m} src={lazy} />;
 
-  if (loaded && m.type === "image") {
-    return <ImageMedia src={lazy} />;
-  }
+  const playable =
+    m.type === "image" || m.type === "video" || m.type === "audio" || m.type === "sticker";
+  const isPlay = m.type === "video" || m.type === "audio";
+  const Icon =
+    m.type === "image" || m.type === "sticker"
+      ? ImageIcon
+      : m.type === "video"
+        ? Film
+        : m.type === "audio"
+          ? Music
+          : FileText;
+  const label =
+    m.filename ||
+    (m.type === "image"
+      ? "Photo"
+      : m.type === "video"
+        ? "Video"
+        : m.type === "audio"
+          ? "Audio"
+          : m.type === "sticker"
+            ? "Sticker"
+            : "Document");
 
   return (
     <div className="flex items-center gap-2.5 rounded-md p-2 mb-1 bg-wa-panel">
-      {m.type === "image" ? (
-        <ImageIcon size={18} className="text-wa-text shrink-0" />
-      ) : (
-        <FileText size={18} className="text-wa-text shrink-0" />
-      )}
-      <span className="text-[13px] truncate max-w-[180px] text-wa-text">
-        {m.filename || (m.type === "image" ? "Photo" : "Document")}
-      </span>
+      <Icon size={18} className="text-wa-text shrink-0" />
+      <span className="text-[13px] truncate max-w-[180px] text-wa-text">{label}</span>
       <div className="ml-auto flex gap-1">
-        {m.type === "image" && (
+        {playable && (
           <button
             onClick={() => setLoaded(true)}
-            className="text-[11.5px] font-medium px-2.5 py-1 rounded bg-wa-out text-wa-text hover:opacity-90 transition-opacity"
-            title="open"
+            className="text-[11.5px] font-medium px-2.5 py-1 rounded bg-wa-out text-wa-text hover:opacity-90 transition-opacity inline-flex items-center gap-1"
+            title={isPlay ? "play" : "open"}
             type="button"
           >
-            Open
+            {isPlay ? (
+              <>
+                <Play size={12} /> Play
+              </>
+            ) : (
+              "Open"
+            )}
           </button>
         )}
         <a
@@ -731,6 +749,56 @@ function MediaSlot({
   );
 }
 
+// Renders a downloaded/served media URL inline by type. Shared by CachedMedia
+// (disk-cached `/media/...` URL) and the tap-to-load lazy path so the per-type
+// markup lives in exactly one place.
+function InlineMedia({ m, src }: { m: Message; src: string }) {
+  if (m.type === "image") return <ImageMedia src={src} />;
+  if (m.type === "sticker") {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img
+        src={src}
+        alt="sticker"
+        loading="lazy"
+        className="mb-1 h-32 w-32 object-contain"
+      />
+    );
+  }
+  if (m.type === "video") {
+    return (
+      <video
+        src={src}
+        controls
+        preload="metadata"
+        playsInline
+        className="rounded-md mb-1 max-h-80 max-w-full bg-black"
+      />
+    );
+  }
+  if (m.type === "audio") {
+    return (
+      <audio src={src} controls preload="metadata" className="mb-1 w-60 max-w-full" />
+    );
+  }
+  // document + any unknown type → clean downloadable file card (never a raw
+  // "Unsupported media type" label).
+  return (
+    <a
+      href={src}
+      target="_blank"
+      rel="noreferrer"
+      className="flex items-center gap-2.5 rounded-md p-2 mb-1 bg-wa-panel hover:bg-wa-header transition-colors"
+    >
+      <FileText size={18} className="text-wa-text shrink-0" />
+      <span className="text-[13px] truncate max-w-[200px] text-wa-text">
+        {m.filename || (m.type === "document" ? "Document" : "Attachment")}
+      </span>
+      <Download size={14} className="ml-auto text-wa-text-muted" />
+    </a>
+  );
+}
+
 function ImageMedia({ src }: { src: string }) {
   return (
     // eslint-disable-next-line @next/next/no-img-element
@@ -738,29 +806,15 @@ function ImageMedia({ src }: { src: string }) {
       src={src}
       alt=""
       loading="lazy"
+      onClick={() => {
+        if (src) window.open(src, "_blank", "noopener,noreferrer");
+      }}
       className="rounded-md mb-1 max-h-80 max-w-full object-cover cursor-pointer"
     />
   );
 }
 
 function CachedMedia({ m, me }: { m: Message; me: boolean }) {
-  const src = mediaUrl(m.mediaUrl);
-  if (m.type === "image") return <ImageMedia src={src} />;
-  if (m.type === "document") {
-    return (
-      <a
-        href={src}
-        target="_blank"
-        rel="noreferrer"
-        className="flex items-center gap-2.5 rounded-md p-2 mb-1 bg-wa-panel hover:bg-wa-header transition-colors"
-      >
-        <FileText size={18} className="text-wa-text shrink-0" />
-        <span className="text-[13px] truncate max-w-[200px] text-wa-text">
-          {m.filename || "Document"}
-        </span>
-        <Download size={14} className="ml-auto text-wa-text-muted" />
-      </a>
-    );
-  }
-  return null;
+  void me;
+  return <InlineMedia m={m} src={mediaUrl(m.mediaUrl)} />;
 }
