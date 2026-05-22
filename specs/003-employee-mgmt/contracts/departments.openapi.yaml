@@ -1,0 +1,165 @@
+openapi: 3.1.0
+info:
+  title: Departments API
+  version: 0.1.0
+  description: |
+    Department lookup + admin CRUD. Session cookie required on all endpoints;
+    CSRF header required on writes. Both come from feature 001 Portal Auth + RBAC.
+servers:
+  - url: /api
+
+paths:
+  /departments:
+    get:
+      summary: List departments
+      parameters:
+        - in: query
+          name: include_archived
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: list
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Department' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+
+    post:
+      summary: Admin create department
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80 }
+      responses:
+        '201':
+          description: created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Department' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: duplicate name (case-insensitive)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /departments/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: integer }
+    patch:
+      summary: Admin rename department
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80 }
+      responses:
+        '200':
+          description: renamed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Department' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: duplicate name
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /departments/{id}/archive:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: integer }
+    post:
+      summary: Admin archive department (refused if any non-terminated employee references it)
+      security: [{ session: [], csrf: [] }]
+      responses:
+        '200':
+          description: archived
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Department' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: at least one active assignee — reassign first
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: portal_session
+    csrf:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+
+  schemas:
+    Department:
+      type: object
+      required: [id, name, archived, created_at]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        archived: { type: boolean }
+        created_at: { type: integer }
+        archived_at: { type: integer, nullable: true }
+        active_employee_count: { type: integer, description: convenience for admin UI }
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        code: { type: string }
+        field: { type: string }
+
+  responses:
+    Unauthenticated:
+      description: no valid session
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: role denied — audit row of type `role.denied` is emitted
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationError:
+      description: bad input
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

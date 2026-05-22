@@ -1,0 +1,120 @@
+"use client";
+import { useEffect, useState, createContext, useContext } from "react";
+import { useRouter, usePathname } from "next/navigation";
+import { me, SessionUser } from "@/lib/auth";
+import { disconnectSocket } from "@/lib/socket";
+import { RealtimeProvider } from "@/lib/realtime";
+import { CompanySessionProvider } from "@/lib/company-session";
+import { NotificationProvider } from "@/lib/notification-context";
+
+type Ctx = {
+  user: SessionUser | null;
+  reload: () => Promise<void>;
+};
+
+const AuthCtx = createContext<Ctx>({ user: null, reload: async () => {} });
+
+export function useAuth() {
+  return useContext(AuthCtx);
+}
+
+const PUBLIC_PATHS = new Set(["/login", "/forgot-password"]);
+
+// Dev/demo bypass. Mirrors backend DISABLE_AUTH. When set, never redirect to
+// /login and fall back to a hardcoded admin if /me happens to fail.
+const DISABLE_AUTH = process.env.NEXT_PUBLIC_DISABLE_AUTH === "1";
+
+const DEMO_USER: SessionUser = {
+  id: 0,
+  username: "demo",
+  role: "admin",
+  displayName: "demo",
+  photoUrl: null,
+  hasEmployeeProfile: false,
+  employeeId: null,
+  mustChangePassword: false,
+  permissions: [
+    "employees.read","employees.write","employees.archive",
+    "users.manage","users.role","users.reset_password",
+    "departments.manage","audit.read","audit.export",
+    "sessions.read_all","sessions.revoke_any","broadcast.send",
+    "whatsapp.disconnect","chats.read_all","chats.send","chats.reassign",
+    "presence.read_all","profile.self",
+  ],
+} as unknown as SessionUser;
+
+export default function AuthGate({ children }: { children: React.ReactNode }) {
+  const router = useRouter();
+  const path = usePathname();
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [ready, setReady] = useState(false);
+
+  async function reload() {
+    try {
+      const r = await me();
+      setUser(r.user);
+    } catch (e: any) {
+      if (DISABLE_AUTH) {
+        setUser(DEMO_USER);
+      } else {
+        setUser(null);
+        if (typeof window !== "undefined" && e?.status === 401 && !PUBLIC_PATHS.has(window.location.pathname)) {
+          const back = window.location.pathname + window.location.search;
+          window.location.replace("/login?reason=session_expired&next=" + encodeURIComponent(back));
+          return;
+        }
+      }
+    } finally {
+      setReady(true);
+    }
+  }
+
+  useEffect(() => {
+    reload();
+  }, []);
+
+  // Disconnect on sign-out. Connection lifecycle for the signed-in case is
+  // owned by RealtimeProvider — it connects/reconnects, tracks state, and
+  // makes the socket available via context. Keeping disconnect here makes
+  // sign-out idempotent regardless of which page the user was on.
+  useEffect(() => {
+    if (!user) {
+      disconnectSocket();
+    }
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!ready) return;
+    if (DISABLE_AUTH) {
+      if (path === "/login") router.replace("/employees");
+      return;
+    }
+    if (!user && !PUBLIC_PATHS.has(path || "")) {
+      router.replace("/login");
+    } else if (user && path === "/login") {
+      router.replace("/employees");
+    }
+  }, [ready, user, path, router]);
+
+  if (!ready) {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center bg-bg-base text-text-tertiary text-sm">
+        Loading…
+      </div>
+    );
+  }
+
+  if (!DISABLE_AUTH && !user && !PUBLIC_PATHS.has(path || "")) {
+    return null;
+  }
+
+  return (
+    <AuthCtx.Provider value={{ user, reload }}>
+      <RealtimeProvider enabled={!!user}>
+        <CompanySessionProvider enabled={!!user}>
+          <NotificationProvider>{children}</NotificationProvider>
+        </CompanySessionProvider>
+      </RealtimeProvider>
+    </AuthCtx.Provider>
+  );
+}

@@ -1,0 +1,451 @@
+"use client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import clsx from "clsx";
+import {
+  Search,
+  MessageSquare,
+  ArrowLeft,
+  Lock,
+  Phone,
+  Wifi,
+} from "lucide-react";
+import { postJSON } from "@/lib/api";
+import QRLogin from "./QRLogin";
+import ChatList from "./ChatList";
+import ChatPanel from "./ChatPanel";
+import ChatHeaderMenu from "./ChatHeaderMenu";
+import { useAuth } from "./AuthGate";
+import { useChats } from "@/lib/hooks/useChats";
+import { useSyncState } from "@/lib/hooks/useSyncState";
+import { useConnectionState, useRealtime } from "@/lib/realtime";
+import { useCompanySession } from "@/lib/company-session";
+import { useNotification } from "@/lib/notification-context";
+import { chatInitials } from "@/lib/sender";
+import Avatar from "./Avatar";
+import ContactInfoPanel from "./ContactInfoPanel";
+
+function prettyName(name: string) {
+  if (!name) return "";
+  if (!name.includes("@")) return name;
+  const local = name.split("@")[0];
+  if (/^\d+$/.test(local)) return "+" + local;
+  return local;
+}
+
+/**
+ * Shared company-inbox UI. Renders inline as a full-page CRM panel: chat list
+ * on the left, active conversation on the right. Mounted by /whatsapp route
+ * (`app/whatsapp/page.tsx`) inside the portal shell — no floating window, no
+ * minimize/maximize/close chrome.
+ *
+ * One paired WhatsApp account for the whole org. Admins see + scan the QR;
+ * everyone else gets either the live chat list (if paired) or a "waiting for
+ * admin" splash (if not).
+ */
+export default function WhatsAppWidget() {
+  const { user } = useAuth();
+  const connection = useConnectionState();
+  const rt = useRealtime();
+  const { state: company, connect, refreshQR } = useCompanySession();
+  const isAdmin = user?.role === "admin";
+
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
+  // Contact-info side drawer. Opens on chat-header click. Closes on
+  // chat switch so the drawer never displays a stale identity.
+  const [contactInfoOpen, setContactInfoOpen] = useState(false);
+  useEffect(() => {
+    setContactInfoOpen(false);
+  }, [activeChatId]);
+
+  // Kick the backend to start Baileys when an admin lands on the inbox page
+  // and the company session isn't connected yet. Idempotent — backend ignores
+  // repeat /connect calls on a live session.
+  useEffect(() => {
+    if (!isAdmin) return;
+    if (company.connected) return;
+    if (!company.paired || !company.qr) {
+      connect().catch(() => {});
+    }
+  }, [isAdmin, company.connected, company.paired, company.qr, connect]);
+
+  const sessionId = company.sessionId || "company";
+  const ready = company.connected;
+
+  const { chats, refetch } = useChats({
+    sessionId,
+    enabled: !!user && ready,
+  });
+  const sync = useSyncState(sessionId);
+  const showInitialSync =
+    ready &&
+    chats.length === 0 &&
+    (sync.active || (!sync.completedAt && !sync.isLatest));
+
+  useEffect(() => {
+    setActiveChatId(null);
+    setFilter("");
+  }, [sessionId]);
+
+  // Mirror the locally-selected chat into the notification provider so the
+  // sound suppresses correctly when the user is actively reading the same
+  // conversation. Clears on unmount so background tabs don't permanently
+  // pin an old active id.
+  const { setActiveChatId: setNotifyActiveChat } = useNotification();
+  useEffect(() => {
+    setNotifyActiveChat(activeChatId);
+    return () => setNotifyActiveChat(null);
+  }, [activeChatId, setNotifyActiveChat]);
+
+  // Lazy avatar refresh on chat-open.
+  //
+  // Server-side scheduleAvatarFetch already short-circuits on the 24h
+  // freshness window + in-flight dedupe, so spamming this endpoint is
+  // cheap. We still add a local 30s per-chat throttle so rapid-tap
+  // navigation doesn't generate a POST flood across the network.
+  //
+  // Fire-and-forget — never blocks chat rendering. The bubble shows
+  // whatever avatarUrl is currently in chat state; the next chats-list
+  // broadcast (or a refetch) picks up the fresh URL once the background
+  // fetch lands.
+  const avatarThrottleRef = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    if (!activeChatId) return;
+    // Skip non-WA JIDs — @lid, @broadcast, @newsletter — the backend
+    // route would respond ok:true with scheduled:false anyway, no point
+    // sending the request.
+    if (
+      !activeChatId.endsWith("@g.us") &&
+      !activeChatId.endsWith("@s.whatsapp.net")
+    ) {
+      return;
+    }
+    const throttle = avatarThrottleRef.current;
+    const now = Date.now();
+    const last = throttle.get(activeChatId) || 0;
+    if (now - last < 30_000) return; // 30s per-chat debounce
+    throttle.set(activeChatId, now);
+    postJSON(
+      `/api/wa/company/chats/${encodeURIComponent(activeChatId)}/avatar/refresh`,
+      {}
+    ).catch(() => {
+      // Endpoint is best-effort. 401/403/503 etc. don't degrade the chat
+      // panel — the cached avatar (if any) keeps rendering.
+    });
+  }, [activeChatId]);
+
+  const visible = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return chats;
+    return chats.filter((c) => (c.name || c.id).toLowerCase().includes(q));
+  }, [chats, filter]);
+
+  const activeChat = chats.find((c) => c.id === activeChatId) || null;
+
+  if (!user) return null;
+
+  // Disconnect company WhatsApp now lives in the global Topbar's user
+  // dropdown (admin-only). InboxHeader no longer needs an onDisconnect
+  // handler.
+
+  // Mode selection
+  const pairing = !ready;
+
+  return (
+    <div className="h-full w-full flex bg-wa-panel text-wa-text">
+      {pairing ? (
+          <PairingView
+            isAdmin={isAdmin}
+            company={company}
+            onRefresh={refreshQR}
+          />
+        ) : (
+          <>
+            {/*
+              Two-pane on md+, single-pane stack on mobile. On <md, the list is
+              hidden while a chat is open (panel takes full width) and the panel
+              is hidden when no chat is selected (list takes full width). The
+              ArrowLeft back button below clears activeChatId, restoring the
+              list view. Desktop layout is identical to before.
+            */}
+            {/* Chat list panel.
+                Desktop: fixed 320px column (spec). shrink-0 keeps it from
+                being compressed when the chat thread's content tries to
+                expand its own width. Mobile: takes the full remaining
+                width when no chat is open, collapses entirely when one is
+                so the thread fills the viewport. */}
+            <div
+              className={clsx(
+                "flex-col min-h-0 border-r border-wa-divider",
+                activeChat
+                  ? "hidden md:flex md:w-[320px] md:shrink-0"
+                  : "flex flex-1"
+              )}
+            >
+              <InboxHeader company={company} />
+              <div className="flex-1 flex flex-col min-h-0 bg-wa-panel">
+                <div className="px-3 py-2 bg-wa-panel border-b border-wa-divider">
+                  <div className="flex items-center bg-wa-header rounded-lg px-3">
+                    <Search size={16} className="text-wa-text-muted" />
+                    <input
+                      value={filter}
+                      onChange={(e) => setFilter(e.target.value)}
+                      placeholder="Search or start new chat"
+                      className="bg-transparent flex-1 px-3 py-2 text-[14px] outline-none text-wa-text placeholder:text-wa-text-muted"
+                      aria-label="search chats"
+                    />
+                  </div>
+                </div>
+                {connection !== "connected" && (
+                  <ConnectionBanner
+                    state={connection}
+                    onRetry={() => {
+                      // Force socket reconnect — on `connect` event, useChats
+                      // + useMessages both refetch via useOnReconnect, so the
+                      // active thread catches up alongside the sidebar.
+                      const s = rt?.socket;
+                      if (s && !s.connected) s.connect();
+                      refetch();
+                    }}
+                  />
+                )}
+                {sync.active && (
+                  <SyncBanner
+                    chatsTotal={sync.chatsTotal}
+                    messagesTotal={sync.messagesTotal}
+                  />
+                )}
+                {showInitialSync ? (
+                  <SyncingEmpty />
+                ) : (
+                  <ChatList
+                    chats={visible}
+                    activeId={activeChatId}
+                    onSelect={setActiveChatId}
+                  />
+                )}
+              </div>
+            </div>
+
+            <div
+              className={clsx(
+                "flex-1 min-w-0 flex-col min-h-0",
+                activeChat ? "flex" : "hidden md:flex"
+              )}
+            >
+              {activeChat ? (
+                <>
+                  <div className="h-[60px] px-2 sm:px-3 flex items-center gap-2 bg-wa-header border-b border-wa-divider sticky top-0 z-10">
+                    <button
+                      onClick={() => setActiveChatId(null)}
+                      className="min-w-11 min-h-11 inline-flex items-center justify-center rounded-full text-wa-text-muted hover:bg-wa-hover hover:text-wa-text transition-colors"
+                      title="back"
+                      aria-label="back to chat list"
+                    >
+                      <ArrowLeft size={20} />
+                    </button>
+                    {/* Identity cluster — clicking the avatar OR the name
+                        opens the Contact Info side drawer. WhatsApp-Web
+                        parity: chat header is the discoverable trigger
+                        for the panel. */}
+                    <button
+                      type="button"
+                      onClick={() => setContactInfoOpen(true)}
+                      className="flex items-center gap-2 flex-1 min-w-0 text-left rounded-md hover:bg-wa-hover transition-colors"
+                      aria-label="Open contact info"
+                    >
+                      <Avatar
+                        src={activeChat.avatarUrl}
+                        alt={activeChat.name || activeChat.id}
+                        initials={chatInitials(prettyName(activeChat.name || activeChat.id))}
+                        isGroup={activeChat.isGroup}
+                        size={36}
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="font-semibold text-[15px] text-wa-text truncate">
+                          {prettyName(activeChat.name || activeChat.id)}
+                        </div>
+                        {activeChat.isGroup && (
+                          <div className="text-[12px] text-wa-text-muted truncate">
+                            group
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                    <ChatHeaderMenu chat={activeChat} />
+                  </div>
+                  <ChatPanel sessionId={sessionId} chat={activeChat} embedded />
+                </>
+              ) : (
+                <EmptyChatState />
+              )}
+            </div>
+          </>
+        )}
+      <ContactInfoPanel
+        chatId={activeChatId}
+        open={contactInfoOpen && !!activeChat}
+        onClose={() => setContactInfoOpen(false)}
+      />
+    </div>
+  );
+}
+
+function PairingView({
+  isAdmin,
+  company,
+  onRefresh,
+}: {
+  isAdmin: boolean;
+  company: ReturnType<typeof useCompanySession>["state"];
+  onRefresh: () => Promise<void>;
+}) {
+  // Admin: full QR pairing experience.
+  // Non-admin: read-only "waiting for admin" splash — no QR ever rendered.
+  if (isAdmin) {
+    return (
+      <div className="flex-1 flex flex-col min-h-0">
+        <QRLogin sessionId={company.sessionId || "company"} onReady={() => { /* status flips */ }} />
+      </div>
+    );
+  }
+  return (
+    <div className="flex-1 flex items-center justify-center bg-wa-panel px-8">
+      <div className="max-w-sm text-center">
+        <div className="w-16 h-16 mx-auto rounded-full bg-wa-header flex items-center justify-center mb-4">
+          <Phone size={26} className="text-wa-text-muted" />
+        </div>
+        <h2 className="text-[16px] font-semibold text-wa-text tracking-tight mb-2">
+          Company WhatsApp not connected
+        </h2>
+        <p className="text-[13px] text-wa-text-muted leading-relaxed">
+          An admin needs to scan the pairing QR before this inbox comes
+          online. Once they do, all team members will see chats here in
+          real time — no action needed on your side.
+        </p>
+        <div className="mt-6 flex items-center justify-center gap-1.5 text-[12px] text-wa-text-muted">
+          <Lock size={11} />
+          <span>You'll never need to pair your own WhatsApp.</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function InboxHeader({
+  company,
+}: {
+  company: ReturnType<typeof useCompanySession>["state"];
+}) {
+  // Re-sync + Recover live in the global Topbar center cluster.
+  // Disconnect WhatsApp lives in the Topbar user dropdown (admin only).
+  // InboxHeader is now a pure identity strip: Wifi icon + label +
+  // phone + send-permission flag.
+
+  return (
+    <div className="bg-wa-header border-b border-wa-divider px-3 py-2 flex items-center gap-2">
+      <div className="w-8 h-8 rounded-full bg-wa-out text-wa-text flex items-center justify-center text-[11px] font-semibold">
+        <Wifi size={14} />
+      </div>
+      <div className="flex-1 min-w-0">
+        {/* Primary line: the connected device's WhatsApp profile name.
+            Falls back to the user-customizable `label` (e.g. "Company
+            WhatsApp") when the profile name hasn't landed yet — e.g.
+            old paired sessions that pre-date the device_name capture. */}
+        <div className="text-[13px] font-medium text-wa-text truncate">
+          {company.deviceName || company.label || "Company WhatsApp"}
+        </div>
+        <div className="text-[11px] text-wa-text-muted truncate">
+          {company.phoneNumber
+            ? `+${String(company.phoneNumber).split(":")[0]}`
+            : "connected"}
+          {" · "}
+          {company.canSend ? "you can send" : "view-only"}
+        </div>
+      </div>
+      {/*
+        Re-sync + Recover live in the global Topbar.
+        Disconnect WhatsApp lives in the Topbar user-dropdown (admin
+        only). The inbox-header strip is now purely identity-focused.
+      */}
+    </div>
+  );
+}
+
+function SyncBanner({
+  chatsTotal,
+  messagesTotal,
+}: {
+  chatsTotal: number;
+  messagesTotal: number;
+}) {
+  return (
+    <div className="px-3 py-2 bg-wa-header border-b border-wa-divider flex items-center gap-2 text-[12px]">
+      <span className="relative inline-flex h-2 w-2 shrink-0">
+        <span className="absolute inset-0 rounded-full bg-status-online opacity-60 animate-ping" />
+        <span className="relative rounded-full h-2 w-2 bg-status-online" />
+      </span>
+      <span className="text-wa-text-muted">
+        Syncing from phone… <span className="text-wa-text tabular-nums">{chatsTotal}</span> chats ·{" "}
+        <span className="text-wa-text tabular-nums">{messagesTotal}</span> messages
+      </span>
+    </div>
+  );
+}
+
+function SyncingEmpty() {
+  return (
+    <div className="flex-1 flex flex-col items-center justify-center bg-wa-panel px-6 text-center">
+      <div className="w-16 h-16 rounded-full bg-wa-header flex items-center justify-center mb-4">
+        <MessageSquare size={28} className="text-wa-text-muted animate-pulse" strokeWidth={1.5} />
+      </div>
+      <h3 className="text-[14px] font-semibold text-wa-text tracking-tight mb-1">
+        Syncing chats from phone…
+      </h3>
+      <p className="text-[12px] text-wa-text-muted max-w-[260px] leading-relaxed">
+        WhatsApp is streaming chat history. A few seconds is typical.
+      </p>
+    </div>
+  );
+}
+
+function ConnectionBanner({
+  state,
+  onRetry,
+}: {
+  state: "connecting" | "disconnected" | "connected";
+  onRetry: () => void;
+}) {
+  if (state === "connected") return null;
+  return (
+    <div className="px-3 py-1.5 bg-wa-header text-[12px] text-wa-text-muted flex items-center justify-between border-b border-wa-divider">
+      <span>{state === "connecting" ? "Reconnecting…" : "Offline — updates paused"}</span>
+      <button
+        onClick={onRetry}
+        className="text-wa-text hover:underline text-[12px]"
+        type="button"
+      >
+        Retry
+      </button>
+    </div>
+  );
+}
+
+function EmptyChatState() {
+  return (
+    <div className="flex-1 flex flex-col items-center justify-center bg-wa-panel border-t-[3px] border-wa-out px-8 text-center">
+      <div className="w-32 h-32 rounded-full bg-wa-header flex items-center justify-center mb-6">
+        <MessageSquare size={56} className="text-wa-text-muted" strokeWidth={1.2} />
+      </div>
+      <h2 className="text-2xl font-semibold text-wa-text tracking-tight mb-2">WhatsApp Web</h2>
+      <p className="text-[14px] text-wa-text-muted max-w-md leading-relaxed">
+        Select a chat from the list to start messaging. Send images and
+        documents to your customers in realtime.
+      </p>
+      <div className="mt-10 flex items-center gap-1.5 text-[12px] text-wa-text-muted">
+        <Lock size={11} />
+        <span>Your personal messages are end-to-end encrypted</span>
+      </div>
+    </div>
+  );
+}

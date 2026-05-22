@@ -1,0 +1,251 @@
+# 4XBO Portal
+
+Internal operations portal with a **shared company WhatsApp inbox** (Baileys), employee directory, RBAC, audit log, real-time presence, and admin activity tracking.
+
+> Detailed product spec, architecture, governance, and feature inventory live in [`project.md`](./project.md). Production deployment config is intentionally not included in this repo yet. This README is the quick-start.
+
+---
+
+## Stack
+
+| Layer | Tech |
+|---|---|
+| Frontend | Next.js 14 (App Router), React 18, TypeScript, Tailwind |
+| Backend | Node 20+, Express 4, Socket.IO, Baileys 6.7 (`@whiskeysockets/baileys`) |
+| Database | PostgreSQL 14+ (UTF8 recommended — see notes below) |
+| Realtime | Socket.IO rooms (`user:*`, `role:admin`, `wa:<sessionId>`) |
+| Auth | bcrypt + server-side pepper, httpOnly cookies, CSRF double-submit |
+
+---
+
+## Quick start (Windows / dev)
+
+```bash
+git clone <your-repo-url>
+cd <repo-folder>
+
+# install root + backend + frontend deps
+npm run install:all
+
+# env: backend
+cp backend/.env.example backend/.env
+# edit DATABASE_URL, AUTH_PEPPER (32+ chars), BOOTSTRAP_ADMIN_*
+
+# env: frontend
+cp frontend/.env.example frontend/.env.local
+# BACKEND_URL=http://localhost:4000
+
+# create the database (UTF8 from template0)
+psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0;"
+
+# run both servers
+npm run dev
+```
+
+Or on Windows, double-click `start.bat` — auto-seeds env files, pings Postgres, opens browser.
+
+Backend → `http://localhost:4000`
+Frontend → `http://localhost:3000`
+
+---
+
+## Demo / dev shortcuts
+
+The dev environment supports a no-login bypass for demos. **Refuses to engage in production.**
+
+```ini
+# backend/.env
+DISABLE_AUTH=1     # skip cookie/CSRF checks; impersonate first admin row
+
+# frontend/.env.local
+NEXT_PUBLIC_DISABLE_AUTH=1   # skip /login redirect; fallback to admin
+```
+
+Both are gated on `NODE_ENV !== "production"` so any future prod deploy ignores them.
+
+To restore login: remove the two flags + restart.
+
+---
+
+## Repo layout
+
+```
+.
+├── backend/                Node + Express + Socket.IO + Baileys
+│   ├── server.js           HTTP + WebSocket entry
+│   ├── db.js               Postgres pool + chats/messages helpers
+│   ├── src/
+│   │   ├── auth/           bcrypt, sessions, lockout, audit, bootstrap
+│   │   ├── routes/         auth, users
+│   │   ├── hr/             employees, departments, activity, photos
+│   │   ├── presence/       online/offline tracking
+│   │   ├── middleware/     requireAuth, requireCsrf, requireRole,
+│   │   │                   rateLimit, securityHeaders
+│   │   ├── whatsapp/       sessionManager (Baileys lifecycle),
+│   │   │                   company-routes (shared inbox),
+│   │   │                   db (whatsapp_sessions, wa_sync_logs, contacts)
+│   │   └── util/           logger, httpError, clientIp
+│   ├── auth/<sessionId>/   Baileys multi-file auth (gitignored)
+│   ├── media/              Cached inbound media (gitignored)
+│   └── uploads/            Multer temp + employee avatars (gitignored)
+│
+├── frontend/               Next.js 14 (App Router) + Tailwind
+│   ├── app/                Routed pages
+│   ├── components/         AuthGate, WhatsAppWidget, ChatList, ChatPanel,
+│   │                       QRLogin, shell (Sidebar, Topbar, AppShell)
+│   └── lib/                api, auth, socket, realtime,
+│                           company-session, hooks/useChats, hooks/useMessages
+│
+├── design-system/whatsapp-operations-portal/MASTER.md   # tokens (constitution-bound)
+├── specs/                  Per-feature SDD (001-portal-auth, 003-employee-mgmt,
+│                           004-multi-session-portal, 005-shared-company-inbox)
+├── .specify/memory/constitution.md   # binding rules (v1.1.0)
+│
+├── start.bat               Windows dev launcher (env seed, port check, browser open)
+├── scripts/fix-postgres.ps1  Admin: reset postgres pw + create app DB
+└── project.md              Full product + architecture doc
+```
+
+---
+
+## WhatsApp integration (Baileys)
+
+Hardened against the readme best practices. Highlights:
+
+| Concern | Implementation |
+|---|---|
+| Auth keys | wrapped with `makeCacheableSignalKeyStore` — cuts repeat disk reads |
+| Group metadata | `NodeCache` (5min TTL), refreshed on `groups.update` + `group-participants.update` |
+| Message retry / poll decrypt | `getMessage` callback backed by `getMessageRaw(sessionId, jid, id)` |
+| History window | `browser: Browsers.macOS("WA Demo Portal")` + `syncFullHistory: true` |
+| Calls | `sock.rejectCall` on every `offer` (Baileys can't relay) |
+| Reconnect | exponential backoff 2s → 60s with jitter |
+| Identity-change | on `connection.open`, if `sock.user.id` ≠ stored phone → `purgeSessionData` before persisting new number |
+| Notifications | `markOnlineOnConnect: false` so phone keeps receiving pushes |
+
+### Manual history sync
+
+`POST /api/wa/company/sync` (admin/operator) walks the top N chats by recency and calls `sock.fetchMessageHistory(perChat, oldest.key, oldest.ts)` for each. Results land via `messaging-history.set`; duplicates are dropped by the `(session_id, chat_id, id)` PK. Idempotent against concurrent runs (409). Auto-fires once 12s after pair completes.
+
+A persistent `wa_sync_logs` table records every run (`trigger`, `started_at`, `chats_added`, `messages_added`, `contacts_added`, `status`).
+
+UI: Refresh icon in the WhatsApp panel header.
+
+### Inbox filter
+
+Only `@s.whatsapp.net` (1-on-1) and `@g.us` (groups) are persisted as chats. `@lid` (anonymous group-participant aliases) and `@bot` are dropped at every ingest point (`chats.upsert`, `messaging-history.set`, `_normalize`, `_applySavedContacts`). LID → name mappings still land in the `contacts` table so participant display works inside groups.
+
+---
+
+## Key endpoints
+
+### Auth
+```
+POST   /api/auth/login            { username, password, mode?: 'admin'|'employee' }
+POST   /api/auth/logout
+GET    /api/auth/me
+POST   /api/auth/change-password
+POST   /api/auth/recover-password { username, recoverySecret, newPassword }
+GET    /api/auth/recover-info
+```
+
+### Shared WhatsApp inbox
+```
+GET    /api/wa/company                       session status
+POST   /api/wa/company/connect               admin: start Baileys
+POST   /api/wa/company/refresh-qr            admin: rotate QR
+POST   /api/wa/company/disconnect            admin: tear down
+GET    /api/wa/company/chats                 chat list
+GET    /api/wa/company/messages/:chatId      paginated (limit, before)
+POST   /api/wa/company/send/text             admin/operator
+POST   /api/wa/company/send/media            admin/operator
+POST   /api/wa/company/history/:chatId       admin/operator: walk back one page in one chat
+POST   /api/wa/company/sync                  admin/operator: walk back N chats
+GET    /api/wa/company/sync/logs             recent sync runs
+GET    /api/wa/company/media/:chatId/:msgId  lazy media fetch
+```
+
+### Employees / departments
+```
+GET    /api/employees           list
+GET    /api/employees/me
+PATCH  /api/employees/me
+POST   /api/employees/me/photo
+GET    /api/employees/:id
+POST   /api/employees           admin
+PATCH  /api/employees/:id       admin
+POST   /api/employees/:id/archive  admin
+GET    /api/departments
+POST   /api/departments         admin
+PATCH  /api/departments/:id     admin
+POST   /api/departments/:id/archive  admin
+```
+
+---
+
+## Database
+
+Auto-created on boot (`initSchema()`, `initAuthSchema()`, `initWhatsAppSessionSchema()` etc.) — no migrations to run.
+
+Tables: `auth_users`, `auth_sessions`, `auth_login_attempts`, `audit_log`, `hr_employees`, `hr_departments`, `hr_activity_log`, `user_presence`, `user_presence_log`, `whatsapp_sessions`, `wa_sync_logs`, `contacts`, `chats`, `messages`.
+
+### Encoding note
+
+Postgres on Windows often defaults to **WIN1252** which cannot store emoji / Hindi / Chinese codepoints. Symptom on insert: `character with byte sequence 0xf0 0x9f 0x98 0xad has no equivalent in encoding "WIN1252"` — the entire batch fails.
+
+The app contains a **temporary `safeText` workaround** (`backend/db.js`) that strips codepoints > U+00FF before insert. ASCII / Latin1 content survives. Long-term fix: rebuild the DB as UTF8 (drop + create from `template0`), then the `safeText` calls become no-ops.
+
+```bash
+psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE='C' LC_CTYPE='C';"
+```
+
+`scripts/fix-postgres.ps1` automates a password reset + DB creation if you've forgotten your postgres password (must be run as Windows admin).
+
+---
+
+## Real-time
+
+Socket.IO rooms:
+
+| Room | Joined by | Receives |
+|---|---|---|
+| `user:<userId>` | every connected client | personal events (presence echoes) |
+| `role:admin` | admin role | QR codes, admin broadcasts |
+| `wa:<sessionId>` | every authed client | `status`, `ready`, `qr`, `reset`, `chats`, `chat:update`, `message`, `message-update`, `sync:start`, `sync:progress`, `sync:complete` |
+
+The frontend's `RealtimeProvider` + `CompanySessionProvider` own the socket lifecycle and surface state via React context (`useConnectionState`, `useCompanySession`, `useChats`, `useMessages`, `useSyncState`).
+
+---
+
+## Scripts
+
+| Command | What |
+|---|---|
+| `npm run install:all` | root + backend + frontend |
+| `npm run dev` | concurrently runs `dev:backend` + `dev:frontend` |
+| `npm run dev:backend` | `node --watch server.js` |
+| `npm run dev:frontend` | `next dev` |
+| `start.bat` | Windows launcher: seeds env, pings PG, opens browser when frontend ready |
+| `scripts/fix-postgres.ps1` | Admin helper: reset postgres pw via `pg_hba` trust flip; backs up + restores |
+
+---
+
+## Production
+
+Deployment config (Render / Vercel / CI workflows) is intentionally absent from this branch. To bring it back, add `render.yaml` + a `DEPLOY.md` walk-through and re-enable any deploy automation.
+
+Boot validation in `backend/src/auth/config.js` still refuses to start when `NODE_ENV=production` and any of `AUTH_PEPPER`, `DATABASE_URL`, or `FRONTEND_ORIGIN` is missing — or when `SKIP_DB=1` is set (auth requires Postgres). Same-origin proxy via `frontend/next.config.js` rewrites is wired and works in dev too.
+
+---
+
+## Governance
+
+`.specify/memory/constitution.md` is binding (v1.1.0). Any change touching auth, RBAC, audit, secrets, or design tokens requires amending the constitution. Design tokens live in `design-system/whatsapp-operations-portal/MASTER.md` and are mirrored in `frontend/app/globals.css` + `frontend/tailwind.config.js` — no hardcoded hex in components.
+
+---
+
+## License
+
+Private — internal 4XBO operations portal. Baileys is MIT-licensed and **not affiliated with WhatsApp / Meta** — see [WhiskeySockets/Baileys](https://github.com/WhiskeySockets/Baileys) for the disclaimer.
+
+

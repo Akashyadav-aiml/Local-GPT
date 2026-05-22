@@ -1,0 +1,352 @@
+"use client";
+import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useAuth } from "@/components/AuthGate";
+import { getJSON } from "@/lib/api";
+import type { Employee, EmployeePage, Department } from "@/lib/types";
+import { Search, Plus, MessageSquare, UserX } from "lucide-react";
+import {
+  listPresence,
+  PresenceRow,
+  PresenceStatus,
+  PresenceBroadcast,
+} from "@/lib/presence";
+import { getSocket } from "@/lib/socket";
+import { SkeletonRow } from "@/components/ui/Skeleton";
+import { EmptyState } from "@/components/ui/EmptyState";
+
+const STATUS_LABEL: Record<string, string> = {
+  active: "Active",
+  on_leave: "On leave",
+  terminated: "Terminated",
+};
+
+const PRESENCE_LABEL: Record<PresenceStatus, string> = {
+  online: "Online",
+  away: "Away",
+  offline: "Offline",
+};
+
+const PRESENCE_DOT: Record<PresenceStatus, string> = {
+  online: "bg-status-online",
+  away: "bg-status-away",
+  offline: "bg-status-offline",
+};
+
+function relativeTime(ms: number | null) {
+  if (!ms) return "—";
+  const diff = Date.now() - ms;
+  const s = Math.floor(diff / 1000);
+  if (s < 60) return "just now";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 7) return `${d}d ago`;
+  return new Date(ms).toLocaleDateString();
+}
+
+export default function EmployeesPage() {
+  const { user } = useAuth();
+  const [data, setData] = useState<EmployeePage | null>(null);
+  const [depts, setDepts] = useState<Department[]>([]);
+  const [presence, setPresence] = useState<Map<number, PresenceRow>>(new Map());
+  const [filter, setFilter] = useState("");
+  const [deptId, setDeptId] = useState<number | "">("");
+  const [showTerminated, setShowTerminated] = useState(false);
+  const [page, setPage] = useState(1);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function reload() {
+    setErr(null);
+    try {
+      const qs = new URLSearchParams();
+      if (filter) qs.set("q", filter);
+      if (deptId !== "") qs.set("department_id", String(deptId));
+      qs.set("page", String(page));
+      qs.set("page_size", "25");
+      if (showTerminated && user?.role === "admin") qs.set("status", "active,on_leave,terminated");
+      const r = await getJSON<EmployeePage>("/api/employees?" + qs.toString());
+      setData(r);
+    } catch (e: any) {
+      setErr(e?.body?.error || e?.message || "load failed");
+    }
+  }
+
+  useEffect(() => {
+    getJSON<Department[]>("/api/departments")
+      .then(setDepts)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    let alive = true;
+    listPresence()
+      .then((rows) => {
+        if (!alive) return;
+        setPresence(new Map(rows.map((r) => [r.user_id, r])));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!user) return;
+    const s = getSocket();
+    const onUpdate = (p: PresenceBroadcast) => {
+      setPresence((cur) => {
+        const next = new Map(cur);
+        const existing = next.get(p.user_id);
+        if (existing) {
+          next.set(p.user_id, {
+            ...existing,
+            status: p.status,
+            since: p.since,
+            last_seen: p.last_seen,
+          });
+        } else {
+          // Unknown user (e.g. new login since list was fetched). Seed minimal row.
+          next.set(p.user_id, {
+            user_id: p.user_id,
+            username: "",
+            role: "viewer",
+            enabled: true,
+            employee_name: null,
+            job_title: null,
+            department_id: null,
+            department_name: null,
+            photo_url: null,
+            status: p.status,
+            since: p.since,
+            last_seen: p.last_seen,
+            updated_at: Date.now(),
+            online_minutes_today: 0,
+            online_minutes_week: 0,
+            last_toggle_status: null,
+            last_toggle_at: null,
+          });
+        }
+        return next;
+      });
+    };
+    s.on("presence:update", onUpdate);
+    return () => {
+      s.off("presence:update", onUpdate);
+    };
+  }, [user?.id]);
+
+  useEffect(() => {
+    const id = setTimeout(reload, 200);
+    return () => clearTimeout(id);
+  }, [filter, deptId, showTerminated, page]);
+
+  const totalPages = useMemo(
+    () => (data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1),
+    [data]
+  );
+
+  return (
+    <div className="max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-8">
+      <div className="flex items-center justify-between mb-6 gap-3 flex-wrap">
+        <div>
+          <h1 className="text-2xl font-semibold text-text-primary tracking-tight">Employees</h1>
+          <p className="text-sm text-text-tertiary mt-1">
+            {data ? `${data.total} ${data.total === 1 ? "person" : "people"}` : "Loading directory"}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Link
+            href="/whatsapp"
+            className="inline-flex items-center gap-1.5 bg-bg-surface border border-border-subtle hover:bg-bg-elevated text-text-secondary hover:text-text-primary font-medium px-3 py-2 rounded-lg text-sm transition-colors"
+          >
+            <MessageSquare size={14} /> Open WhatsApp
+          </Link>
+          {user?.role === "admin" && (
+            <Link
+              href="/employees/new"
+              className="inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm transition-opacity"
+            >
+              <Plus size={14} /> New employee
+            </Link>
+          )}
+        </div>
+      </div>
+
+      <div className="bg-bg-surface rounded-lg border border-border-subtle p-4 mb-4 flex flex-wrap gap-3 items-center">
+        <div className="flex items-center bg-bg-base border border-border-subtle rounded-md px-3 flex-1 min-w-[220px]">
+          <Search size={14} className="text-text-tertiary" />
+          <input
+            value={filter}
+            onChange={(e) => {
+              setPage(1);
+              setFilter(e.target.value);
+            }}
+            placeholder="Search name, email, title"
+            className="bg-transparent flex-1 px-2 py-1.5 text-sm text-text-primary outline-none placeholder:text-text-disabled"
+          />
+        </div>
+        <select
+          value={deptId}
+          onChange={(e) => {
+            setPage(1);
+            setDeptId(e.target.value === "" ? "" : Number(e.target.value));
+          }}
+          className="px-3 py-1.5 border border-border-subtle rounded-md text-sm text-text-secondary bg-bg-base"
+        >
+          <option value="">All departments</option>
+          {depts.map((d) => (
+            <option key={d.id} value={d.id}>
+              {d.name}
+            </option>
+          ))}
+        </select>
+        {user?.role === "admin" && (
+          <label className="flex items-center gap-2 text-sm text-text-secondary">
+            <input
+              type="checkbox"
+              checked={showTerminated}
+              onChange={(e) => {
+                setPage(1);
+                setShowTerminated(e.target.checked);
+              }}
+              className="accent-[var(--text-accent)] w-4 h-4 cursor-pointer"
+            />
+            Show terminated
+          </label>
+        )}
+      </div>
+
+      {err && <div className="text-sm text-text-accent bg-[var(--gold-hover)] border border-border-subtle rounded-md p-3 mb-4">{err}</div>}
+
+      <div className="bg-bg-surface rounded-lg border border-border-subtle overflow-x-auto">
+        <table className="w-full text-sm min-w-[640px]">
+          <thead className="bg-bg-elevated">
+            <tr>
+              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Name</th>
+              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Title</th>
+              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Department</th>
+              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Manager</th>
+              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Status</th>
+              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Presence</th>
+            </tr>
+          </thead>
+          <tbody>
+            {!data && (
+              <>
+                <tr><td colSpan={6}><SkeletonRow cols={6} /></td></tr>
+                <tr><td colSpan={6}><SkeletonRow cols={6} /></td></tr>
+                <tr><td colSpan={6}><SkeletonRow cols={6} /></td></tr>
+                <tr><td colSpan={6}><SkeletonRow cols={6} /></td></tr>
+                <tr><td colSpan={6}><SkeletonRow cols={6} /></td></tr>
+              </>
+            )}
+            {data?.items.map((e) => (
+              <EmployeeRow
+                key={e.id}
+                e={e}
+                presence={presence.get(e.user_id) || null}
+                showPresence
+              />
+            ))}
+          </tbody>
+        </table>
+        {data && data.items.length === 0 && (
+          <div className="p-6">
+            <EmptyState
+              icon={UserX}
+              title="No employees match"
+              description={filter ? "Try clearing the search or changing the department filter." : "Add the first employee to populate the directory."}
+              action={
+                user?.role === "admin" && !filter ? (
+                  <Link
+                    href="/employees/new"
+                    className="inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm transition-opacity"
+                  >
+                    <Plus size={14} /> Add employee
+                  </Link>
+                ) : null
+              }
+            />
+          </div>
+        )}
+      </div>
+
+      {data && (
+        <div className="flex items-center justify-between mt-4 text-sm text-text-tertiary">
+          <div className="tabular-nums">{data.total} total · page {data.page} of {totalPages}</div>
+          <div className="flex gap-2">
+            <button
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={page <= 1}
+              className="px-3 py-1 border border-border-subtle text-text-secondary rounded-md hover:bg-bg-elevated hover:text-text-primary disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-text-secondary transition-colors"
+            >
+              Prev
+            </button>
+            <button
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              disabled={page >= totalPages}
+              className="px-3 py-1 border border-border-subtle text-text-secondary rounded-md hover:bg-bg-elevated hover:text-text-primary disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-text-secondary transition-colors"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EmployeeRow({
+  e,
+  presence,
+  showPresence,
+}: {
+  e: Employee;
+  presence: PresenceRow | null;
+  showPresence: boolean;
+}) {
+  const status: PresenceStatus = presence?.status ?? "offline";
+  return (
+    <tr className="border-t border-border-subtle hover:bg-bg-elevated transition-colors">
+      <td className="px-4 py-2.5">
+        <Link href={`/employees/${e.id}`} className="font-medium text-text-primary hover:text-text-accent transition-colors">
+          {e.name}
+        </Link>
+        <div className="text-xs text-text-tertiary mt-0.5">{e.email}</div>
+      </td>
+      <td className="px-4 py-2.5 text-text-secondary font-medium">{e.job_title || <span className="text-text-disabled">—</span>}</td>
+      <td className="px-4 py-2.5 text-text-secondary font-medium">{e.department_name || <span className="text-text-disabled">—</span>}</td>
+      <td className="px-4 py-2.5 text-text-secondary font-medium">{e.manager_name || <span className="text-text-disabled">—</span>}</td>
+      <td className="px-4 py-2.5">
+        <StatusPill status={e.employment_status} />
+      </td>
+      {showPresence && (
+        <td className="px-4 py-2.5">
+          <div className="flex items-center gap-2 text-xs">
+            <span className={`w-2 h-2 rounded-full ${PRESENCE_DOT[status]}`} />
+            <span className="text-text-secondary font-medium">{PRESENCE_LABEL[status]}</span>
+            <span className="text-text-tertiary">
+              {status === "online" ? "now" : relativeTime(presence?.last_seen ?? null)}
+            </span>
+          </div>
+        </td>
+      )}
+    </tr>
+  );
+}
+
+function StatusPill({ status }: { status: "active" | "on_leave" | "terminated" }) {
+  const cls =
+    status === "active"
+      ? "bg-[var(--gold-hover)] text-text-accent border-border-subtle"
+      : status === "on_leave"
+      ? "bg-bg-elevated text-text-secondary border-border-subtle"
+      : "bg-bg-surface text-text-disabled border-border-subtle";
+  return (
+    <span className={`inline-block text-xs font-medium px-2 py-0.5 rounded-full border ${cls}`}>{STATUS_LABEL[status]}</span>
+  );
+}

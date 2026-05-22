@@ -1,0 +1,212 @@
+"use client";
+import { useEffect, useState } from "react";
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import clsx from "clsx";
+import { motion, AnimatePresence } from "framer-motion";
+import {
+  Users,
+  MessageSquare,
+  User,
+  Activity,
+  Settings,
+  LayoutDashboard,
+  Building2,
+  ShieldCheck,
+  PanelLeftClose,
+  PanelLeftOpen,
+} from "lucide-react";
+
+type NavItem = {
+  href: string;
+  label: string;
+  icon: typeof Users;
+  match?: (path: string) => boolean;
+  adminOnly?: boolean;
+};
+
+// Nav stripped for WhatsApp-only demo. Restore the full nav from git history
+// when the portal is reopened. WhatsApp button below stays.
+const MENU: NavItem[] = [
+  { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
+  { href: "/employees", label: "Employees", icon: Users },
+];
+const NAV: NavItem[] = [];
+const ADMIN_NAV: NavItem[] = [];
+
+const STORAGE_KEY = "portal-sidebar-collapsed";
+
+export function Sidebar({
+  isAdmin,
+  mobileOpen,
+  onMobileClose,
+}: {
+  isAdmin: boolean;
+  mobileOpen: boolean;
+  onMobileClose: () => void;
+}) {
+  const path = usePathname() || "";
+  const [collapsed, setCollapsed] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setCollapsed(window.localStorage.getItem(STORAGE_KEY) === "1");
+  }, []);
+
+  function toggleCollapsed() {
+    const next = !collapsed;
+    setCollapsed(next);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(STORAGE_KEY, next ? "1" : "0");
+    }
+  }
+
+  const items = [
+    ...NAV,
+    ...MENU.filter((it) => !it.adminOnly || isAdmin),
+    ...(isAdmin ? ADMIN_NAV : []),
+  ];
+
+  function isActive(it: NavItem): boolean {
+    if (it.match) return it.match(path);
+    return path === it.href || path.startsWith(it.href + "/");
+  }
+
+  const waActive = path === "/whatsapp" || path.startsWith("/whatsapp/");
+
+  const renderItems = (
+    <>
+      <Link
+        href="/whatsapp"
+        onClick={onMobileClose}
+        title={collapsed ? "WhatsApp" : undefined}
+        aria-label="WhatsApp"
+        className={clsx(
+          "group w-full flex items-center gap-3 px-3 py-2 rounded-lg transition-colors text-sm font-medium",
+          waActive
+            ? "bg-text-accent/10 text-text-accent"
+            : "text-text-secondary hover:bg-bg-elevated hover:text-text-primary",
+        )}
+      >
+        <MessageSquare
+          size={18}
+          strokeWidth={waActive ? 2.2 : 1.8}
+          className="shrink-0"
+        />
+        {!collapsed && <span className="truncate">WhatsApp</span>}
+        {waActive && !collapsed && (
+          <motion.span
+            layoutId="active-pill"
+            className="ml-auto w-1.5 h-1.5 rounded-full bg-text-accent"
+          />
+        )}
+      </Link>
+      {items.map((it) => {
+        const Icon = it.icon;
+        const active = isActive(it);
+        return (
+          <Link
+            key={it.href}
+            href={it.href}
+            onClick={onMobileClose}
+            title={collapsed ? it.label : undefined}
+            aria-label={it.label}
+            className={clsx(
+              "group flex items-center gap-3 px-3 py-2 rounded-lg transition-colors text-sm font-medium",
+              active
+                ? "bg-text-accent/10 text-text-accent"
+                : "text-text-secondary hover:bg-bg-elevated hover:text-text-primary",
+            )}
+          >
+            <Icon size={18} strokeWidth={active ? 2.2 : 1.8} className="shrink-0" />
+            {!collapsed && <span className="truncate">{it.label}</span>}
+            {active && !collapsed && (
+              <motion.span
+                layoutId="active-pill"
+                className="ml-auto w-1.5 h-1.5 rounded-full bg-text-accent"
+              />
+            )}
+          </Link>
+        );
+      })}
+    </>
+  );
+
+  return (
+    <>
+      {/* Desktop sidebar.
+          `relative` is load-bearing — without it, `z-10` has no effect
+          (static-positioned elements ignore z-index) and the sidebar
+          can stack BELOW the chat-list panel on browsers that paint
+          siblings in DOM order regardless of declared z-index. `shrink-0`
+          guarantees the column width is never compressed by the chat
+          list growing into it. */}
+      <aside
+        className={clsx(
+          "hidden md:flex relative z-10 shrink-0 flex-col border-r border-border-subtle bg-bg-surface transition-[width] duration-200",
+          collapsed ? "w-20" : "w-60",
+        )}
+      >
+        <div className="h-14 flex items-center justify-between px-3 border-b border-border-subtle">
+          {!collapsed ? (
+            <div className="flex items-center gap-2 px-2">
+              <div className="w-7 h-7 rounded-md bg-text-accent flex items-center justify-center">
+                <span className="text-bg-base text-xs font-bold">4X</span>
+              </div>
+              <div className="font-semibold text-text-primary text-sm tracking-tight">
+                4XBO Portal
+              </div>
+            </div>
+          ) : (
+            <div className="w-7 h-7 rounded-md bg-text-accent flex items-center justify-center mx-auto">
+              <span className="text-bg-base text-xs font-bold">4X</span>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            className="p-1.5 rounded-md text-text-tertiary hover:bg-bg-elevated hover:text-text-primary transition-colors"
+            aria-label={collapsed ? "expand sidebar" : "collapse sidebar"}
+          >
+            {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+          </button>
+        </div>
+        <nav className="flex-1 px-2 py-4 space-y-1 overflow-y-auto">{renderItems}</nav>
+      </aside>
+
+      {/* Mobile drawer */}
+      <AnimatePresence>
+        {mobileOpen && (
+          <>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.15 }}
+              onClick={onMobileClose}
+              className="md:hidden fixed inset-0 z-40 bg-[var(--scrim)]"
+              aria-hidden
+            />
+            <motion.aside
+              initial={{ x: "-100%" }}
+              animate={{ x: 0 }}
+              exit={{ x: "-100%" }}
+              transition={{ duration: 0.2, ease: "easeOut" }}
+              className="md:hidden fixed inset-y-0 left-0 z-50 w-[260px] bg-bg-surface border-r border-border-subtle flex flex-col"
+            >
+              <div className="h-14 flex items-center gap-2 px-4 border-b border-border-subtle">
+                <div className="w-7 h-7 rounded-md bg-text-accent flex items-center justify-center">
+                  <span className="text-bg-base text-xs font-bold">4X</span>
+                </div>
+                <div className="font-semibold text-text-primary text-sm tracking-tight">
+                  4XBO Portal
+                </div>
+              </div>
+              <nav className="flex-1 px-2 py-4 space-y-1 overflow-y-auto">{renderItems}</nav>
+            </motion.aside>
+          </>
+        )}
+      </AnimatePresence>
+    </>
+  );
+}

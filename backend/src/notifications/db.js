@@ -1,0 +1,128 @@
+// Per-user notification preferences for the shared inbox.
+//
+// Persisted server-side so a sound rule set on one device is honored on
+// every other device the same user is logged in on. Defaults are
+// `soundEnabled=true, volume=80` — a fresh login chimes by default.
+//
+// The (rare) write traffic is one PATCH per settings toggle. Read traffic
+// is one GET per page-load by NotificationProvider; cache it in a
+// process-local Map if that volume ever becomes a concern (today: not).
+
+import { pool } from "../../db.js";
+
+const SKIP_DB = process.env.SKIP_DB === "1";
+
+export async function initNotificationSchema() {
+  if (SKIP_DB) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS notification_settings (
+      user_id           INTEGER PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE,
+      sound_enabled     BOOLEAN NOT NULL DEFAULT TRUE,
+      volume            INTEGER NOT NULL DEFAULT 80,
+      mute_until        BIGINT,
+      quiet_hours_start SMALLINT,
+      quiet_hours_end   SMALLINT,
+      updated_at        BIGINT  NOT NULL
+    );
+  `);
+}
+
+function rowToApi(r) {
+  if (!r) return null;
+  return {
+    soundEnabled: !!r.sound_enabled,
+    volume: Number(r.volume),
+    muteUntil: r.mute_until == null ? null : Number(r.mute_until),
+    quietHoursStart: r.quiet_hours_start == null ? null : Number(r.quiet_hours_start),
+    quietHoursEnd: r.quiet_hours_end == null ? null : Number(r.quiet_hours_end),
+    updatedAt: Number(r.updated_at),
+  };
+}
+
+/**
+ * Insert defaults if missing, return the row. Idempotent — every caller
+ * lands on a usable settings object even on a brand-new user.
+ */
+export async function getOrCreateSettings(userId) {
+  if (SKIP_DB) {
+    return {
+      soundEnabled: true,
+      volume: 80,
+      muteUntil: null,
+      quietHoursStart: null,
+      quietHoursEnd: null,
+      updatedAt: Date.now(),
+    };
+  }
+  const now = Date.now();
+  await pool.query(
+    `INSERT INTO notification_settings (user_id, sound_enabled, volume, updated_at)
+     VALUES ($1, TRUE, 80, $2)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [userId, now]
+  );
+  const { rows } = await pool.query(
+    `SELECT * FROM notification_settings WHERE user_id = $1`,
+    [userId]
+  );
+  return rowToApi(rows[0]);
+}
+
+// API field → column. Anything not in this map is silently ignored so a
+// future client sending unknown fields can't write garbage.
+const FIELD_MAP = {
+  soundEnabled: "sound_enabled",
+  volume: "volume",
+  muteUntil: "mute_until",
+  quietHoursStart: "quiet_hours_start",
+  quietHoursEnd: "quiet_hours_end",
+};
+
+function coerce(api, raw) {
+  if (api === "soundEnabled") return !!raw;
+  if (api === "volume") {
+    const n = Math.round(Number(raw));
+    if (!Number.isFinite(n)) return null;
+    return Math.max(0, Math.min(100, n));
+  }
+  if (api === "muteUntil") {
+    if (raw === null) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  if (api === "quietHoursStart" || api === "quietHoursEnd") {
+    if (raw === null) return null;
+    const n = Math.floor(Number(raw));
+    if (!Number.isFinite(n)) return null;
+    return Math.max(0, Math.min(23, n));
+  }
+  return raw;
+}
+
+/**
+ * Partial update. Caller hands in any subset of API field names; the
+ * stored row is updated in place. Returns the refreshed row.
+ */
+export async function updateSettings(userId, patch) {
+  if (SKIP_DB) return getOrCreateSettings(userId);
+  // Ensure a row exists so the UPDATE below always lands.
+  await getOrCreateSettings(userId);
+
+  const sets = [];
+  const params = [userId];
+  let i = 2;
+  for (const [api, col] of Object.entries(FIELD_MAP)) {
+    if (!(api in (patch || {}))) continue;
+    const value = coerce(api, patch[api]);
+    sets.push(`${col} = $${i++}`);
+    params.push(value);
+  }
+  if (sets.length === 0) return getOrCreateSettings(userId);
+  sets.push(`updated_at = $${i++}`);
+  params.push(Date.now());
+  await pool.query(
+    `UPDATE notification_settings SET ${sets.join(", ")} WHERE user_id = $1`,
+    params
+  );
+  return getOrCreateSettings(userId);
+}

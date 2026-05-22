@@ -1,0 +1,128 @@
+openapi: 3.0.3
+info:
+  title: WhatsApp Portal — Audit Log (admin only)
+  version: 1.0.0
+
+servers:
+  - url: /api
+
+paths:
+  /audit:
+    get:
+      summary: Query the audit log
+      description: |
+        Admin-only. Reading the log itself emits a single `audit.viewed` entry per
+        successful query (so admins viewing the log is itself audited).
+      operationId: queryAudit
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - in: query
+          name: from
+          description: Inclusive lower bound on `ts` (unix ms).
+          schema: { type: integer }
+        - in: query
+          name: to
+          description: Exclusive upper bound on `ts` (unix ms).
+          schema: { type: integer }
+        - in: query
+          name: event_type
+          description: Filter by exact event type. Repeat to OR.
+          schema:
+            type: array
+            items:
+              type: string
+              enum:
+                - login.success
+                - login.failure
+                - login.locked
+                - account.locked
+                - logout
+                - session.revoked
+                - role.denied
+                - csrf.denied
+                - user.created
+                - user.role_changed
+                - user.disabled
+                - user.password_changed
+                - audit.viewed
+                - bootstrap.admin.created
+        - in: query
+          name: actor
+          description: Filter by `actor_username` (case-insensitive exact match).
+          schema: { type: string }
+        - in: query
+          name: target
+          description: Filter by `target_username` (case-insensitive exact match).
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 50
+            maximum: 500
+        - in: query
+          name: cursor
+          description: Opaque cursor returned by the previous page (id of last seen row, base64-encoded).
+          schema: { type: string }
+      responses:
+        '200':
+          description: Page of audit entries ordered by `ts DESC`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries]
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/AuditEntry' }
+                  nextCursor:
+                    type: string
+                    nullable: true
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: portal_session
+
+  schemas:
+    AuditEntry:
+      type: object
+      required: [id, ts, eventType, outcome]
+      properties:
+        id: { type: integer }
+        ts: { type: integer, description: 'unix ms' }
+        eventType: { type: string }
+        actorUsername: { type: string, nullable: true }
+        targetUsername: { type: string, nullable: true }
+        sourceIp: { type: string, nullable: true }
+        outcome:
+          type: string
+          enum: [success, failure]
+        detail:
+          type: object
+          additionalProperties: true
+          nullable: true
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        message: { type: string }
+
+  responses:
+    Unauthorized:
+      description: Missing or invalid session.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: Role does not allow this action.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

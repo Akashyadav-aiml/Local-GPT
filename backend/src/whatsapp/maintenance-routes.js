@@ -1,0 +1,207 @@
+// Shared WhatsApp maintenance controls.
+//
+// Two operations, both open to ANY authenticated portal user (not gated
+// by admin/operator). The legacy admin-gated equivalents live under
+// /api/wa/company/{sync,recover-missing} and stay in place for tooling
+// scripts; these /api/whatsapp/* aliases are the surface the UI toolbar
+// hits so a viewer-role employee can also recover missing messages from
+// their own browser without escalating.
+//
+//   POST /api/whatsapp/resync
+//     → walk the top-N chats by recency, fetch the next page back
+//       from Baileys for each. Idempotent (409 if already running).
+//
+//   POST /api/whatsapp/recover
+//     → wider sweep, ~7 days back, more chats. Same engine.
+//
+// Both emit `history_updated` to wa:<sessionId> on success so connected
+// clients refetch chats + messages without a manual reload.
+//
+// Rate limited per-user. Without this cap, a click-spam from any one
+// employee could fan out a flood of fetchMessageHistory calls to WhatsApp
+// and risk the paired number being flagged.
+
+import express from "express";
+
+import { requireAuth } from "../middleware/requireAuth.js";
+import { requireCsrf } from "../middleware/requireCsrf.js";
+import { rateLimit } from "../middleware/rateLimit.js";
+import { asyncRoute } from "../util/httpError.js";
+import { logger } from "../util/logger.js";
+
+import { sessionManager } from "./sessionManager.js";
+import { getOrCreateCompanySession } from "./db.js";
+import { backfillSessionAvatars } from "./avatars.js";
+
+const router = express.Router();
+
+// 1 burst, refill 1 token every 120s = roughly one maintenance op per
+// user per 2 minutes. Spam-safe but still responsive to a genuine
+// "let me retry" click.
+const maintLimiter = rateLimit({
+  capacity: 1,
+  refillPerSec: 1 / 120,
+  scope: "wa-maint",
+});
+
+async function loadCompanySession(req, _res, next) {
+  try {
+    const adminId = req.user?.role === "admin" ? req.user.id : null;
+    req.companySession = await getOrCreateCompanySession(adminId);
+    next();
+  } catch (e) {
+    next(e);
+  }
+}
+
+function emitHistoryUpdated(req, sessionId, extras = {}) {
+  const io = req.app.get("io");
+  if (!io || !sessionId) return;
+  io.to(`wa:${sessionId}`).emit("history_updated", {
+    sessionId,
+    ts: Date.now(),
+    ...extras,
+  });
+}
+
+// ---------------- POST /api/whatsapp/resync ----------------
+
+router.post(
+  "/resync",
+  requireAuth(),
+  maintLimiter,
+  requireCsrf(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess) {
+      return res.status(503).json({ error: "company WhatsApp not paired" });
+    }
+    // Optional flags from request body. Defaults preserve legacy
+    // behavior (avatars NOT refreshed) so existing clients that
+    // POST an empty body see no change.
+    const refreshAvatars = !!req.body?.refreshAvatars;
+    const forceAvatarCheck = !!req.body?.forceAvatarCheck;
+
+    try {
+      const result = await sessionManager.runManualSync(sess.id, {
+        chats: 20,
+        perChat: 50,
+        cutoffDays: 0,
+      });
+      logger.info(
+        {
+          userId: req.user.id,
+          sessionId: sess.id,
+          scheduledChats: result?.scheduledChats || 0,
+          refreshAvatars,
+          forceAvatarCheck,
+        },
+        "wa_maint_resync"
+      );
+      emitHistoryUpdated(req, sess.id, {
+        reason: "resync",
+        scheduledChats: result?.scheduledChats || 0,
+      });
+
+      // Optional avatar pass. Fire-and-forget: backfill schedules per-JID
+      // fetches that run through the per-session gate (3 parallel) and
+      // emit avatar:updated on actual change. Returns counts immediately
+      // (scheduled count, not yet-complete count).
+      let avatarsChecked = 0;
+      let avatarsScheduled = 0;
+      if (refreshAvatars) {
+        const live = sessionManager.get(sess.id);
+        if (live?.sock && live?.connected) {
+          const { checked, scheduled } = await backfillSessionAvatars({
+            sock: live.sock,
+            sessionId: sess.id,
+            io: req.app.get("io"),
+            force: forceAvatarCheck,
+          });
+          avatarsChecked = checked;
+          avatarsScheduled = scheduled;
+        }
+      }
+
+      res.json({
+        ok: true,
+        chatsSynced: result?.scheduledChats || 0,
+        scheduledChats: result?.scheduledChats || 0,
+        avatarsChecked,
+        avatarsScheduled,
+      });
+    } catch (e) {
+      if (e?.status === 409) {
+        return res.status(409).json({ error: "sync already running" });
+      }
+      if (e?.status === 503) {
+        return res.status(503).json({ error: "session not connected" });
+      }
+      logger.error(
+        { err: e?.message, userId: req.user?.id },
+        "wa_maint_resync_failed"
+      );
+      throw e;
+    }
+  })
+);
+
+// ---------------- POST /api/whatsapp/recover ----------------
+
+router.post(
+  "/recover",
+  requireAuth(),
+  maintLimiter,
+  requireCsrf(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess) {
+      return res.status(503).json({ error: "company WhatsApp not paired" });
+    }
+    try {
+      // Wider sweep than /resync — walks 50 chats up to 7 days back so
+      // a gap caused by a long backend outage gets filled in one pass.
+      // Dedupe is enforced by the (session_id, chat_id, id) PK on
+      // `messages`, so re-running the recovery is a no-op aside from
+      // the Baileys round-trip.
+      const result = await sessionManager.runManualSync(sess.id, {
+        chats: 50,
+        perChat: 100,
+        cutoffDays: 7,
+      });
+      logger.info(
+        {
+          userId: req.user.id,
+          sessionId: sess.id,
+          scheduledChats: result?.scheduledChats || 0,
+          pagesIssued: result?.pagesIssued || 0,
+        },
+        "wa_maint_recover"
+      );
+      emitHistoryUpdated(req, sess.id, {
+        reason: "recover",
+        scheduledChats: result?.scheduledChats || 0,
+      });
+      res.json({
+        ok: true,
+        scheduledChats: result?.scheduledChats || 0,
+      });
+    } catch (e) {
+      if (e?.status === 409) {
+        return res.status(409).json({ error: "recovery already running" });
+      }
+      if (e?.status === 503) {
+        return res.status(503).json({ error: "session not connected" });
+      }
+      logger.error(
+        { err: e?.message, userId: req.user?.id },
+        "wa_maint_recover_failed"
+      );
+      throw e;
+    }
+  })
+);
+
+export default router;

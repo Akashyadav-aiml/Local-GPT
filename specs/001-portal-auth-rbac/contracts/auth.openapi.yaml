@@ -1,0 +1,201 @@
+openapi: 3.0.3
+info:
+  title: WhatsApp Portal — Auth Endpoints
+  version: 1.0.0
+  description: |
+    Authentication surface for the portal. All endpoints are JSON over HTTPS.
+    Session is carried in the `portal_session` HttpOnly cookie set by `/api/auth/login`.
+    CSRF: state-changing requests must send `X-CSRF-Token` matching the `portal_csrf` cookie.
+
+servers:
+  - url: /api/auth
+
+paths:
+  /login:
+    post:
+      summary: Sign in with username and password
+      operationId: login
+      description: |
+        Rate limited: 5/min/IP AND 5/min/username, stacked (FR-006).
+        Lockout: 10 failures in 15 min locks the account for 15 min (FR-007).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Logged in. `portal_session` and `portal_csrf` cookies set.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: Two cookies set — `portal_session` (HttpOnly) and `portal_csrf`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Invalid credentials (generic, indistinguishable from unknown user).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '423':
+          description: Account locked. Retry after the lockout window.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /logout:
+    post:
+      summary: Sign out (revoke current session)
+      operationId: logout
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfHeader'
+      responses:
+        '204':
+          description: Session revoked; cookies cleared.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/CsrfDenied'
+
+  /me:
+    get:
+      summary: Current session info
+      operationId: whoami
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Active session info
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/PasswordChangeRequired'
+
+  /change-password:
+    post:
+      summary: Change own password
+      operationId: changePassword
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '204':
+          description: Password changed. `must_change_password` flag cleared if it was set.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/CsrfDenied'
+        '422':
+          description: New password fails strength policy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: portal_session
+
+  parameters:
+    CsrfHeader:
+      name: X-CSRF-Token
+      in: header
+      required: true
+      schema:
+        type: string
+
+  schemas:
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, minLength: 1, maxLength: 64 }
+        password: { type: string, minLength: 1, maxLength: 256 }
+
+    SessionResponse:
+      type: object
+      required: [user]
+      properties:
+        user: { $ref: '#/components/schemas/Me' }
+
+    Me:
+      type: object
+      required: [username, role, mustChangePassword]
+      properties:
+        username: { type: string }
+        role:
+          type: string
+          enum: [admin, operator, viewer]
+        mustChangePassword: { type: boolean }
+
+    ChangePasswordRequest:
+      type: object
+      required: [currentPassword, newPassword]
+      properties:
+        currentPassword: { type: string }
+        newPassword:
+          type: string
+          minLength: 12
+          maxLength: 256
+          description: |
+            Must be at least 12 chars and contain at least 3 of:
+            lower, upper, digit, symbol.
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        message: { type: string }
+
+  responses:
+    BadRequest:
+      description: Validation error.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Missing or invalid session.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    CsrfDenied:
+      description: CSRF token missing or does not match cookie.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PasswordChangeRequired:
+      description: Bootstrap admin or admin-reset password not yet rotated.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RateLimited:
+      description: Per-IP or per-username rate limit exceeded.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

@@ -1,0 +1,265 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap');
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/**
+ * Design tokens — Constitution Principle VII.
+ * Source of truth: design-system/whatsapp-operations-portal/MASTER.md
+ * → "Palette Rules (Authoritative)".
+ * No hardcoded hex or rgba allowed outside this file. Every color in
+ * Tailwind / TSX / CSS modules MUST resolve to a token here.
+ */
+:root {
+  /* Surface ramp */
+  --bg-base:     #0A0A0A;
+  --bg-surface:  #141414;
+  --bg-elevated: #1F1F1F;
+
+  /* Text hierarchy ramp */
+  --text-primary:   #FFFFFF;
+  --text-secondary: #E5E7EB;
+  --text-tertiary:  #9CA3AF;
+  --text-disabled:  #6B7280;
+
+  /* Single accent */
+  --text-accent: #FACC15;
+
+  /* Status indicators (semantic-only — never used as body text). */
+  --status-online:  #22C55E;
+  --status-away:    #9CA3AF;
+  --status-offline: #EF4444;
+
+  /* Border */
+  --border-subtle: rgba(255, 255, 255, 0.08);
+
+  /* Modal / drawer scrim — derived from --bg-base. */
+  --scrim: rgba(10, 10, 10, 0.7);
+
+  /* ---------- WhatsApp chat surface (scoped) ----------
+     The chat drawer is a distinct visual context (it shows third-party WA
+     content), so it ships its own palette mirroring the WhatsApp Web
+     theme. These tokens MUST only be used inside chat components
+     (page.tsx chat drawer, ChatList, ChatPanel). Per Constitution VII the
+     token set stays closed — this namespace is the documented chat-scope
+     extension. Each variable has a light-mode counterpart further down
+     under `html[data-theme="light"]`. */
+  --wa-wallpaper:    #0B141A;
+  --wa-panel:        #111B21;
+  --wa-header:       #202C33;
+  --wa-divider:      rgba(255, 255, 255, 0.06);
+  /* WhatsApp Web parity. Outbound (you): canonical WA teal. Inbound: slate.
+     ~3.4:1 contrast between the two bubble fills — well above the 1.5:1
+     adjacent-element separation threshold. */
+  --wa-bubble-out:   #005C4B;
+  --wa-bubble-in:    #202C33;
+  --wa-text:         #E9EDEF;
+  --wa-text-muted:   #8696A0;
+  --wa-tick-read:    #53BDEB;
+  --wa-hover:        rgba(255, 255, 255, 0.04);
+  /* WhatsApp brand green — used for the send button and other primary
+     CTAs inside the chat surface. Pairs with --wa-primary-fg (always
+     white) so the foreground icon has guaranteed contrast in both modes. */
+  --wa-primary:      #00A884;
+  --wa-primary-fg:   #FFFFFF;
+
+  /* Focus ring */
+  --focus-ring: 0 0 0 2px rgba(250, 204, 21, 0.35);
+
+  /* ---------- Legacy aliases ----------
+     Existing components reference --bg, --text, --gold, --text-muted,
+     --text-hint, --surface-elevated, --divider, --gold-hover, brand-50..900.
+     Repointed to the new tokens so refactor can land incrementally. */
+  --bg:               var(--bg-base);
+  --text:             var(--text-primary);
+  --gold:             var(--text-accent);
+  --text-muted:       var(--text-secondary);
+  --text-hint:        var(--text-tertiary);
+  --gold-hover:       rgba(250, 204, 21, 0.08);
+  --surface-elevated: var(--bg-surface);
+  --divider:          var(--border-subtle);
+
+  --brand-50:  var(--bg-surface);
+  --brand-100: var(--bg-elevated);
+  --brand-200: var(--border-subtle);
+  --brand-300: var(--border-subtle);
+  --brand-400: var(--text-tertiary);
+  --brand-500: var(--text-accent);
+  --brand-600: var(--text-accent);
+  --brand-700: var(--text-secondary);
+  --brand-800: var(--text-primary);
+  --brand-900: var(--text-primary);
+
+  --wa-chat: var(--bg-base);
+  --wa-out:  var(--bg-surface);
+  --wa-in:   var(--bg-surface);
+}
+
+/* Light-mode token overrides. Activated by <html data-theme="light">.
+   Mirrors the dark ramp with WCAG-AA-passing pairs. */
+html[data-theme="light"] {
+  --bg-base:     #F7F7F5;
+  --bg-surface:  #FFFFFF;
+  --bg-elevated: #F0F0EE;
+
+  --text-primary:   #0B0B0A;
+  --text-secondary: #2C2C2A;
+  --text-tertiary:  #5C5C58;
+  --text-disabled:  #9A9A95;
+
+  --text-accent: #B58900;
+
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --scrim:        rgba(10, 10, 10, 0.4);
+  --gold-hover:   rgba(181, 137, 0, 0.08);
+  --focus-ring:   0 0 0 2px rgba(181, 137, 0, 0.45);
+
+  /* ---------- WhatsApp surface — light variants ----------
+     Mirrors the dark ramp above. Component classes (bg-wa-panel,
+     text-wa-text, border-wa-divider, etc.) point at these variables via
+     tailwind.config.js, so flipping the theme attribute restyles every
+     WhatsApp surface without touching any TSX. */
+  --wa-wallpaper:    #EFEAE2;
+  --wa-panel:        #FFFFFF;
+  --wa-header:       #F0F2F5;
+  --wa-divider:      rgba(0, 0, 0, 0.08);
+  /* Light outgoing bubble — WhatsApp Web's signature mint. */
+  --wa-bubble-out:   #D9FDD3;
+  --wa-bubble-in:    #FFFFFF;
+  --wa-text:         #111B21;
+  --wa-text-muted:   #667781;
+  /* Sender-phone label, read-ticks, accent links — all green in light. */
+  --wa-tick-read:    #00A884;
+  --wa-hover:        rgba(0, 0, 0, 0.04);
+  --wa-primary:      #00A884;
+  --wa-primary-fg:   #FFFFFF;
+}
+
+/* Smooth theme transition. */
+html, body, .theme-transition * {
+  transition: background-color 200ms ease, color 200ms ease, border-color 200ms ease;
+}
+
+html, body, #__next {
+  height: 100%;
+  /* `100dvh` is the "dynamic viewport" height — accounts for iOS Safari's
+     URL bar collapse/expand so the app shell doesn't get clipped by the
+     home indicator or jump when the bar slides. Falls back to `100vh` on
+     browsers that don't support dvh. */
+  min-height: 100dvh;
+}
+
+/* Prevent iOS Safari auto-zoom on text input focus. The trigger is any
+   input/textarea with computed font-size < 16px. We force 16px on small
+   viewports only — desktop keeps the compact 15px composer style. */
+@media (max-width: 767px) {
+  input, textarea, select {
+    font-size: 16px;
+  }
+}
+
+/* Safe-area helpers — Tailwind arbitrary values reference these via
+   pb-[env(safe-area-inset-bottom)] etc. Centralized so the composer,
+   bottom sheet, and any future floating action button can opt in. */
+@supports (padding: max(0px)) {
+  .pb-safe { padding-bottom: max(env(safe-area-inset-bottom), 0px); }
+  .pt-safe { padding-top: max(env(safe-area-inset-top), 0px); }
+  .pl-safe { padding-left: max(env(safe-area-inset-left), 0px); }
+  .pr-safe { padding-right: max(env(safe-area-inset-right), 0px); }
+}
+
+body {
+  background: var(--bg-base);
+  color: var(--text-secondary);
+  font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-feature-settings: "cv11", "ss01";
+  font-weight: 400;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+/* Heading defaults — weight ceiling 600 per Constitution VII. */
+h1, h2, h3, h4, h5, h6 {
+  color: var(--text-primary);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+/* Eyebrow label utility. */
+.eyebrow {
+  color: var(--text-accent);
+  text-transform: uppercase;
+  letter-spacing: 0.2em;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* Table-header eyebrow — same family, tighter tracking (per user spec). */
+.th-eyebrow {
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+/* Chat wallpaper: WhatsApp-Web wallpaper colour with a faint doodle dot
+   field. Dots inverted in light mode (dark dots on cream) so they remain
+   visible at the same low alpha that works on the dark wallpaper. */
+.wa-chat-bg {
+  background-color: var(--wa-wallpaper);
+  background-image:
+    radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px),
+    radial-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-size: 24px 24px, 40px 40px;
+  background-position: 0 0, 12px 12px;
+}
+html[data-theme="light"] .wa-chat-bg {
+  background-image:
+    radial-gradient(rgba(0, 0, 0, 0.045) 1px, transparent 1px),
+    radial-gradient(rgba(0, 0, 0, 0.025) 1px, transparent 1px);
+}
+
+/* Bubble tails — inherit bubble bg. */
+.bubble-tail-l::before,
+.bubble-tail-r::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  width: 8px;
+  height: 13px;
+  background: inherit;
+  clip-path: polygon(0 0, 100% 0, 100% 100%);
+}
+.bubble-tail-l::before {
+  left: -7px;
+  clip-path: polygon(100% 0, 0 0, 100% 100%);
+  border-top-left-radius: 0;
+}
+.bubble-tail-r::before {
+  right: -7px;
+  clip-path: polygon(0 0, 100% 0, 0 100%);
+}
+
+/* Scrollbar — token-only. */
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-thumb { background: var(--border-subtle); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: var(--text-tertiary); }
+::-webkit-scrollbar-track { background: transparent; }
+
+button, a, [role="button"] { cursor: pointer; }
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}

@@ -1,0 +1,303 @@
+"use client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getJSON } from "@/lib/api";
+import {
+  useOnReconnect,
+  useRealtime,
+  useSocketEvent,
+} from "@/lib/realtime";
+import type { Message } from "@/lib/types";
+
+type Update = { id: string; chatId: string; status: number };
+
+// Stable order = (ts ASC, id ASC). The id tiebreak matters when multiple
+// users hit send within the same Baileys batch — without it, the same set
+// of messages can render in a different order on each client (browser /
+// React reconcile dependent on socket arrival order). With (ts, id) every
+// client converges to the identical sequence.
+//
+// IMPORTANT: do NOT `| 0` the timestamps. Bitwise OR coerces to 32-bit
+// signed int, which wraps any value > 2^31 ms (~1970-01-25). Every real
+// WhatsApp timestamp blows that ceiling, so `a.ts | 0` returns garbage
+// and `mergeIncoming` inserts new messages at the wrong index — leaving
+// `messages.at(-1)` pointing at a stale row and the scroll-to-bottom
+// effect parking the viewport away from the just-arrived bubble.
+function compareMessages(a: Message, b: Message): number {
+  const ta = Number(a.ts) || 0;
+  const tb = Number(b.ts) || 0;
+  if (ta !== tb) return ta - tb;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+// Insert a single incoming message into the existing buffer. Dedup by id
+// (idempotent against socket replay + REST race + reconnect history). Find
+// the correct (ts, id) slot via linear scan from the tail — fast for the
+// common case of "appending the newest message". Returns the same array
+// reference when the message is a duplicate so React skips the re-render.
+function mergeIncoming(cur: Message[], m: Message): Message[] {
+  if (cur.some((x) => x.id === m.id)) return cur;
+  let i = cur.length;
+  while (i > 0 && compareMessages(cur[i - 1], m) > 0) i--;
+  if (i === cur.length) return [...cur, m];
+  const next = cur.slice();
+  next.splice(i, 0, m);
+  return next;
+}
+
+// Merge a server snapshot (REST GET /messages/:id) with the current buffer.
+// Refetch race: between the request and the response, new messages can
+// arrive via socket. A plain `setMessages(serverRows)` would clobber them
+// until the next emit. Instead, union by id with server-row preference
+// (server is canonical for any row it knows about; current state keeps
+// optimistic local-* rows + post-snapshot echoes), then sort by (ts, id).
+function mergeBatch(cur: Message[], serverRows: Message[]): Message[] {
+  const byId = new Map<string, Message>();
+  for (const m of serverRows) byId.set(m.id, m);
+  for (const m of cur) {
+    if (!byId.has(m.id)) byId.set(m.id, m);
+  }
+  const out = Array.from(byId.values());
+  out.sort(compareMessages);
+  return out;
+}
+
+/**
+ * Live messages for a single chat, scoped to a WhatsApp session.
+ *
+ * When sessionId OR chatId changes, the current message buffer is dropped
+ * immediately so the user never sees mixing of two sessions' messages.
+ */
+export function useMessages(sessionId: string | null, chatId: string | null) {
+  const rt = useRealtime();
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [loading, setLoading] = useState(false);
+  const mountedRef = useRef(true);
+  const keyRef = useRef<string | null>(null);
+  keyRef.current = sessionId && chatId ? `${sessionId}::${chatId}` : null;
+  // Synchronous ref of the active chatId. Used inside socket handlers so
+  // they always see the LATEST chat without having to re-register the
+  // listener every time the user switches chats (closing the off/on gap
+  // that was silently dropping messages arriving mid-switch).
+  const chatIdRef = useRef<string | null>(chatId);
+  chatIdRef.current = chatId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // messagesRef tracks current state without re-running refetch when state
+  // changes. Used to decide whether to flip `loading=true` — only when the
+  // buffer is empty (first paint), never on tab-return / reconnect refetches
+  // where we already have data. Prevents the skeleton-spinner from flashing
+  // every time the user alt-tabs back to the window.
+  const messagesRef = useRef<Message[]>(messages);
+  messagesRef.current = messages;
+
+  const refetch = useCallback(async () => {
+    if (!sessionId || !chatId) return;
+    const myKey = `${sessionId}::${chatId}`;
+    const isFirstLoad = messagesRef.current.length === 0;
+    if (isFirstLoad) setLoading(true);
+    try {
+      const m = await getJSON<Message[]>(
+        `/api/wa/company/messages/${encodeURIComponent(chatId)}`
+      );
+      if (!mountedRef.current || keyRef.current !== myKey) return;
+      // Functional setState + mergeBatch. Critical for the concurrent
+      // multi-user case: if 4 messages arrive via socket during the time
+      // this refetch was in flight, a plain `setMessages(m)` would drop
+      // any rows the server didn't know about at query time. mergeBatch
+      // takes the union by id, sorts deterministically, and preserves
+      // any optimistic local-* rows that haven't been reconciled yet.
+      setMessages((cur) => mergeBatch(cur, m));
+    } catch {
+      // Sockets will repopulate.
+    } finally {
+      if (isFirstLoad && mountedRef.current && keyRef.current === myKey) {
+        setLoading(false);
+      }
+    }
+  }, [sessionId, chatId]);
+
+  // Drop stale buffer immediately on key change.
+  useEffect(() => {
+    setMessages([]);
+  }, [sessionId, chatId]);
+
+  useEffect(() => {
+    if (!sessionId || !chatId) return;
+    refetch();
+    // A new message can be committed to the DB AFTER the initial REST
+    // snapshot ran but BEFORE its response lands. mergeBatch dedups, so a
+    // single delayed second refetch is idempotent and closes that narrow
+    // race window without polling forever.
+    const key = `${sessionId}::${chatId}`;
+    const t = setTimeout(() => {
+      if (keyRef.current === key) refetch();
+    }, 750);
+    return () => clearTimeout(t);
+  }, [sessionId, chatId, refetch]);
+
+  useOnReconnect(() => {
+    if (sessionId && chatId) refetch();
+  }, [sessionId, chatId]);
+
+  // Tab returning to foreground: refetch from DB so messages that landed
+  // while hidden are surfaced. Socket events alone are not enough — a tab
+  // can be backgrounded long enough for the websocket to disconnect and
+  // miss live emits, even when the backend persisted them fine.
+  // Both visibilitychange AND window.focus, debounced to 5s so rapid
+  // alt-tabs / dev-tools toggles don't cause a flicker storm.
+  const lastRefetchAtRef = useRef(0);
+  useEffect(() => {
+    if (!sessionId || !chatId) return;
+    const guarded = () => {
+      const now = Date.now();
+      if (now - lastRefetchAtRef.current < 5000) return;
+      lastRefetchAtRef.current = now;
+      refetch();
+    };
+    const onVis = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        guarded();
+      }
+    };
+    const onFocus = () => guarded();
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [sessionId, chatId, refetch]);
+
+  // Empty deps + chatIdRef comparison. The listener stays attached for the
+  // lifetime of the hook so a message arriving during a chat switch is
+  // never dropped in the off/on gap that deps-driven re-registration used
+  // to create. chatIdRef is updated synchronously on every render so the
+  // handler always sees the current active chat.
+  //
+  // useSocketEvent itself does `sock.on(event, cb)` + cleanup `sock.off`
+  // so there's no duplicate-listener accumulation across re-renders.
+  //
+  // Subscribes to BOTH event names — backend emits `message` (legacy) +
+  // `new_message` (canonical) for the same payload. mergeIncoming dedupes
+  // by id, so a duplicate from either event lands as a no-op.
+  const onIncoming = (source: string) => (m: Message) => {
+    if (!m || m.chatId !== chatIdRef.current) return;
+    if (process.env.NEXT_PUBLIC_DEBUG_MESSAGES === "1") {
+      // eslint-disable-next-line no-console
+      console.debug(
+        `[SOCKET_RECEIVED] event=${source} id=${m.id} chatId=${m.chatId} ts=${m.ts}`
+      );
+    }
+    setMessages((cur) => {
+      const next = mergeIncoming(cur, m);
+      if (
+        process.env.NEXT_PUBLIC_DEBUG_MESSAGES === "1" &&
+        next !== cur
+      ) {
+        // eslint-disable-next-line no-console
+        console.debug(
+          `[STATE_UPDATED] id=${m.id} count=${next.length}`
+        );
+      }
+      return next;
+    });
+  };
+  useSocketEvent<Message>("message", onIncoming("message"), []);
+  useSocketEvent<Message>("new_message", onIncoming("new_message"), []);
+
+  useSocketEvent<Update>(
+    "message-update",
+    (u) => {
+      if (!u || u.chatId !== chatIdRef.current) return;
+      setMessages((cur) =>
+        cur.map((m) => (m.id === u.id ? { ...m, status: u.status } : m))
+      );
+    },
+    []
+  );
+
+  // `history_updated` (from /api/whatsapp/{resync,recover}) signals that
+  // a batch of older messages has been replayed into PG. Live socket
+  // events alone don't cover the catchup — those messages land via
+  // messaging-history.set with emit:false. Pull the current thread from
+  // REST so the timeline backfills without a manual scroll-to-load.
+  useSocketEvent(
+    "history_updated",
+    () => {
+      if (chatIdRef.current) refetch();
+    },
+    []
+  );
+
+  // Polling fallback ONLY while the socket is disconnected. Without this,
+  // an open thread goes stale whenever the websocket drops — sidebar still
+  // updates via useChats' own disconnect-poll (see useChats.ts), so the
+  // user sees a fresh preview in the list but a frozen thread on the
+  // right. 10s cadence is tight enough to feel live without hammering the
+  // server while reconnect is being attempted.
+  useEffect(() => {
+    if (!sessionId || !chatId) return;
+    if (rt?.state === "connected") return;
+    const t = setInterval(refetch, 10_000);
+    return () => clearInterval(t);
+  }, [sessionId, chatId, rt?.state, refetch]);
+
+  const optimisticAdd = useCallback((m: Message) => {
+    setMessages((cur) => mergeIncoming(cur, m));
+  }, []);
+
+  const rollback = useCallback((id: string) => {
+    setMessages((cur) => cur.filter((m) => m.id !== id));
+  }, []);
+
+  // Reconcile the optimistic bubble's local id with the Baileys-assigned
+  // id returned by /send/text or /send/media. Without this, when the WA
+  // server echoes the same message back via `messages.upsert`, mergeIncoming
+  // sees a different id and appends a duplicate — the user briefly sees
+  // their own message twice (ghost bubble).
+  const reconcileId = useCallback((tempId: string, realId: string) => {
+    if (!realId || tempId === realId) return;
+    setMessages((cur) => {
+      const optim = cur.find((m) => m.id === tempId);
+      if (!optim) return cur;
+      const realExists = cur.some((m) => m.id === realId);
+      if (realExists) {
+        // Socket echo beat the POST response, so a row with the real id
+        // already exists. The echo payload usually lacks fields only the
+        // sender's client knows (senderRole/Id/Name from useAuth in the
+        // optimistic add). Layer those onto the real row instead of dropping
+        // them, then drop the temp. `?? optim.X` keeps server-provided
+        // values intact when they're already populated.
+        return cur
+          .filter((m) => m.id !== tempId)
+          .map((m) =>
+            m.id === realId
+              ? {
+                  ...m,
+                  senderRole: m.senderRole ?? optim.senderRole,
+                  senderId: m.senderId ?? optim.senderId,
+                  senderName: m.senderName ?? optim.senderName,
+                }
+              : m
+          );
+      }
+      return cur.map((m) => (m.id === tempId ? { ...m, id: realId } : m));
+    });
+  }, []);
+
+  return {
+    messages,
+    loading,
+    connection: rt?.state ?? "disconnected",
+    refetch,
+    optimisticAdd,
+    rollback,
+    reconcileId,
+  };
+}

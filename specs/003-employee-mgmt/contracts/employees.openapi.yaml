@@ -1,0 +1,405 @@
+openapi: 3.1.0
+info:
+  title: Employee Management API
+  version: 0.1.0
+  description: |
+    Employee directory + self-service profile, layered on feature 001 Portal Auth + RBAC.
+    All endpoints require a valid session cookie (set by feature 001's `/api/auth/login`).
+    Write endpoints additionally require the CSRF double-submit header `X-CSRF-Token`
+    matching the cookie set by feature 001.
+servers:
+  - url: /api
+    description: same-origin backend
+tags:
+  - name: employees
+  - name: self
+
+paths:
+  /employees:
+    get:
+      tags: [employees]
+      summary: List employees (directory)
+      parameters:
+        - in: query
+          name: department_id
+          schema: { type: integer }
+        - in: query
+          name: manager_id
+          schema: { type: integer }
+        - in: query
+          name: status
+          description: filter by employment_status; comma-separated. Non-admin clients MUST NOT pass `terminated`.
+          schema:
+            type: string
+            example: active,on_leave
+        - in: query
+          name: q
+          description: case-insensitive substring search on name / email / job_title
+          schema: { type: string, maxLength: 100 }
+        - in: query
+          name: page
+          schema: { type: integer, minimum: 1, default: 1 }
+        - in: query
+          name: page_size
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+      responses:
+        '200':
+          description: page of employees
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EmployeePage' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+
+    post:
+      tags: [employees]
+      summary: Admin atomic create — portal user + employee row in one transaction
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmployeeCreateRequest' }
+      responses:
+        '201':
+          description: created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Employee' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: duplicate username OR duplicate email (case-insensitive) among non-terminated rows
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /employees/me:
+    get:
+      tags: [self]
+      summary: Get the signed-in user's own employee row
+      responses:
+        '200':
+          description: own row
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Employee' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404':
+          description: signed-in user exists but has no employee row yet (admin must link one)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+    patch:
+      tags: [self]
+      summary: Self-edit profile — strict allow-list
+      description: |
+        Body keys outside `{phone, photo_url, bio}` are rejected with 403 and emit a
+        `role.denied` audit entry. `photo_url` is auto-set by the photo upload endpoint;
+        clients SHOULD NOT pass it directly.
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmployeeSelfUpdateRequest' }
+      responses:
+        '200':
+          description: updated row
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Employee' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /employees/me/photo:
+    post:
+      tags: [self]
+      summary: Upload own profile photo
+      description: |
+        Multipart upload, single `photo` part. Allowed MIME: image/jpeg, image/png,
+        image/webp. Max size `HR_AVATAR_MAX_BYTES` (default 2 MiB). Server re-encodes
+        through sharp, strips EXIF, caps at 4096×4096. On success, `employees.photo_url`
+        is set to the on-disk path and an `employee.photo_uploaded` audit row is written.
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                photo:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: photo stored; updated row returned
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Employee' }
+        '400':
+          description: wrong MIME, oversize, decode failure, or no file part
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+
+  /employees/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: integer }
+    get:
+      tags: [employees]
+      summary: Get one employee by id
+      responses:
+        '200':
+          description: employee row (non-admins receive 404 for terminated rows)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Employee' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+    patch:
+      tags: [employees]
+      summary: Admin update — admin-managed fields only
+      description: |
+        Admin-managed fields: `name`, `email`, `job_title`, `department_id`, `manager_id`,
+        `employment_status` (active ↔ on_leave only; archive uses /archive), `joining_date`.
+        Self-edit fields (`phone`, `photo_url`, `bio`) may also be passed here by an admin
+        on behalf of the employee.
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmployeeAdminUpdateRequest' }
+      responses:
+        '200':
+          description: updated row
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Employee' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: duplicate email OR manager cycle detected
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /employees/{id}/archive:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: integer }
+    post:
+      tags: [employees]
+      summary: Admin archive — sets employment_status=terminated AND triggers feature 001 user.disabled cascade (revoke sessions, refuse future logins)
+      security: [{ session: [], csrf: [] }]
+      responses:
+        '200':
+          description: archived; updated row returned
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Employee' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: cannot archive the last enabled admin's employee row (FR-014 from feature 001)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /employees/{id}/photo:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: integer }
+    get:
+      tags: [employees]
+      summary: Serve a profile photo to signed-in users only
+      description: |
+        Path is resolved server-side from `employees.photo_url`. The file is streamed via
+        `res.sendFile` with a strict base path so directory traversal is impossible.
+        Unauthenticated requests are rejected by `requireAuth` BEFORE any file read.
+      responses:
+        '200':
+          description: image bytes
+          content:
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/png: { schema: { type: string, format: binary } }
+            image/webp: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /employees/link-existing-user:
+    post:
+      tags: [employees]
+      summary: Admin attaches an employee row to an existing portal user that has no employee row yet
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, name, email]
+              properties:
+                user_id: { type: integer }
+                name: { type: string, minLength: 1, maxLength: 120 }
+                email: { type: string, format: email, maxLength: 200 }
+                phone: { type: string, maxLength: 40 }
+                job_title: { type: string, maxLength: 120 }
+                department_id: { type: integer, nullable: true }
+                manager_id: { type: integer, nullable: true }
+                joining_date: { type: integer, description: unix ms }
+      responses:
+        '201':
+          description: linked
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Employee' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: target user_id does not exist
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: that user_id already has an employee row, or email duplicates an active employee
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: portal_session
+    csrf:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+
+  schemas:
+    Employee:
+      type: object
+      required: [id, user_id, name, email, employment_status, created_at, updated_at]
+      properties:
+        id: { type: integer }
+        user_id: { type: integer }
+        name: { type: string }
+        email: { type: string, format: email }
+        phone: { type: string, nullable: true }
+        job_title: { type: string, nullable: true }
+        department_id: { type: integer, nullable: true }
+        department_name: { type: string, nullable: true, description: denormalised for read convenience }
+        manager_id: { type: integer, nullable: true }
+        manager_name: { type: string, nullable: true, description: denormalised for read convenience }
+        employment_status:
+          type: string
+          enum: [active, on_leave, terminated]
+        joining_date: { type: integer, nullable: true, description: unix ms }
+        photo_url: { type: string, nullable: true, description: server path; clients fetch image via /employees/:id/photo }
+        bio: { type: string, nullable: true }
+        created_at: { type: integer }
+        updated_at: { type: integer }
+        terminated_at: { type: integer, nullable: true }
+
+    EmployeePage:
+      type: object
+      required: [items, page, page_size, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Employee' }
+        page: { type: integer }
+        page_size: { type: integer }
+        total: { type: integer }
+
+    EmployeeCreateRequest:
+      type: object
+      required: [username, password, role, name, email]
+      properties:
+        username: { type: string, minLength: 1, maxLength: 64, description: passed through to feature 001 users.username }
+        password: { type: string, minLength: 12, description: feature 001 password policy; must_change_password=1 forced }
+        role:
+          type: string
+          enum: [admin, operator, viewer]
+        name: { type: string, minLength: 1, maxLength: 120 }
+        email: { type: string, format: email, maxLength: 200 }
+        phone: { type: string, maxLength: 40 }
+        job_title: { type: string, maxLength: 120 }
+        department_id: { type: integer, nullable: true }
+        manager_id: { type: integer, nullable: true }
+        joining_date: { type: integer, description: unix ms }
+        bio: { type: string, maxLength: 2000 }
+
+    EmployeeSelfUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: closed allow-list — any other key triggers 403
+      properties:
+        phone: { type: string, maxLength: 40, nullable: true }
+        bio: { type: string, maxLength: 2000, nullable: true }
+
+    EmployeeAdminUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        email: { type: string, format: email, maxLength: 200 }
+        phone: { type: string, maxLength: 40, nullable: true }
+        job_title: { type: string, maxLength: 120, nullable: true }
+        department_id: { type: integer, nullable: true }
+        manager_id: { type: integer, nullable: true }
+        employment_status:
+          type: string
+          enum: [active, on_leave]
+          description: archive uses /archive; cannot set to terminated via PATCH
+        joining_date: { type: integer, nullable: true, description: unix ms }
+        bio: { type: string, maxLength: 2000, nullable: true }
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        code: { type: string }
+        field: { type: string }
+
+  responses:
+    Unauthenticated:
+      description: no valid session
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: role denied — audit row of type `role.denied` is emitted
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: resource not found (also returned to non-admins on terminated employees)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationError:
+      description: malformed body, missing required field, or field-level violation
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

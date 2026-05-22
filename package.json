@@ -1,0 +1,18 @@
+{
+  "name": "whatsapp-demo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WhatsApp demo integration — backend + frontend launcher",
+  "scripts": {
+    "install:all": "npm install && npm --prefix backend install && npm --prefix frontend install",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "dev": "concurrently -n backend,frontend -c cyan,magenta \"npm:dev:backend\" \"npm:dev:frontend\"",
+    "start": "concurrently -n backend,frontend -c cyan,magenta \"npm:dev:backend\" \"npm:dev:frontend\"",
+    "media:cleanup": "node --env-file=backend/.env backend/scripts/media-cleanup.js",
+    "media:cleanup:dry": "DRY_RUN=1 node --env-file=backend/.env backend/scripts/media-cleanup.js"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}

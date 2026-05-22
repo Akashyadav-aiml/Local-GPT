@@ -1,0 +1,60 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build output
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+
+# Env
+.env
+.env.local
+.env.*.local
+
+# Backend runtime state (per PROJECT.md)
+backend/auth/
+backend/media/
+backend/uploads/
+backend/dlq/
+backend/data.json
+
+# Root uploads tree (managed by media-cleanup cron)
+uploads/
+
+# Backend prod DB
+backend/db/*.sqlite
+backend/db/*.sqlite-journal
+backend/db/*.sqlite-wal
+backend/db/*.sqlite-shm
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Claude Code local config (per-machine permission allowlist)
+.claude/settings.local.json
+.claude/projects/
+
+# Python bytecode (from ui-ux-pro-max skill scripts)
+__pycache__/
+*.pyc
+
+# Specify per-machine state
+.specify/feature.json
+
+# Claude local config in any subdir
+**/.claude/settings.local.json

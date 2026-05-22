@@ -1,0 +1,312 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+4XBO Portal — internal operations portal with a **shared company WhatsApp inbox** (Baileys), employee directory, RBAC, audit log, real-time presence, admin activity tracking, and multi-agent collaboration (chat locks + internal notes). Quick-start in `README.md`; detailed product doc in `project.md`. Design north star is `IMPLEMENTATION_PLAN.md` (persistent 24×7 sync).
+
+> **No git history available.** This working copy has no `.git` directory. The original was branch `002-whatsapp-portal-v2`, but any instruction below to `git show <prev-sha>:…` or "fetch from git history" cannot run here — those deleted files (`.specify/` tree, constitution, `render.yaml`, `DEPLOY.md`, etc.) are simply gone unless re-supplied. Don't attempt git commands; this is not a repo.
+
+Stack: Next.js 14 (App Router) + React 18 + TS + Tailwind on the frontend; Node 20 (engines `>=20 <23`) + Express 4 + Socket.IO + Baileys 6.7 (`@whiskeysockets/baileys`) on the backend; PostgreSQL 14+.
+
+Frontend client libs already in `frontend/package.json` — prefer these before adding new ones: `sonner` (toasts), `lucide-react` (icons), `framer-motion` (animations), `recharts` (charts), `clsx` (class merge).
+
+## Commands
+
+Run from repo root unless noted.
+
+```bash
+npm run install:all      # root + backend + frontend
+npm run dev              # concurrently: backend (node --watch) + frontend (next dev)
+npm start                # alias of `npm run dev` (same concurrently runner — not a prod start)
+npm run dev:backend      # backend only — http://localhost:4000
+npm run dev:frontend     # frontend only — http://localhost:3000
+start.bat                # Windows launcher: seeds .env, pings Postgres, opens browser
+pm2 start ecosystem.config.cjs   # prod: single-instance fork, autorestart, graceful SIGTERM
+```
+
+Per-package:
+
+```bash
+npm --prefix frontend run dev     # next dev -p 3000
+npm --prefix frontend run build   # next build
+npm --prefix frontend run lint    # next lint
+npm --prefix frontend run start   # next start -p 3000
+npm --prefix backend  run dev     # node --watch server.js
+npm --prefix backend  run start   # node server.js (no watch; what PM2 runs)
+```
+
+Uploads sweep (cron-friendly, no Baileys/Express):
+
+```bash
+npm run media:cleanup            # deletes UPLOAD_DIR/{images,videos,audio,documents}/* older than UPLOADS_TTL_DAYS
+npm run media:cleanup:dry        # same, but DRY_RUN=1 — log only, no fs/db writes
+```
+
+Full backup snapshot (DB + AUTH_DIR + MEDIA_DIR + DLQ_DIR → tar.gz, retention via env):
+
+```bash
+ENV_FILE=/srv/4xbo/backend/.env scripts/backup.sh   # see docs/backup-restore.md, docs/deploy.md
+```
+
+No test framework. No backend lint. Frontend lints via `next lint`. No migration tool — every schema auto-creates on boot via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS`.
+
+Dev DB bootstrap (UTF8 mandatory — see `safeText` note below):
+
+```bash
+psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE='C' LC_CTYPE='C';"
+# or: scripts/fix-postgres.ps1 (admin shell — resets pw via pg_hba trust flip)
+```
+
+## Architecture
+
+### Persistent directories (load-bearing on prod VPS)
+
+`backend/server.js` resolves three persistent volume roots at boot, **validated writable before binding the port** (`boot_dir_ready` / `boot_dir_unwritable` fatal):
+
+| Env var | Default (dev) | What lives here |
+|---|---|---|
+| `AUTH_DIR` | `backend/auth/` | Baileys multi-file creds per session — losing this forces a fresh QR scan |
+| `MEDIA_DIR` | `backend/media/` | Cached inbound media + avatars; served by auth-gated `/media/*` static |
+| `UPLOAD_DIR` | `backend/uploads/` | Multer temp + employee avatar uploads |
+| `DLQ_DIR` | `backend/dlq/` | Append-only `inbound.jsonl` for failed-persistence WAMessages |
+
+On VPS deploy, mount persistent volumes and point these envs at them. Code never assumes the repo-relative fallback.
+
+### Boot order (`backend/server.js`)
+
+Single-shot, phase-gated. Each phase must succeed or `process.exit(1)`:
+
+1. **Phase 1 — auth + HR** (`mountAuthAndHr(app)` in `backend/src/index.js`): `validateBootEnv` → `initAuthSchema` → `initHrSchema` → `initActivitySchema` → `initPresenceSchema` → `ensureAvatarDir` → `bootstrapAdmin` → mount `/api/auth`, `/api/users`, `/api/system`, `/api/employees`, `/api/departments`, `/api/presence`.
+2. **Phase 2 — WhatsApp + collab + events + notifications schemas, in order**: `initWhatsAppSessionSchema` → `initSchema` (chats/messages FK whatsapp_sessions) → `initCollabSchema` (locks/notes/activity FK whatsapp_sessions; adds `replied_by_user_id` to messages) → `initWaEventsSchema` (`wa_connection_events` audit) → `initNotificationSchema` (`notification_settings` per-user prefs). Order is load-bearing.
+3. **Phase 3 — bind port**: `app.use(jsonErrorFallback)` registered last before `httpServer.listen(PORT, HOST)`. Default `HOST=::` (dual-stack v6+v4) — on Windows, `localhost` resolves to `::1` first, so a v4-only `0.0.0.0` listener eats ~200ms TCP-fallback per request. Don't change to `0.0.0.0` without a reason.
+4. **Phase 4 — auto-resume paired WA sessions** (NOT optional): for each row in `whatsapp_sessions`, if `$AUTH_DIR/<id>/creds.json` exists → `sessionManager.start(s.id)` so Baileys reconnects on boot independently of any frontend. If creds missing but `status=connected`, reset row to `pending`. Plus background intervals:
+   - `purgeUnsupportedMessages` (one-shot per session)
+   - DLQ drain (one-shot 15s post-Phase-4, then every `DLQ_REPLAY_INTERVAL_MS` default 5min)
+   - presence-log prune (hourly, 90-day retention)
+   - `sweepExpiredLocks` (30s — emits `LOCK_RELEASED` for crashed agents)
+   - `collabPruneActivity` (6h, 30-day retention)
+
+Without Phase 4 the phone shows the device linked but the backend silently drops inbound. Boot validation in `backend/src/auth/config.js` refuses to start in prod (`NODE_ENV=production`) when `AUTH_PEPPER`, `DATABASE_URL`, or `FRONTEND_ORIGIN` are missing, or when `SKIP_DB=1`.
+
+### Graceful shutdown
+
+`SIGTERM` / `SIGINT` → `gracefulShutdown`: `httpServer.close()` → `io.disconnectSockets(true)` → `io.close()` → `sessionManager.shutdown()` → `pool.end()`. 25s hard-kill timer. PM2's `kill_timeout: 30_000` (`ecosystem.config.cjs`) wraps this.
+
+### 24×7 persistence model (`IMPLEMENTATION_PLAN.md`)
+
+Backend WhatsApp service is decoupled from frontend lifecycle. Baileys listeners attach at Phase 4 boot and stay attached even with zero connected browsers. All inbound flows through one pipeline: **`_persistIncomingMessage` in `backend/src/whatsapp/sessionManager.js`** — called by both `messages.upsert` and `messaging-history.set` handlers. Idempotent via `messages` PK `(session_id, chat_id, id)` + `ON CONFLICT DO NOTHING`. PostgreSQL is source of truth; Socket.IO is realtime nudge only.
+
+**Eager media download.** Inside `_persistIncomingMessage`, for inbound messages with `type ∈ {image, video, audio, sticker, document}` and `!fromMe`, `downloadAndPersistMedia` (`backend/src/whatsapp/media.js`) is scheduled via `queueMicrotask`. Closes Baileys' ~14-day media-URL TTL: an employee can be offline for weeks and still view media from that gap because the file is already on disk. Bounded by per-session concurrency (3) and de-duped by in-flight Map. The same helper backs the lazy REST media routes (`/api/wa/company/media/...`, legacy `/api/wa/sessions/.../media/...`) so all three call sites share one implementation.
+
+**Media on disk.** New writes partition by year-month: `$MEDIA_DIR/<yyyy-MM>/<sessionId>-<msgId>.<ext>`. Legacy flat-layout files (`$MEDIA_DIR/<sessionId>-<msgId>.<ext>`) still resolve via fallback probe in `findExistingMediaFile`. Stored `messages.media_url` records the relative URL of whichever layout was used. The `/media/*` HTTP surface is auth-gated (`requireAuth()` + path-traversal guard + 30d immutable cache).
+
+**Avatars.** `backend/src/whatsapp/avatars.js` schedules `sock.profilePictureUrl(jid, "image")` on `chats.upsert` / `contacts.upsert` / `groups.upsert` / live inbound. 24h refresh window (failures still stamp `avatar_updated_at` so privacy-restricted profiles aren't reprobed), per-session 3-parallel gate, in-flight dedup Map. Files land under `$MEDIA_DIR/avatars/{groups,contacts}/<safeJid>.jpg`; relative URL persists to `chats.avatar_url` / `contacts.avatar_url`. Bulk re-fetch via `backfillSessionAvatars` is wired into the maintenance routes.
+
+**Frontend always rehydrates from REST**, never trusts websocket history. `useChats` / `useMessages` refetch on mount, socket reconnect (`useOnReconnect`), and `visibilitychange`. Live socket events append (`mergeIncoming` / `applyDelta`); they never trigger a re-fetch.
+
+### Dead-letter queue (`backend/src/whatsapp/dlq.js`)
+
+Single-writer JSONL at `$DLQ_DIR/inbound.jsonl`. `_persistIncomingMessage` catches any persistence error (DB down, pool exhaustion) → `writeToDlq({sessionId, rawMessage, error})`. `writeToDlq` never throws back — a DLQ-write failure logs `dlq_write_failed_critical` but the Baileys event handler must not crash. `replayDlq(sessionManager)` runs once 15s post-Phase-4 and every `DLQ_REPLAY_INTERVAL_MS` (default 5min) — covers DB-recovers-after-boot. `scripts/dlq-recovery-test.mjs` exercises the path.
+
+### Watchdog
+
+In `sessionManager.js`. Checks every `WA_WATCHDOG_INTERVAL_MS` (default 60s). If no Baileys event in `WA_WATCHDOG_STALE_MS` (default 10min) while still believing `status=connected`, forces `sock.end("watchdog_stale")` to trigger reconnect. Catches half-open sockets where TCP stays alive but no traffic flows.
+
+### WhatsApp surface — five routers, one engine
+
+- `/api/wa/company` (`src/whatsapp/company-routes.js`) — **primary surface**. Single global pairing; everyone reads, admin pairs/disconnects, admin+operator send. UI uses this exclusively.
+- `/api/wa/company/collab` (`src/whatsapp/collab-routes.js`) — multi-agent locks, internal notes, agent activity. Lock is **advisory** (sends still go through unlocked; audit records the override). TTL 90s (`LOCK_TTL_MS`), heartbeat 30s (`LOCK_HEARTBEAT_MS`) via socket `agent:typing` / `agent:viewing`.
+- `/api/wa/sessions` (`src/whatsapp/routes.js`) — legacy per-user sessions. Kept for back-compat; shared-inbox UI doesn't hit it.
+- `/api/wa/company/connection-events` (in `company-routes.js`) — admin-only read of the `wa_connection_events` audit trail powering `/admin/whatsapp-status`.
+- `/api/whatsapp/{resync,recover}` (`src/whatsapp/maintenance-routes.js`) — **auth-only, no role gate** so any employee can repair their own view. Per-user rate-limited (1 token / 120s) to keep click-spam from fanning out `fetchMessageHistory` calls to WhatsApp. Emits `history_updated` to `wa:<sessionId>` on success so connected clients refetch.
+
+### Notification preferences
+
+`/api/notification-settings` (`src/notifications/routes.js`) — per-user prefs (sound on/off, volume, mute-until, quiet hours start/end) persisted in `notification_settings`. Backend always emits `new_notification` for `source=live, type=notify, !fromMe` messages; the **frontend** `NotificationProvider` (`frontend/lib/notification-context.tsx` + `notification-sound.ts`) decides whether to play the sound based on these settings. AuthGate wraps the tree with `NotificationProvider` after login.
+
+### System health surface
+
+`/api/system/*` (`src/routes/system.js`, admin-only, read-only — safe to poll aggressively):
+
+- `GET /api/system/health` — flat status object (db, sessions, pending media). 5s poll target.
+- `GET /api/system/realtime` — Socket.IO snapshot (room counts, connected clients).
+- `GET /api/system/stats` — extended counters + per-session breakdown.
+
+Feeds `/admin/system-health` and external uptime probes. `wa_alert` socket emit fires to `role:admin` when the watchdog flags a long disconnect (banner/toast on `/admin/whatsapp-status`).
+
+All WA routers share one `sessionManager` (`src/whatsapp/sessionManager.js`). Multi-tenant by `session_id`; every chat/message/media path scopes by it. Baileys hardening: `makeCacheableSignalKeyStore`, group metadata `NodeCache` (5min TTL), `getMessage` callback backed by `getMessageRaw`, exponential reconnect backoff with jitter (2s→60s), identity-change `purgeSessionData` on phone swap, `markOnlineOnConnect: false`, `sock.rejectCall` on every offer, only `@s.whatsapp.net` + `@g.us` persisted (LID/bot dropped at ingest), `baileysLogger` no-op (its real logger leaks message bodies).
+
+### Realtime
+
+Socket.IO with `connectionStateRecovery` (2min). Auth from session cookie via io middleware in `server.js`. Rooms:
+
+| Room | Joined by | Receives |
+|---|---|---|
+| `user:<userId>` | every connected client | personal events (presence echoes), `new_notification` |
+| `role:admin` | admin role | QR codes, admin broadcasts, `activity:update`, `wa_alert` |
+| `wa:<sessionId>` | every authed client (auto-joined to **company** session) | `status`, `ready`, `qr`, `reset`, `chats`, `chat:update`, `message`, `new_message`, `message-update`, `sync:start`, `sync:progress`, `sync:complete`, `group_updated`, `group_members_updated`, `history_updated`, `AGENT_ACTIVE`, `LOCK_ACQUIRED`, `LOCK_RELEASED` |
+
+Client never picks session id for shared inbox — server derives `wa:<id>` from the company session row. Frontend `RealtimeProvider` + `CompanySessionProvider` own the socket lifecycle; consumers use `useConnectionState`, `useCompanySession`, `useChats`, `useMessages`, `useSyncState`.
+
+Note on event-name mapping vs `IMPLEMENTATION_PLAN.md`: the spec uses `message:new` / `chatlist:bump`; the code emits `message` / `chats` / `chat:update`. Same semantics, different names — kept current names to avoid a frontend rewrite. Don't rename.
+
+### Auth model
+
+bcrypt (`bcryptjs`, cost `BCRYPT_COST` default 12) + server-side pepper, httpOnly session cookie (`portal_session`), CSRF double-submit. Every mutating route stacks:
+
+```js
+requireAuth(), requireSessionOwner()?, requireCsrf(), requireRole('admin'|'operator')?
+```
+
+Middleware in `src/middleware/`. Login lockout in `src/auth/lockout.js`. Audit log in `src/auth/audit.js`. Activity events get `recordActivity()` + a `role:admin` socket emit. Optional admin self-recovery via `AUTH_RECOVERY_SECRET` (≥32 chars) — unset disables `/forgot-password`.
+
+### Frontend layout
+
+- `frontend/app/` — App Router pages (`login`, `forgot-password`, `me`, `employees`, `whatsapp`, `analytics`, `health-analyzer`, `admin/{activity,departments,presence,settings,users,system-health,whatsapp-status}`, root `/`). `/analytics` and `/health-analyzer` are placeholder `EmptyState` stubs ("under construction") — wired into the sidebar but not yet implemented. `/whatsapp` is the inbox; on first authed visit, `AppShell` one-shot redirects `/` → `/whatsapp` (see `frontend/components/shell/AppShell.tsx`).
+- `frontend/components/` — `AuthGate` (also wires `NotificationProvider`), `WhatsAppWidget` (inline full-page two-pane — list + chat; no floating window, no FAB), `ChatList`, `ChatPanel`, `ChatHeaderMenu` (admin-only chat rename), `QRLogin`, `Presence*`, `shell/{AppShell,Sidebar,Topbar}`, `ui/{EmptyState,...}`.
+- `frontend/lib/` — `api.ts`, `auth.ts`, `socket.ts`, `realtime.tsx`, `company-session.tsx`, `session-context.tsx`, `notification-context.tsx`, `notification-sound.ts`, `hooks/{useChats,useMessages,useSyncState}`.
+- `frontend/next.config.js` — rewrites `/api/*`, `/media/*`, `/socket.io/*` to `BACKEND_URL` so cookies stay first-party. **Two** `/socket.io/` rewrites: a literal `/socket.io/` (Next 14 collapses the trailing slash on `:path*` matching empty, breaking the polling handshake) plus `/socket.io/:path+`. `skipTrailingSlashRedirect: true` is load-bearing — don't toggle.
+
+## Conventions (load-bearing)
+
+- **Multi-tenancy:** every chat/message/media/lock/note row scopes by `session_id`. Never write a query without it.
+- **Single persistence pipeline:** new ingest paths (additional Baileys events) MUST funnel through `_persistIncomingMessage`. Don't extract into `backend/src/services/` — keeping it as a method on `WhatsAppSession` lets it touch `sock`, `room`, `syncState`, `_normalize`, and the contact map without parameter-passing churn.
+- **DLQ on persistence failure:** any insert path inside `_persistIncomingMessage` that can throw is wrapped to call `writeToDlq` instead of letting the Baileys handler crash. Don't add a code path that swallows the error silently — the DLQ is the only durability story for the down-window.
+- **Single media pipeline:** all download work goes through `downloadAndPersistMedia` (`backend/src/whatsapp/media.js`). Three call sites use it: the eager hook in `_persistIncomingMessage`, the primary REST route in `company-routes.js`, and the legacy REST route in `server.js`. Don't reintroduce inline download logic in routes.
+- **Design tokens:** `frontend/app/globals.css` + `frontend/tailwind.config.js`. **No hex in components** — use `text-text-*` / `bg-bg-*` classes. Source-of-truth `design-system/whatsapp-operations-portal/MASTER.md`.
+- **`safeText` workaround** (`backend/db.js`): strips codepoints > U+00FF before insert. Required because Postgres on Windows often defaults to WIN1252 and chokes on emoji/Hindi/Chinese. Rebuild DB as UTF8 (`template0`) and `safeText` becomes a no-op. Don't remove until prod DB confirmed UTF8 — check with `SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname='wa';` returning `UTF8`.
+- **Media safety:** `assertUnderMediaDir` (in `media.js`) guards against `..` escapes; `safeContentDispositionFilename` ASCII-encodes filenames with RFC 5987 `filename*` fallback. New media filenames namespaced `<sessionId>-<msgId>.<ext>` under `<yyyy-MM>/`. The `/media/*` static handler additionally requires auth + runs its own `..` traversal guard.
+- **Send rate cap:** `rateLimit({ capacity: SEND_RATE_CAPACITY, refillPerSec: SEND_RATE_REFILL_PER_SEC, scope: "send" })` protects the paired number from auto-ban. Maintenance routes have a stricter per-user cap (1 burst, 1 token / 120s) for the same reason.
+- **Inbox filter:** drop `@lid` and `@bot` JIDs at every ingest point (`chats.upsert`, `messaging-history.set`, `_normalize`, `_applySavedContacts`). LID → name mappings still land in `contacts` for in-group display.
+- **Locks are advisory:** never block a send because the lock is held by another user. Record the override in `agent_activity` and proceed.
+- **Notifications:** backend always emits `new_notification`; the frontend `NotificationProvider` is the only place that consults user prefs. Don't add server-side gating — it breaks the "all my devices chime consistently" UX.
+
+## Observability log keys
+
+These structured log keys (pino, via `this.log` in `WhatsAppSession` or top-level `logger`) are the contract for verification + ops dashboards. Don't rename without updating `scripts/verify-24x7.ps1`.
+
+| Key | Level | Fires when | Fields |
+|---|---|---|---|
+| `boot_start` | INFO | first line of the boot IIFE | `env` |
+| `boot_dir_ready` / `boot_dir_unwritable` | INFO/FATAL | AUTH/UPLOAD/MEDIA dir mkdir + W_OK probe | `dir`, `path` |
+| `boot_auth_hr_ready` / `boot_*_schema_ready` | INFO | each Phase 2 schema init success | — |
+| `boot_listening` | INFO | server.js Phase 3 bind | `port`, `host` |
+| `boot_resume_scheduled` | INFO | Phase 4 calls `sessionManager.start(id)` from on-disk creds | `sessionId` |
+| `boot_purged_unsupported_messages` | INFO | Phase 4 one-shot cleanup found rows | `sessionId`, `messagesDeleted` |
+| `wa_qr_emitted` | INFO | Baileys yields a new QR | `sessionId` |
+| `wa_connected` | INFO | `connection === "open"` | `phoneNumber`, `attempt`, `durationMs` |
+| `wa_connection_close` | INFO | `connection === "close"` | `code`, `loggedOut`, `durationMs` |
+| `wa_reconnect_scheduled` / `_firing` / `_failed` | INFO/ERROR | backoff timer lifecycle | `attempt`, `delayMs`, `err` |
+| `wa_watchdog_stale_forcing_reconnect` | WARN | no events for `WA_WATCHDOG_STALE_MS` while connected | `idleMs` |
+| `wa_watchdog_tick` | DEBUG | every `WA_WATCHDOG_INTERVAL_MS` heartbeat | `idleMs`, `connected`, `staleThreshold` |
+| `wa_messages_upsert` | INFO | Baileys `messages.upsert` batch handled | `count`, `type`, `touchedChats` |
+| `wa_history_set` | INFO | Baileys `messaging-history.set` chunk handled | `count`, `inserted`, `isLatest`, `progressTotal` |
+| `wa_message_persisted` | DEBUG | one row inserted via `_persistIncomingMessage` | `id`, `chatId`, `type`, `fromMe`, `source` |
+| `wa_message_skipped` | DEBUG | `_normalize` returned null (lid/bot/protocol/broadcast) | `id`, `reason`, `source` |
+| `wa_message_duplicate` | DEBUG | `insertMessage` hit `ON CONFLICT DO NOTHING` | `id`, `chatId`, `source` |
+| `media_downloaded` | DEBUG | `downloadAndPersistMedia` wrote file | `sessionId`, `chatId`, `msgId`, `bytes`, `relUrl` |
+| `media_download_failed` | WARN/ERROR | download failed (`expired:true` for 410 TTL) | `err`, `sessionId`, `chatId`, `msgId`, `expired` |
+| `eager_media_failed` | ERROR | eager hook in `_persistIncomingMessage` rejected | `err`, `msgId`, `chatId` |
+| `dlq_write_failed_critical` | ERROR | `writeToDlq` itself failed (disk full / EACCES) | `err`, `sessionId` |
+| `dlq_drain_cycle` / `dlq_drain_failed` | INFO/ERROR | scheduled `replayDlq` tick | `pending`, `replayed`, `err` |
+| `socket_emit_success` | DEBUG | live emit after persist completed | `source`, `emit_latency_ms` |
+
+Set `LOG_LEVEL=debug` in `backend/.env` to enable DEBUG rows. Default `info` keeps log volume bounded in prod.
+
+## Verification harness
+
+`scripts/verify-24x7.ps1` automates the acceptance test for 24×7 persistence:
+
+```powershell
+pwsh scripts\verify-24x7.ps1                                     # auto-detect first session
+pwsh scripts\verify-24x7.ps1 -SessionId company-mpd1v79k
+pwsh scripts\verify-24x7.ps1 -SessionId <id> -BackendLog backend.log
+```
+
+Walks: snapshot DB → prompt to close browser → prompt to send N msgs from another phone → re-snapshot → assert delta > 0, ts advanced, zero duplicates, optional log correlation. Read-only against the running DB. Safe to repeat.
+
+`scripts/dlq-recovery-test.mjs` exercises the DB-down → DLQ → recover → replay path. `scripts/verify-production.sh` is the staging/prod smoke harness.
+
+## Demo bypass (dev only)
+
+```ini
+# backend/.env
+DISABLE_AUTH=1
+# frontend/.env.local
+NEXT_PUBLIC_DISABLE_AUTH=1
+```
+
+Both gated on `NODE_ENV !== "production"`. Refuses to engage in production.
+
+## Governance
+
+`.specify/memory/constitution.md` (v1.1.0) was the binding governance doc — **the entire `.specify/` tree is currently deleted on this branch** (`002-whatsapp-portal-v2`). Restore via `git show <prev-sha>:.specify/memory/constitution.md` before amending auth/RBAC/audit/secrets/design tokens. Rules still apply.
+
+Feature specs in `specs/`:
+- `001-portal-auth-rbac` — auth + RBAC (OpenAPI contracts only on this branch)
+- `003-employee-mgmt` — HR directory (OpenAPI contracts only)
+- `004-multi-session-portal` — multi-session model (predecessor to current shared-inbox surface)
+- `005-shared-company-inbox/DESIGN.md` — deleted on this branch; fetch from git history if needed.
+
+## Manual history sync
+
+Two paths, same engine:
+
+- `POST /api/wa/company/sync` (admin/operator) — legacy admin-gated. Walks top N chats by recency and calls `sock.fetchMessageHistory(perChat, oldest.key, oldest.ts)` for each. Results land via `messaging-history.set` → `_persistIncomingMessage`; duplicates dropped by `(session_id, chat_id, id)` PK. Idempotent against concurrent runs (409). Auto-fires once 12s after pair completes. Every run recorded in `wa_sync_logs` (`trigger`, `started_at`, `chats_added`, `messages_added`, `contacts_added`, `status`).
+- `POST /api/whatsapp/{resync,recover}` (any authed user) — the UI toolbar surface; same engine, stricter per-user rate cap. `recover` is a wider sweep (~7 days back, more chats). Emits `history_updated` on success.
+
+UI: refresh icon in WhatsApp panel header.
+
+## Env vars worth knowing
+
+Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP_ADMIN_*`):
+
+- `AUTH_DIR`, `MEDIA_DIR`, `UPLOAD_DIR`, `DLQ_DIR` — persistent volume mounts; all validated writable at boot.
+- `HOST` (`::`) — listener bind address. Keep dual-stack on Windows.
+- `WA_WATCHDOG_INTERVAL_MS` (60_000), `WA_WATCHDOG_STALE_MS` (600_000) — half-open socket detection.
+- `DLQ_REPLAY_INTERVAL_MS` (300_000) — background DLQ drain cadence.
+- `SEND_RATE_CAPACITY` (20), `SEND_RATE_REFILL_PER_SEC` (5) — anti-ban send cap.
+- `JSON_BODY_LIMIT` (1mb), `UPLOAD_MAX_BYTES` (25 MiB), `TRUST_PROXY` (1).
+- `BCRYPT_COST` (12), `AUDIT_RETENTION_DAYS` (180), `AUTH_RECOVERY_SECRET` (optional).
+- `LOG_LEVEL` (info in prod, debug elsewhere — pino, PII paths redacted regardless).
+- `PG_POOL_MAX`, `PG_STATEMENT_TIMEOUT_MS`, `PG_IDLE_TX_TIMEOUT_MS`, `SESSION_CACHE_*`, `SYNC_IDLE_MS` — perf knobs.
+- `UPLOADS_TTL_DAYS` (30) — age threshold for `npm run media:cleanup`. `DRY_RUN=1` flips the script to log-only.
+- `SOCKET_CORS_ORIGIN` — overrides `FRONTEND_ORIGIN` for socket.io CORS; comma-separated list allowed.
+- `BACKUP_DIR`, `BACKUP_RETENTION_DAYS` (14) — used by `scripts/backup.sh`.
+- `SKIP_DB=1` — in-memory chat-only dev mode; auth still needs Postgres; prod boot refuses.
+
+## Gotchas
+
+- **`backend/server.js` has an embedded NUL byte** inside a regex character class (`/[\x00-\x1f\x7f]/g` written as a literal NUL by a prior PowerShell write). Valid JavaScript — runs fine — but `grep`/`rg` / `git diff` treat the file as binary. Use the `Read`/`Edit` tools (they decode UTF-8 correctly); use `grep -a` if you really need shell grep. Worth fixing in a follow-up by rewriting the file as clean UTF-8 with explicit escapes.
+- **PM2 on local dev needs `--env development`.** `ecosystem.config.cjs` sets `NODE_ENV=production` by default. In prod that's correct — cookies become `SameSite=None; Secure` and require HTTPS. On plain-HTTP localhost, browsers silently drop those cookies, producing an infinite `/login?next=...` redirect loop. Always start local PM2 as `pm2 start ecosystem.config.cjs --env development` (uses the `env_development` block); reserve the bare command for prod hosts behind TLS.
+- **No migration tool.** All schema changes go through `CREATE TABLE IF NOT EXISTS` + `ALTER TABLE … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema` function. Don't introduce a runtime migration without re-architecting boot.
+- **`/media/*` requires auth.** It is NOT a public static mount — frontend `<img src="/media/...">` works only because `next.config.js` forwards cookies on the `/media/:path*` rewrite. Hot-linking from outside the portal will 401.
+- **Constitution + render.yaml + DEPLOY.md + .vercelignore + `baileys Readme doc.md`** all deleted on this branch. If a workflow refers to them, fetch from git history. Current deploy notes live in `docs/deploy.md` + `docs/backup-restore.md`.
+
+## Key paths
+
+- `backend/server.js` — HTTP + Socket.IO + media static + boot phases + graceful shutdown + DLQ scheduling
+- `backend/src/index.js` — Phase 1 mount
+- `backend/src/whatsapp/sessionManager.js` — Baileys lifecycle, watchdog, `_persistIncomingMessage` (eager-media + DLQ + `new_notification` emit)
+- `backend/src/whatsapp/media.js` — shared download / dedupe / concurrency / year-month layout helper
+- `backend/src/whatsapp/avatars.js` — profile-pic fetch / cache / 24h refresh / backfill
+- `backend/src/whatsapp/dlq.js` — append-only JSONL DLQ + `replayDlq`
+- `backend/src/whatsapp/company-routes.js` — shared inbox REST (incl. `/connection-events`)
+- `backend/src/whatsapp/collab-routes.js` + `collab.js` — locks, notes, agent activity
+- `backend/src/whatsapp/maintenance-routes.js` — `/api/whatsapp/{resync,recover}` for non-admin self-service
+- `backend/src/whatsapp/events.js` — `wa_connection_events` schema + recorder (`recordConnectionEvent`, `endOpenConnectionEvent`)
+- `backend/src/whatsapp/db.js` — `whatsapp_sessions`, `wa_sync_logs`, `contacts`
+- `backend/src/routes/system.js` — `/api/system/{health,realtime,stats}` admin observability
+- `backend/src/notifications/{db,routes}.js` — per-user notification preferences
+- `backend/scripts/media-cleanup.js` — standalone uploads sweep; realpath-gates writes under `uploads/`, allow-lists extensions, nulls matching `messages.media_url` rows. Safe to cron next to live backend; no Baileys/Socket.IO/Express deps.
+- `backend/db.js` — `chats`, `messages`, helpers (`getAllChats`, `getMessages`, `getMessageRaw`, `markMediaDownloaded`, `safeText`, `purgeUnsupportedMessages`)
+- `backend/src/auth/config.js` — env validation, cookie name, prod gates
+- `frontend/lib/realtime.tsx` + `frontend/lib/company-session.tsx` + `frontend/lib/notification-context.tsx` — socket, session, notification contexts
+- `frontend/app/whatsapp/page.tsx` — `/whatsapp` route host for the inline `WhatsAppWidget`
+- `frontend/next.config.js` — backend proxy rewrites + security headers
+- `ecosystem.config.cjs` — PM2 prod runner
+- `scripts/backup.sh` — full snapshot (DB + AUTH_DIR + MEDIA_DIR + DLQ_DIR)
+- `docs/deploy.md`, `docs/backup-restore.md` — deployment + recovery runbooks
+- `IMPLEMENTATION_PLAN.md` — north star for current 002 branch work
