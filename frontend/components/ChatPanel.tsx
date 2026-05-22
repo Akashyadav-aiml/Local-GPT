@@ -581,6 +581,10 @@ function Bubble({
 }) {
   const me = m.fromMe;
   const time = formatMessageTime(m.ts);
+  // Media bubbles hug their content with tight padding (WhatsApp-style); text
+  // bubbles keep the roomier text padding. MediaSlot renders nothing for type
+  // "text", so this also answers "is there a media card in this bubble?".
+  const isMedia = m.type !== "text";
   // Incoming group bubbles get a "+<phone> ~<name>" header matching the
   // WhatsApp Web style. Outgoing bubbles never show a phone label —
   // portalSenderLabel still drives the operator badge below.
@@ -611,7 +615,10 @@ function Bubble({
           // own mobile bubble width); desktop tightens to 65% so a wide
           // screen doesn't render a single-row bubble that spans half the
           // monitor.
-          "relative max-w-[85%] md:max-w-[65%] min-w-0 px-2.5 py-1.5 text-[14.2px] leading-[19px] whitespace-pre-wrap [overflow-wrap:anywhere]",
+          "relative max-w-[85%] md:max-w-[65%] min-w-0 text-[14.2px] leading-[19px] whitespace-pre-wrap [overflow-wrap:anywhere]",
+          // Tight padding for media so the bubble wraps the preview/tile
+          // instead of framing it in empty space; text keeps its roomier pad.
+          isMedia ? "p-1" : "px-2.5 py-1.5",
           me ? "bg-wa-out text-wa-text" : "bg-wa-in text-wa-text",
           grouped
             ? "rounded-bubble"
@@ -659,7 +666,7 @@ function Bubble({
           </div>
         )}
         <MediaSlot sessionId={sessionId} m={m} me={me} />
-        {m.text && <div className="pr-14">{m.text}</div>}
+        {m.text && <div className={clsx("pr-14", isMedia && "px-1.5 pb-0.5")}>{m.text}</div>}
         <div className="float-right -mb-1 ml-2 mt-0.5 flex items-center gap-1 text-[11px] text-wa-text-muted leading-none">
           <span>{time}</span>
           <StatusTick status={m.status} me={me} />
@@ -844,7 +851,7 @@ function ImageMedia({ src }: { src: string }) {
       onClick={() => {
         if (src) window.open(src, "_blank", "noopener,noreferrer");
       }}
-      className="rounded-md mb-1 max-h-80 max-w-full object-cover cursor-pointer"
+      className="rounded-md mb-1 max-h-80 max-w-full object-contain cursor-pointer"
     />
   );
 }
