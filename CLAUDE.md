@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 4XBO Portal — internal operations portal with a **shared company WhatsApp inbox** (Baileys), employee directory, RBAC, audit log, real-time presence, admin activity tracking, and multi-agent collaboration (chat locks + internal notes). Quick-start in `README.md`; detailed product doc in `project.md`. Design north star is `IMPLEMENTATION_PLAN.md` (persistent 24×7 sync).
 
-> **No git history available.** This working copy has no `.git` directory. The original was branch `002-whatsapp-portal-v2`, but any instruction below to `git show <prev-sha>:…` or "fetch from git history" cannot run here — those deleted files (`.specify/` tree, constitution, `render.yaml`, `DEPLOY.md`, etc.) are simply gone unless re-supplied. Don't attempt git commands; this is not a repo.
+> **Git history is shallow.** This is a git repo on branch `main` (remote `origin`), but it has a single squashed `Initial commit` — there is no pre-history. Any instruction below to `git show <prev-sha>:…` or "fetch from git history" cannot recover the files it references (`.specify/` tree, constitution, `render.yaml`, `DEPLOY.md`, `specs/005-shared-company-inbox/`, etc.) — they were never committed here and are gone unless re-supplied. The original lineage was branch `002-whatsapp-portal-v2`; treat references to it as historical context only.
 
 Stack: Next.js 14 (App Router) + React 18 + TS + Tailwind on the frontend; Node 20 (engines `>=20 <23`) + Express 4 + Socket.IO + Baileys 6.7 (`@whiskeysockets/baileys`) on the backend; PostgreSQL 14+.
 
@@ -229,6 +229,19 @@ Walks: snapshot DB → prompt to close browser → prompt to send N msgs from an
 
 `scripts/dlq-recovery-test.mjs` exercises the DB-down → DLQ → recover → replay path. `scripts/verify-production.sh` is the staging/prod smoke harness.
 
+### Notification verification
+
+`docs/notification-testing.md` is the **manual** two-device acceptance pass for the shared-inbox notification system (sound + desktop popup + unread badge + tab title). Run it before merging notification changes. It covers:
+
+- shared notifications (every logged-in role alerts)
+- active-reader suppression (no sound/popup on the chat you're reading + visible)
+- flood protection (burst collapses to one `Name (N new messages)` card, one debounced ding)
+- browser-minimized behaviour (popup still fires)
+- WhatsApp reconnect (history replay is `source:"history"` → **no** `[NOTIFICATION_SENT]`, so no storm)
+- mute + quiet hours (no alert, badge still increments)
+
+Each step is tied to an observable log signal so a pass is objective, not eyeballed: backend `[NOTIFICATION_SENT]` and frontend-console `[POPUP_SHOWN]` / `[SOUND_PLAYED]` / `[NOTIFICATION_SKIPPED]{reason}`. The persistence/reconnect mechanics behind those tests are also exercised automatically by `scripts/verify-24x7.ps1`.
+
 ## Demo bypass (dev only)
 
 ```ini
@@ -242,13 +255,14 @@ Both gated on `NODE_ENV !== "production"`. Refuses to engage in production.
 
 ## Governance
 
-`.specify/memory/constitution.md` (v1.1.0) was the binding governance doc — **the entire `.specify/` tree is currently deleted on this branch** (`002-whatsapp-portal-v2`). Restore via `git show <prev-sha>:.specify/memory/constitution.md` before amending auth/RBAC/audit/secrets/design tokens. Rules still apply.
+`.specify/memory/constitution.md` (v1.1.0) was the binding governance doc — **the entire `.specify/` tree is absent from this repo** and not recoverable from the single-commit history. Its rules (auth/RBAC/audit/secrets/design-token governance) still apply; re-supply the file if you need to amend them.
 
-Feature specs in `specs/`:
-- `001-portal-auth-rbac` — auth + RBAC (OpenAPI contracts only on this branch)
+Feature specs present in `specs/`:
+- `001-portal-auth-rbac` — auth + RBAC (OpenAPI contracts only)
 - `003-employee-mgmt` — HR directory (OpenAPI contracts only)
 - `004-multi-session-portal` — multi-session model (predecessor to current shared-inbox surface)
-- `005-shared-company-inbox/DESIGN.md` — deleted on this branch; fetch from git history if needed.
+
+`005-shared-company-inbox/DESIGN.md` is referenced elsewhere but is **not present** in this repo and not in git history — re-supply it if needed.
 
 ## Manual history sync
 
@@ -283,7 +297,7 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - **PM2 on local dev needs `--env development`.** `ecosystem.config.cjs` sets `NODE_ENV=production` by default. In prod that's correct — cookies become `SameSite=None; Secure` and require HTTPS. On plain-HTTP localhost, browsers silently drop those cookies, producing an infinite `/login?next=...` redirect loop. Always start local PM2 as `pm2 start ecosystem.config.cjs --env development` (uses the `env_development` block); reserve the bare command for prod hosts behind TLS.
 - **No migration tool.** All schema changes go through `CREATE TABLE IF NOT EXISTS` + `ALTER TABLE … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema` function. Don't introduce a runtime migration without re-architecting boot.
 - **`/media/*` requires auth.** It is NOT a public static mount — frontend `<img src="/media/...">` works only because `next.config.js` forwards cookies on the `/media/:path*` rewrite. Hot-linking from outside the portal will 401.
-- **Constitution + render.yaml + DEPLOY.md + .vercelignore + `baileys Readme doc.md`** all deleted on this branch. If a workflow refers to them, fetch from git history. Current deploy notes live in `docs/deploy.md` + `docs/backup-restore.md`.
+- **Constitution + render.yaml + DEPLOY.md + .vercelignore + `baileys Readme doc.md`** are absent from this repo and not in the single-commit git history — they cannot be fetched, only re-supplied. Current deploy notes live in `docs/deploy.md` + `docs/backup-restore.md`.
 
 ## Key paths
 

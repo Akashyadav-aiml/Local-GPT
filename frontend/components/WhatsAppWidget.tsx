@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import clsx from "clsx";
 import {
   Search,
@@ -86,6 +87,20 @@ export default function WhatsAppWidget() {
     setActiveChatId(null);
     setFilter("");
   }, [sessionId]);
+
+  // Deep link from a desktop-notification click: `/whatsapp?chat=<jid>`.
+  // Open that conversation, then strip the param so a refresh or back-nav
+  // doesn't re-trigger it. The chat row may not be in `chats` yet (still
+  // loading) — setting the id eagerly is fine; the panel resolves it once
+  // the list arrives.
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const chatParam = searchParams.get("chat");
+  useEffect(() => {
+    if (!chatParam) return;
+    setActiveChatId(chatParam);
+    router.replace("/whatsapp", { scroll: false });
+  }, [chatParam, router]);
 
   // Mirror the locally-selected chat into the notification provider so the
   // sound suppresses correctly when the user is actively reading the same

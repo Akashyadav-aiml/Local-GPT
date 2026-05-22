@@ -5,7 +5,7 @@ import { hashPassword, verifyPassword, validatePasswordPolicy } from "../auth/pa
 import { createSession, revokeSession, revokeAllForUser } from "../auth/sessions.js";
 import { isLockedOut, isRateLimited, recordAttempt } from "../auth/lockout.js";
 import { audit, ipOf } from "../auth/audit.js";
-import { SESSION_COOKIE, CSRF_COOKIE, SESSION_COOKIE_BASE, COOKIE_SAMESITE, isProd, getRecoverySecret, isRecoveryEnabled } from "../auth/config.js";
+import { SESSION_COOKIE, CSRF_COOKIE, SESSION_COOKIE_BASE, COOKIE_SAMESITE, COOKIE_SECURE, getRecoverySecret, isRecoveryEnabled } from "../auth/config.js";
 import { requireAuth, parseCookies } from "../middleware/requireAuth.js";
 import { requireCsrf } from "../middleware/requireCsrf.js";
 import { setStatus as setPresenceStatus } from "../presence/db.js";
@@ -55,7 +55,7 @@ function permissionsFor(role) {
 const router = express.Router();
 
 function setSessionCookies(res, sid, csrf) {
-  const secure = isProd();
+  const secure = COOKIE_SECURE;
   res.append(
     "Set-Cookie",
     cookie.serialize(SESSION_COOKIE, sid, {
@@ -77,7 +77,7 @@ function setSessionCookies(res, sid, csrf) {
 }
 
 function clearSessionCookies(res) {
-  const secure = isProd();
+  const secure = COOKIE_SECURE;
   res.append(
     "Set-Cookie",
     cookie.serialize(SESSION_COOKIE, "", {

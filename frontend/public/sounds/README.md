@@ -1,9 +1,14 @@
 # Frontend audio assets
 
-`incoming.mp3` MUST exist at `frontend/public/sounds/incoming.mp3` for the
-inbox chime to play. It is referenced from `frontend/lib/notification-sound.ts`
-at the relative URL `/sounds/incoming.mp3` (Next.js serves `public/` at the
-site root).
+The shipped chime is **`incoming.wav`** (16-bit PCM, mono, 44.1 kHz, ~0.38 s).
+It is referenced from `frontend/lib/notification-sound.ts` at the relative URL
+`/sounds/incoming.wav` (Next.js serves `public/` at the site root).
+
+WAV was chosen over MP3 deliberately: `HTMLAudioElement` plays PCM WAV natively
+in every supported browser, it's lossless, and at this length it's ~33 KB — no
+encoder dependency, nothing to mislabel. To use an MP3 instead, drop
+`incoming.mp3` alongside it and change the single `SOUND_URL` constant in
+`notification-sound.ts`. No other code depends on the extension.
 
 ## Requirements
 

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import clsx from "clsx";
 import { motion, AnimatePresence } from "framer-motion";
+import { useNotifications } from "@/lib/hooks/useNotifications";
 import {
   Users,
   MessageSquare,
@@ -13,6 +14,7 @@ import {
   LayoutDashboard,
   Building2,
   ShieldCheck,
+  Bell,
   PanelLeftClose,
   PanelLeftOpen,
 } from "lucide-react";
@@ -30,6 +32,7 @@ type NavItem = {
 const MENU: NavItem[] = [
   { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
   { href: "/employees", label: "Employees", icon: Users },
+  { href: "/settings/notifications", label: "Notifications", icon: Bell },
 ];
 const NAV: NavItem[] = [];
 const ADMIN_NAV: NavItem[] = [];
@@ -47,6 +50,8 @@ export function Sidebar({
 }) {
   const path = usePathname() || "";
   const [collapsed, setCollapsed] = useState(false);
+  const { unreadTotal } = useNotifications();
+  const unreadLabel = unreadTotal > 99 ? "99+" : String(unreadTotal);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -88,13 +93,29 @@ export function Sidebar({
             : "text-text-secondary hover:bg-bg-elevated hover:text-text-primary",
         )}
       >
-        <MessageSquare
-          size={18}
-          strokeWidth={waActive ? 2.2 : 1.8}
-          className="shrink-0"
-        />
+        <span className="relative shrink-0">
+          <MessageSquare
+            size={18}
+            strokeWidth={waActive ? 2.2 : 1.8}
+          />
+          {/* Collapsed rail: dot anchored to the icon since the label/count
+              is hidden. */}
+          {collapsed && unreadTotal > 0 && (
+            <span
+              className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-status-online text-bg-base text-[10px] font-bold inline-flex items-center justify-center"
+              aria-hidden
+            >
+              {unreadLabel}
+            </span>
+          )}
+        </span>
         {!collapsed && <span className="truncate">WhatsApp</span>}
-        {waActive && !collapsed && (
+        {!collapsed && unreadTotal > 0 && (
+          <span className="ml-auto min-w-[20px] h-5 px-1.5 rounded-full bg-status-online text-bg-base text-[11px] font-bold inline-flex items-center justify-center shrink-0">
+            {unreadLabel}
+          </span>
+        )}
+        {waActive && !collapsed && unreadTotal === 0 && (
           <motion.span
             layoutId="active-pill"
             className="ml-auto w-1.5 h-1.5 rounded-full bg-text-accent"

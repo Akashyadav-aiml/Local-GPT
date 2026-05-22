@@ -1,16 +1,25 @@
 "use client";
 
 /**
- * NotificationProvider — wires the incoming-message chime to:
- *   * Socket: subscribes to `new_notification` on the shared Realtime socket.
- *   * User settings: GET /api/notification-settings on boot, PATCH on toggle.
- *   * Active chat: components call setActiveChatId(id) so we DON'T chime
- *     when the same conversation the user is reading right now receives a
- *     new message AND the tab is visible.
- *   * Tab visibility: chimes still fire when the tab is hidden, even on
- *     the active chat — the user can't see the new bubble.
+ * NotificationProvider — the SINGLE subscriber to the realtime notification +
+ * chat-delta stream. Owns everything a new inbound WhatsApp message triggers:
  *
- * Mount once in AuthGate after RealtimeProvider + CompanySessionProvider.
+ *   * Sound chime          — `notificationSound` (single audio element, debounced)
+ *   * Desktop popup         — `notificationDesktop` (Web Notifications API)
+ *   * Global unread total   — derived from the authoritative `chats` /
+ *                             `chat:update` socket payloads (+ a REST seed),
+ *                             so the sidebar badge and tab title stay correct
+ *                             from any page, with no manual increment guesswork.
+ *   * Browser tab title     — `(N) 4XBO Portal` prefix while unread > 0.
+ *
+ * Why one provider owns all of it:
+ *   - Exactly one `new_notification` listener exists (spec rule #5). The shared
+ *     `useSocketEvent` does socket.off → socket.on with cleanup, so even across
+ *     reconnects and Fast-Refresh there is never a duplicate handler.
+ *   - The chime/popup share one suppression policy (active chat + visibility +
+ *     mute + quiet hours), defined once here.
+ *
+ * Mount once in AuthGate AFTER RealtimeProvider + CompanySessionProvider.
  */
 
 import {
@@ -22,18 +31,26 @@ import {
   useRef,
   useState,
 } from "react";
+import { useRouter } from "next/navigation";
 
-import { getJSON, patchJSON } from "@/lib/api";
-import { useSocketEvent } from "@/lib/realtime";
+import { getJSON, patchJSON, mediaUrl } from "@/lib/api";
+import { useSocketEvent, useOnReconnect } from "@/lib/realtime";
 import { notificationSound } from "@/lib/notification-sound";
+import {
+  notificationDesktop,
+  type DesktopPermission,
+} from "@/lib/notification-desktop";
+import { useCompanySession } from "@/lib/company-session";
 import { useAuth } from "@/components/AuthGate";
+import type { Chat } from "@/lib/types";
 
 export type NotificationSettings = {
   soundEnabled: boolean;
-  volume: number;                  // 0..100
-  muteUntil: number | null;        // ms since epoch
-  quietHoursStart: number | null;  // 0..23
-  quietHoursEnd: number | null;    // 0..23
+  desktopEnabled: boolean;
+  volume: number; // 0..100
+  muteUntil: number | null; // ms since epoch
+  quietHoursStart: number | null; // 0..23
+  quietHoursEnd: number | null; // 0..23
   updatedAt?: number;
 };
 
@@ -43,12 +60,20 @@ type NotificationPayload = {
   messageId: string;
   customerName: string | null;
   preview: string;
+  avatar?: string | null;
   ts: number;
+  timestamp?: number;
   incoming: boolean;
 };
 
 type Ctx = {
   settings: NotificationSettings | null;
+  /** Live count summed across all chats (drives sidebar badge + tab title). */
+  unreadTotal: number;
+  /** Current desktop-notification permission state. */
+  desktopPermission: DesktopPermission;
+  /** Prompt for desktop permission. Call from a click handler. */
+  requestDesktopPermission: () => Promise<DesktopPermission>;
   setActiveChatId: (id: string | null) => void;
   updateSettings: (patch: Partial<NotificationSettings>) => Promise<void>;
   refreshSettings: () => Promise<void>;
@@ -57,6 +82,11 @@ type Ctx = {
 const NotificationCtx = createContext<Ctx | null>(null);
 
 const SETTINGS_PATH = "/api/notification-settings";
+const BASE_TITLE = "4XBO Portal";
+// A burst of messages from the same chat collapses into ONE desktop card
+// ("Rahul (4 new messages)"). The running count resets after this much quiet
+// so a later lone message shows the normal "Name: preview" form again.
+const AGG_IDLE_MS = 30_000;
 
 function inQuietHours(start: number | null, end: number | null) {
   if (start === null || end === null) return false;
@@ -67,19 +97,67 @@ function inQuietHours(start: number | null, end: number | null) {
   return h >= start || h < end;
 }
 
+function isMuted(s: NotificationSettings) {
+  return !!s.muteUntil && Date.now() < s.muteUntil;
+}
+
+/** True when the user has clearly already seen this message → no alert. */
+function isReadingNow(activeChatId: string | null, payloadChatId: string, visible: boolean) {
+  return !!activeChatId && activeChatId === payloadChatId && visible;
+}
+
 export function NotificationProvider({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
-  const [settings, setSettings] = useState<NotificationSettings | null>(null);
+  const { state: company } = useCompanySession();
+  const router = useRouter();
 
-  // Refs — read inside the socket handler, never trigger re-subscription.
+  const [settings, setSettings] = useState<NotificationSettings | null>(null);
+  const [unreadTotal, setUnreadTotal] = useState(0);
+  const [desktopPermission, setDesktopPermission] = useState<DesktopPermission>(
+    notificationDesktop.permission
+  );
+
+  // Refs — read inside socket handlers, never trigger re-subscription.
   const settingsRef = useRef<NotificationSettings | null>(null);
   const activeChatRef = useRef<string | null>(null);
   const visibleRef = useRef<boolean>(true);
+  // chatId → unread count. Source of truth for the global badge; rebuilt from
+  // the `chats` full-list broadcast, patched by `chat:update` deltas.
+  const unreadMapRef = useRef<Map<string, number>>(new Map());
+  // chatId → avatar URL, harvested from the same payloads so a desktop popup
+  // can show the customer's picture without its own fetch.
+  const avatarMapRef = useRef<Map<string, string | null>>(new Map());
+  // chatId → running popup-aggregation count + its idle-reset timer. Drives
+  // the "(N new messages)" collapse so a chatty customer can't stack cards.
+  const popupAggRef = useRef<Map<string, { count: number; timer: ReturnType<typeof setTimeout> | null }>>(
+    new Map()
+  );
+  // Last unread total we logged, so [UNREAD_UPDATED] fires only on change
+  // (the chats/chat:update path recomputes far more often than the value moves).
+  const lastLoggedUnreadRef = useRef<number | null>(null);
 
-  // Mirror state into ref so the socket handler always sees the latest.
   settingsRef.current = settings;
 
-  // Init audio + visibility watcher once.
+  const connected = !!user && company.connected;
+
+  // ---- popup flood protection (per-chat aggregation) ----
+  const clearAggregate = useCallback((chatId: string) => {
+    const cur = popupAggRef.current.get(chatId);
+    if (cur?.timer) clearTimeout(cur.timer);
+    popupAggRef.current.delete(chatId);
+  }, []);
+
+  const bumpAggregate = useCallback((chatId: string) => {
+    const m = popupAggRef.current;
+    const cur = m.get(chatId);
+    if (cur?.timer) clearTimeout(cur.timer);
+    const count = (cur?.count ?? 0) + 1;
+    const timer = setTimeout(() => m.delete(chatId), AGG_IDLE_MS);
+    m.set(chatId, { count, timer });
+    return count;
+  }, []);
+
+  // ---- audio + visibility wiring (once) ----
   useEffect(() => {
     notificationSound.init();
     if (typeof document === "undefined") return;
@@ -91,8 +169,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
 
-  // Load settings on user change. Defaults are applied server-side, so a
-  // fresh user lands on { soundEnabled: true, volume: 80, ... }.
+  // ---- settings load ----
   const refreshSettings = useCallback(async () => {
     if (!user) {
       setSettings(null);
@@ -103,11 +180,10 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       setSettings(s);
       notificationSound.setVolume((s?.volume ?? 80) / 100);
     } catch {
-      // Endpoint missing or auth failed — fall back to permissive defaults
-      // so the UI keeps working. Users without a row land on the create
-      // path on their next request.
+      // Endpoint missing / transient — permissive defaults keep the UI usable.
       const fallback: NotificationSettings = {
         soundEnabled: true,
+        desktopEnabled: true,
         volume: 80,
         muteUntil: null,
         quietHoursStart: null,
@@ -122,29 +198,191 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     refreshSettings();
   }, [refreshSettings]);
 
-  // Subscribe to the socket event. useSocketEvent handles attach/detach
-  // and survives socket reconnects.
-  useSocketEvent<NotificationPayload>("new_notification", (payload) => {
-    if (!payload || !payload.incoming) return;
-    if (!user) return;
-    const s = settingsRef.current;
-    if (!s || !s.soundEnabled) return;
-    if (s.muteUntil && Date.now() < s.muteUntil) return;
-    if (inQuietHours(s.quietHoursStart, s.quietHoursEnd)) return;
+  // ---- global unread total ----
+  const recomputeUnread = useCallback(() => {
+    let total = 0;
+    for (const n of unreadMapRef.current.values()) total += n > 0 ? n : 0;
+    setUnreadTotal(total);
+    if (lastLoggedUnreadRef.current !== total) {
+      lastLoggedUnreadRef.current = total;
+      // eslint-disable-next-line no-console
+      console.info("[UNREAD_UPDATED]", { total });
+    }
+  }, []);
 
-    // Suppress the chime ONLY when both conditions hold:
-    //   * the user is actively reading the same chat AND
-    //   * the tab is visible.
-    // If either is false (different chat OR tab hidden), the user has not
-    // necessarily seen the message yet and the chime is justified.
-    const sameChat = activeChatRef.current && activeChatRef.current === payload.chatId;
-    if (sameChat && visibleRef.current) return;
+  const ingestChats = useCallback(
+    (list: Chat[]) => {
+      const um = new Map<string, number>();
+      const am = avatarMapRef.current;
+      for (const c of list) {
+        if (!c?.id) continue;
+        um.set(c.id, c.unread || 0);
+        if ("avatarUrl" in c) am.set(c.id, c.avatarUrl ?? null);
+      }
+      unreadMapRef.current = um;
+      recomputeUnread();
+    },
+    [recomputeUnread]
+  );
 
-    notificationSound.play();
+  const ingestChatDelta = useCallback(
+    (c: Chat) => {
+      if (!c?.id) return;
+      // A delta may omit `unread` (e.g. an avatar-only patch). Only overwrite
+      // when the field is present, otherwise keep the last known count.
+      if (typeof c.unread === "number") {
+        unreadMapRef.current.set(c.id, c.unread);
+        // Read elsewhere (or marked read on open) → drop any pending popup
+        // tally so the next inbound starts a fresh "Name: preview" card.
+        if (c.unread === 0) clearAggregate(c.id);
+      } else if (!unreadMapRef.current.has(c.id)) {
+        unreadMapRef.current.set(c.id, 0);
+      }
+      if ("avatarUrl" in c) avatarMapRef.current.set(c.id, c.avatarUrl ?? null);
+      recomputeUnread();
+    },
+    [recomputeUnread, clearAggregate]
+  );
+
+  // Seed from REST whenever the company session is connected. The backend is
+  // the source of truth for unread counts; socket deltas keep it live after.
+  const seedUnread = useCallback(async () => {
+    if (!connected) {
+      unreadMapRef.current = new Map();
+      avatarMapRef.current = new Map();
+      setUnreadTotal(0);
+      return;
+    }
+    try {
+      const list = await getJSON<Chat[]>("/api/wa/company/chats");
+      ingestChats(list);
+    } catch {
+      // Socket `chats` broadcast will repopulate.
+    }
+  }, [connected, ingestChats]);
+
+  useEffect(() => {
+    seedUnread();
+  }, [seedUnread]);
+
+  useOnReconnect(() => {
+    seedUnread();
   });
 
-  const setActiveChatId = useCallback((id: string | null) => {
-    activeChatRef.current = id;
+  // Tab returning to foreground = soft reconnect; counts may have moved while
+  // hidden. Debounced so rapid alt-tabs don't fan out fetches.
+  const lastSeedAtRef = useRef(0);
+  useEffect(() => {
+    if (!connected) return;
+    const onVis = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastSeedAtRef.current < 5000) return;
+      lastSeedAtRef.current = now;
+      seedUnread();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [connected, seedUnread]);
+
+  useSocketEvent<Chat[]>("chats", (list) => {
+    if (Array.isArray(list)) ingestChats(list);
+  });
+  useSocketEvent<Chat>("chat:update", (c) => {
+    if (c?.id) ingestChatDelta(c);
+  });
+
+  // ---- browser tab title ----
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    // Strip any prior "(n) " prefix so we never compound it.
+    const clean = document.title.replace(/^\(\d+\)\s*/, "") || BASE_TITLE;
+    document.title = unreadTotal > 0 ? `(${unreadTotal}) ${clean}` : clean;
+  }, [unreadTotal]);
+
+  // ---- the one notification handler ----
+  useSocketEvent<NotificationPayload>("new_notification", (payload) => {
+    if (!payload || !payload.incoming || !user) return;
+    const s = settingsRef.current;
+    if (!s) return;
+
+    const reading = isReadingNow(activeChatRef.current, payload.chatId, visibleRef.current);
+    const muted = isMuted(s);
+    const quiet = inQuietHours(s.quietHoursStart, s.quietHoursEnd);
+
+    // Sound — suppressed when reading the same chat (visible), muted, in quiet
+    // hours, or the user disabled it.
+    if (!s.soundEnabled || muted || quiet || reading) {
+      // eslint-disable-next-line no-console
+      console.info("[NOTIFICATION_SKIPPED]", {
+        channel: "sound",
+        messageId: payload.messageId,
+        reason: !s.soundEnabled ? "disabled" : muted ? "muted" : quiet ? "quiet_hours" : "reading",
+      });
+    } else {
+      notificationSound.play();
+    }
+
+    // Desktop popup — same do-not-disturb policy, plus permission + opt-in.
+    const canPopup =
+      s.desktopEnabled &&
+      notificationDesktop.permission === "granted" &&
+      !muted &&
+      !quiet &&
+      !reading;
+    if (!canPopup) {
+      // eslint-disable-next-line no-console
+      console.info("[NOTIFICATION_SKIPPED]", {
+        channel: "desktop",
+        messageId: payload.messageId,
+        reason: !s.desktopEnabled
+          ? "disabled"
+          : notificationDesktop.permission !== "granted"
+            ? "no_permission"
+            : muted
+              ? "muted"
+              : quiet
+                ? "quiet_hours"
+                : "reading",
+      });
+      return;
+    }
+
+    const avatar = avatarMapRef.current.get(payload.chatId) ?? payload.avatar ?? null;
+    const name = payload.customerName || "WhatsApp";
+    // Flood protection: collapse a burst from one chat into a single OS card
+    // that updates its count, rather than stacking N cards.
+    const count = bumpAggregate(payload.chatId);
+    const body =
+      count > 1
+        ? `${name} (${count} new messages)`
+        : `${name}: ${payload.preview || ""}`.trim();
+    notificationDesktop.show({
+      title: "New WhatsApp Message",
+      body,
+      icon: avatar ? mediaUrl(avatar) : undefined,
+      // tag = chatId → the OS replaces the prior card for this chat instead of
+      // adding another (messageId would stack one per message).
+      tag: payload.chatId,
+      onClick: () => {
+        router.push(`/whatsapp?chat=${encodeURIComponent(payload.chatId)}`);
+      },
+    });
+  });
+
+  const setActiveChatId = useCallback(
+    (id: string | null) => {
+      activeChatRef.current = id;
+      // Opening a chat = the user is now reading it; reset its popup tally.
+      if (id) clearAggregate(id);
+    },
+    [clearAggregate]
+  );
+
+  const requestDesktopPermission = useCallback(async () => {
+    const result = await notificationDesktop.requestPermission();
+    setDesktopPermission(result);
+    return result;
   }, []);
 
   const updateSettings = useCallback(async (patch: Partial<NotificationSettings>) => {
@@ -154,15 +392,32 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   }, []);
 
   const value = useMemo<Ctx>(
-    () => ({ settings, setActiveChatId, updateSettings, refreshSettings }),
-    [settings, setActiveChatId, updateSettings, refreshSettings]
+    () => ({
+      settings,
+      unreadTotal,
+      desktopPermission,
+      requestDesktopPermission,
+      setActiveChatId,
+      updateSettings,
+      refreshSettings,
+    }),
+    [
+      settings,
+      unreadTotal,
+      desktopPermission,
+      requestDesktopPermission,
+      setActiveChatId,
+      updateSettings,
+      refreshSettings,
+    ]
   );
 
   return <NotificationCtx.Provider value={value}>{children}</NotificationCtx.Provider>;
 }
 
 /**
- * Full notification context: settings, mutation, active-chat hook.
+ * Full notification context: settings, mutation, unread total, desktop
+ * permission, active-chat hook.
  */
 export function useNotification(): Ctx {
   const v = useContext(NotificationCtx);
@@ -173,8 +428,8 @@ export function useNotification(): Ctx {
 }
 
 /**
- * Thin imperative hook for components that want to fire the chime
- * directly (rare — most consumers rely on the auto-wired socket handler).
+ * Thin imperative hook for components that want to fire the chime directly
+ * (rare — most consumers rely on the auto-wired socket handler).
  */
 export function useNotificationSound() {
   return {

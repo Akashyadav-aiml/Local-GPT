@@ -52,6 +52,7 @@ import {
   normalizeUserJid,
 } from "./avatars.js";
 import { logger as appLogger } from "../util/logger.js";
+import { maybeEmitNotification } from "../notifications/service.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Auth state lives under <AUTH_DIR>/<sessionId>/ — one directory per
@@ -1227,18 +1228,10 @@ class WhatsAppSession {
         },
         "socket_emit_success"
       );
-
-      if (source === "live" && type === "notify" && !norm.fromMe) {
-        this.emit("new_notification", {
-          sessionId: this.id,
-          chatId: norm.chatId,
-          messageId: norm.id,
-          customerName: norm.senderName || norm.pushName || null,
-          preview: norm.preview,
-          ts: norm.ts,
-          incoming: true,
-        });
-      }
+      // NOTE: the chat bubble (`message`/`new_message`) is emitted optimistically
+      // here for instant render. The `new_notification` chime/popup is NOT — it
+      // fires from _persistInBackground only after the row is confirmed inserted,
+      // so a duplicate / history-replay / reconnect-replay can never alert.
     }
 
     // -------- Background persistence --------
@@ -1292,6 +1285,15 @@ class WhatsAppSession {
         return;
       }
       tDb = Date.now();
+
+      // Notification decision + emit + structured logging. Placed AFTER the
+      // dedup guard so `new_notification` fires exactly once per genuinely-new
+      // message — duplicates, history sync, and reconnect/DLQ replays return
+      // above and never alert. Trigger rules ("live notify, not fromMe") live
+      // in backend/src/notifications/service.js. The bubble already rendered
+      // optimistically in _persistIncomingMessage, so this ~1ms-later emit
+      // doesn't affect perceived message latency.
+      maybeEmitNotification(this, norm, { source, type });
 
       // DEBUG: hot path. One line per persisted message.
       this.log.debug(

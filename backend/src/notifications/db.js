@@ -18,6 +18,7 @@ export async function initNotificationSchema() {
     CREATE TABLE IF NOT EXISTS notification_settings (
       user_id           INTEGER PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE,
       sound_enabled     BOOLEAN NOT NULL DEFAULT TRUE,
+      desktop_enabled   BOOLEAN NOT NULL DEFAULT TRUE,
       volume            INTEGER NOT NULL DEFAULT 80,
       mute_until        BIGINT,
       quiet_hours_start SMALLINT,
@@ -25,12 +26,20 @@ export async function initNotificationSchema() {
       updated_at        BIGINT  NOT NULL
     );
   `);
+  // Added after the table shipped — existing rows need the column backfilled
+  // with the same default. No migration tool here (see CLAUDE.md), so the
+  // ALTER lives inline next to the CREATE.
+  await pool.query(
+    `ALTER TABLE notification_settings
+       ADD COLUMN IF NOT EXISTS desktop_enabled BOOLEAN NOT NULL DEFAULT TRUE`
+  );
 }
 
 function rowToApi(r) {
   if (!r) return null;
   return {
     soundEnabled: !!r.sound_enabled,
+    desktopEnabled: !!r.desktop_enabled,
     volume: Number(r.volume),
     muteUntil: r.mute_until == null ? null : Number(r.mute_until),
     quietHoursStart: r.quiet_hours_start == null ? null : Number(r.quiet_hours_start),
@@ -47,6 +56,7 @@ export async function getOrCreateSettings(userId) {
   if (SKIP_DB) {
     return {
       soundEnabled: true,
+      desktopEnabled: true,
       volume: 80,
       muteUntil: null,
       quietHoursStart: null,
@@ -72,6 +82,7 @@ export async function getOrCreateSettings(userId) {
 // future client sending unknown fields can't write garbage.
 const FIELD_MAP = {
   soundEnabled: "sound_enabled",
+  desktopEnabled: "desktop_enabled",
   volume: "volume",
   muteUntil: "mute_until",
   quietHoursStart: "quiet_hours_start",
@@ -79,7 +90,7 @@ const FIELD_MAP = {
 };
 
 function coerce(api, raw) {
-  if (api === "soundEnabled") return !!raw;
+  if (api === "soundEnabled" || api === "desktopEnabled") return !!raw;
   if (api === "volume") {
     const n = Math.round(Number(raw));
     if (!Number.isFinite(n)) return null;

@@ -16,7 +16,11 @@
  * messages chime once, not N times.
  */
 
-const SOUND_URL = "/sounds/incoming.mp3";
+// Shipped asset is a 16-bit PCM WAV — HTMLAudioElement plays WAV natively in
+// every supported browser and it's lossless at this tiny size. To swap in an
+// MP3 instead, drop `incoming.mp3` next to it and change this constant; no
+// other code depends on the extension.
+const SOUND_URL = "/sounds/incoming.wav";
 const MIN_INTERVAL_MS = 1500;
 
 class NotificationSound {
@@ -95,6 +99,8 @@ class NotificationSound {
     if (now - this.lastPlayedAt < MIN_INTERVAL_MS) return;
     this.lastPlayedAt = now;
     try { a.currentTime = 0; } catch {}
+    // eslint-disable-next-line no-console
+    console.info("[SOUND_PLAYED]", { volume: this.volume });
     a.play().catch(() => {
       // Autoplay policy may have re-locked the element after a long idle
       // (some browsers do this when the tab goes inactive). Re-arm unlock

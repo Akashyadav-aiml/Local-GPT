@@ -40,10 +40,26 @@ export function validateBootEnv() {
   return errs;
 }
 
+// Cookie security is env-driven so it can be decoupled from NODE_ENV.
+//
 // Cross-site deployment (frontend on vercel.app, backend on onrender.com)
-// requires SameSite=None;Secure or browsers drop the cookie. In dev (same-host
-// localhost) Strict is fine and gives slightly stronger CSRF posture.
-export const COOKIE_SAMESITE = isProd() ? "None" : "Strict";
+// requires SameSite=None;Secure or browsers drop the cookie. A same-origin
+// plain-HTTP deployment (frontend + backend behind one origin, e.g. an
+// IP:port box with the Next proxy and no TLS) is the opposite: SameSite=None
+// is rejected without Secure, and Secure cookies are dropped over HTTP — so
+// login silently fails. There `COOKIE_SAMESITE=Lax` + `COOKIE_SECURE=false`
+// makes the session cookie persist over same-origin HTTP.
+//
+// Defaults preserve the original behaviour (prod → None+Secure, dev →
+// Strict+insecure), so existing TLS deployments are unaffected unless the
+// env vars are explicitly set.
+export const COOKIE_SAMESITE =
+  process.env.COOKIE_SAMESITE || (isProd() ? "None" : "Strict");
+
+export const COOKIE_SECURE =
+  process.env.COOKIE_SECURE != null
+    ? process.env.COOKIE_SECURE === "true"
+    : isProd();
 
 export const SESSION_COOKIE_BASE = {
   httpOnly: true,
