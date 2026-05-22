@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 4XBO Portal — internal operations portal with a **shared company WhatsApp inbox** (Baileys), employee directory, RBAC, audit log, real-time presence, admin activity tracking, and multi-agent collaboration (chat locks + internal notes). Quick-start in `README.md`; detailed product doc in `project.md`. Design north star is `IMPLEMENTATION_PLAN.md` (persistent 24×7 sync).
 
-> **Git history is shallow.** This is a git repo on branch `main` (remote `origin`), but it has a single squashed `Initial commit` — there is no pre-history. Any instruction below to `git show <prev-sha>:…` or "fetch from git history" cannot recover the files it references (`.specify/` tree, constitution, `render.yaml`, `DEPLOY.md`, `specs/005-shared-company-inbox/`, etc.) — they were never committed here and are gone unless re-supplied. The original lineage was branch `002-whatsapp-portal-v2`; treat references to it as historical context only.
+> **Git history is shallow.** This is a git repo with remote `origin`; current work branch is `feat/notifications-hardening` (off `main`). History is just two commits — the squashed `Initial commit` plus the notifications/hardening commit — there is no pre-history before `Initial commit`. Any instruction below to `git show <prev-sha>:…` or "fetch from git history" cannot recover the files it references (`.specify/` tree, constitution, `render.yaml`, `DEPLOY.md`, `specs/005-shared-company-inbox/`, etc.) — they were never committed here and are gone unless re-supplied. The original lineage was branch `002-whatsapp-portal-v2`; treat references to it as historical context only.
 
 Stack: Next.js 14 (App Router) + React 18 + TS + Tailwind on the frontend; Node 20 (engines `>=20 <23`) + Express 4 + Socket.IO + Baileys 6.7 (`@whiskeysockets/baileys`) on the backend; PostgreSQL 14+.
 
@@ -112,7 +112,7 @@ Single-writer JSONL at `$DLQ_DIR/inbound.jsonl`. `_persistIncomingMessage` catch
 
 ### Watchdog
 
-In `sessionManager.js`. Checks every `WA_WATCHDOG_INTERVAL_MS` (default 60s). If no Baileys event in `WA_WATCHDOG_STALE_MS` (default 10min) while still believing `status=connected`, forces `sock.end("watchdog_stale")` to trigger reconnect. Catches half-open sockets where TCP stays alive but no traffic flows.
+In `sessionManager.js`. Checks every `WA_WATCHDOG_INTERVAL_MS` (default 30s). If no Baileys event in `WA_WATCHDOG_STALE_MS` (default 10min) while still believing `status=connected`, forces `sock.end("watchdog_stale")` to trigger reconnect. Catches half-open sockets where TCP stays alive but no traffic flows.
 
 ### WhatsApp surface — five routers, one engine
 
@@ -124,7 +124,7 @@ In `sessionManager.js`. Checks every `WA_WATCHDOG_INTERVAL_MS` (default 60s). If
 
 ### Notification preferences
 
-`/api/notification-settings` (`src/notifications/routes.js`) — per-user prefs (sound on/off, volume, mute-until, quiet hours start/end) persisted in `notification_settings`. Backend always emits `new_notification` for `source=live, type=notify, !fromMe` messages; the **frontend** `NotificationProvider` (`frontend/lib/notification-context.tsx` + `notification-sound.ts`) decides whether to play the sound based on these settings. AuthGate wraps the tree with `NotificationProvider` after login.
+`/api/notification-settings` (`src/notifications/routes.js`) — per-user prefs (sound on/off, desktop on/off, volume, mute-until, quiet hours start/end) persisted in `notification_settings`. Backend trigger is `maybeEmitNotification` (`src/notifications/service.js`): `shouldNotify` passes only for `source=live, type=notify, !fromMe`, and it's called from `_persistInBackground` (NOT `_persistIncomingMessage`) gated on the row being newly `inserted`, so the chime fires exactly once per genuinely-new message — history sync / reconnect replay / DLQ replay never alert. The **frontend** `NotificationProvider` (`frontend/lib/notification-context.tsx` + `notification-sound.ts`) is the only place that consults user prefs to decide whether to play the sound / show the desktop popup. AuthGate wraps the tree with `NotificationProvider` after login.
 
 ### System health surface
 
@@ -279,11 +279,12 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 
 - `AUTH_DIR`, `MEDIA_DIR`, `UPLOAD_DIR`, `DLQ_DIR` — persistent volume mounts; all validated writable at boot.
 - `HOST` (`::`) — listener bind address. Keep dual-stack on Windows.
-- `WA_WATCHDOG_INTERVAL_MS` (60_000), `WA_WATCHDOG_STALE_MS` (600_000) — half-open socket detection.
+- `WA_WATCHDOG_INTERVAL_MS` (30_000), `WA_WATCHDOG_STALE_MS` (600_000) — half-open socket detection.
 - `DLQ_REPLAY_INTERVAL_MS` (300_000) — background DLQ drain cadence.
 - `SEND_RATE_CAPACITY` (20), `SEND_RATE_REFILL_PER_SEC` (5) — anti-ban send cap.
 - `JSON_BODY_LIMIT` (1mb), `UPLOAD_MAX_BYTES` (25 MiB), `TRUST_PROXY` (1).
 - `BCRYPT_COST` (12), `AUDIT_RETENTION_DAYS` (180), `AUTH_RECOVERY_SECRET` (optional).
+- `COOKIE_SAMESITE` (prod `None`, else `Strict`), `COOKIE_SECURE` (tracks prod) — session-cookie overrides; set `Lax`/`false` for plain-HTTP same-origin prod (see Gotchas).
 - `LOG_LEVEL` (info in prod, debug elsewhere — pino, PII paths redacted regardless).
 - `PG_POOL_MAX`, `PG_STATEMENT_TIMEOUT_MS`, `PG_IDLE_TX_TIMEOUT_MS`, `SESSION_CACHE_*`, `SYNC_IDLE_MS` — perf knobs.
 - `UPLOADS_TTL_DAYS` (30) — age threshold for `npm run media:cleanup`. `DRY_RUN=1` flips the script to log-only.
@@ -294,7 +295,7 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 ## Gotchas
 
 - **`backend/server.js` has an embedded NUL byte** inside a regex character class (`/[\x00-\x1f\x7f]/g` written as a literal NUL by a prior PowerShell write). Valid JavaScript — runs fine — but `grep`/`rg` / `git diff` treat the file as binary. Use the `Read`/`Edit` tools (they decode UTF-8 correctly); use `grep -a` if you really need shell grep. Worth fixing in a follow-up by rewriting the file as clean UTF-8 with explicit escapes.
-- **PM2 on local dev needs `--env development`.** `ecosystem.config.cjs` sets `NODE_ENV=production` by default. In prod that's correct — cookies become `SameSite=None; Secure` and require HTTPS. On plain-HTTP localhost, browsers silently drop those cookies, producing an infinite `/login?next=...` redirect loop. Always start local PM2 as `pm2 start ecosystem.config.cjs --env development` (uses the `env_development` block); reserve the bare command for prod hosts behind TLS.
+- **Cookie security is decoupled from `NODE_ENV`.** `src/auth/config.js` reads `COOKIE_SAMESITE` (default `None` in prod, `Strict` elsewhere) and `COOKIE_SECURE` (default tracks prod) as explicit overrides. By default, prod cookies become `SameSite=None; Secure` and require HTTPS — so on plain-HTTP localhost, browsers silently drop them, producing an infinite `/login?next=...` redirect loop. **Two fixes:** (a) for local dev, start PM2 as `pm2 start ecosystem.config.cjs --env development` (uses the `env_development` block); (b) for a plain-HTTP same-origin prod host (e.g. the live VPS), set `COOKIE_SAMESITE=Lax` + `COOKIE_SECURE=false` in `backend/.env` while keeping `NODE_ENV=production`. Reserve the all-defaults config for prod hosts behind TLS.
 - **No migration tool.** All schema changes go through `CREATE TABLE IF NOT EXISTS` + `ALTER TABLE … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema` function. Don't introduce a runtime migration without re-architecting boot.
 - **`/media/*` requires auth.** It is NOT a public static mount — frontend `<img src="/media/...">` works only because `next.config.js` forwards cookies on the `/media/:path*` rewrite. Hot-linking from outside the portal will 401.
 - **Constitution + render.yaml + DEPLOY.md + .vercelignore + `baileys Readme doc.md`** are absent from this repo and not in the single-commit git history — they cannot be fetched, only re-supplied. Current deploy notes live in `docs/deploy.md` + `docs/backup-restore.md`.
@@ -303,7 +304,8 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 
 - `backend/server.js` — HTTP + Socket.IO + media static + boot phases + graceful shutdown + DLQ scheduling
 - `backend/src/index.js` — Phase 1 mount
-- `backend/src/whatsapp/sessionManager.js` — Baileys lifecycle, watchdog, `_persistIncomingMessage` (eager-media + DLQ + `new_notification` emit)
+- `backend/src/whatsapp/sessionManager.js` — Baileys lifecycle, watchdog, `_persistIncomingMessage` (normalize + eager-media + DLQ) and `_persistInBackground` (the dedup-gated `new_notification` emit via `maybeEmitNotification`)
+- `backend/src/notifications/service.js` — `shouldNotify` rule + `buildNotificationPayload` + `maybeEmitNotification` (the only thing that fires `new_notification`)
 - `backend/src/whatsapp/media.js` — shared download / dedupe / concurrency / year-month layout helper
 - `backend/src/whatsapp/avatars.js` — profile-pic fetch / cache / 24h refresh / backfill
 - `backend/src/whatsapp/dlq.js` — append-only JSONL DLQ + `replayDlq`
