@@ -584,6 +584,18 @@ function Bubble({
   const senderLabel = !me && isGroup
     ? senderDisplayLabel(m.sender, m.senderName, m.pushName)
     : null;
+  // A saved/renamed contact resolves into m.senderName (custom_name wins in the
+  // backend COALESCE) and that resolved name differs from the raw message
+  // pushName. WhatsApp shows such address-book contacts by their clean name —
+  // no phone, no "~" unsaved-pushname marker. Unknown/unsaved senders keep the
+  // "+phone ~pushName" form. (Phone-JID participants; a participant that only
+  // ever arrives as an unmapped @lid is a separate identity-mapping gap.)
+  const resolvedSenderName = (m.senderName || "").trim();
+  const savedSender =
+    !!senderLabel &&
+    !senderLabel.system &&
+    !!resolvedSenderName &&
+    resolvedSenderName.toLowerCase() !== (m.pushName || "").trim().toLowerCase();
 
   return (
     <div className={clsx("flex", me ? "justify-end" : "justify-start")}>
@@ -605,26 +617,36 @@ function Bubble({
               : "rounded-bubble rounded-tl-sm bubble-tail-l"
         )}
       >
-        {senderLabel && (senderLabel.phone || senderLabel.name) && (
+        {senderLabel && (savedSender || senderLabel.phone || senderLabel.name) && (
           <div className="mb-0.5 flex items-baseline gap-1.5 text-[13px] leading-tight">
-            {senderLabel.phone && (
+            {savedSender ? (
+              // Address-book / renamed contact → clean name (custom_name first),
+              // no phone and no "~" marker, matching WhatsApp's saved-contact UI.
               <span className="font-semibold text-wa-out-tick">
-                {senderLabel.phone}
+                {resolvedSenderName}
               </span>
-            )}
-            {senderLabel.name && (
-              <span
-                className={clsx(
-                  "text-wa-text-muted",
-                  senderLabel.system && "italic",
+            ) : (
+              <>
+                {senderLabel.phone && (
+                  <span className="font-semibold text-wa-out-tick">
+                    {senderLabel.phone}
+                  </span>
                 )}
-              >
-                {/* Saved contacts use ~Name prefix. A rendered group message
-                    always has a real participant (true system events are
-                    filtered server-side), so an unresolved sender shows
-                    "Unknown" — never "WhatsApp System". */}
-                {senderLabel.system ? "Unknown" : `~${senderLabel.name}`}
-              </span>
+                {senderLabel.name && (
+                  <span
+                    className={clsx(
+                      "text-wa-text-muted",
+                      senderLabel.system && "italic",
+                    )}
+                  >
+                    {/* Unsaved sender → WhatsApp-style "~pushName". A rendered
+                        group message always has a real participant (system
+                        events are filtered server-side), so an unresolved
+                        sender shows "Unknown", never "WhatsApp System". */}
+                    {senderLabel.system ? "Unknown" : `~${senderLabel.name}`}
+                  </span>
+                )}
+              </>
             )}
           </div>
         )}
