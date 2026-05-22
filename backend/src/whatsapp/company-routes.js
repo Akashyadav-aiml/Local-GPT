@@ -20,6 +20,11 @@ import {
 } from "./db.js";
 import { listRecentConnectionEvents } from "./events.js";
 import { sessionManager } from "./sessionManager.js";
+import {
+  repairHistoricalSenderNames,
+  countNameRepairCandidates,
+  isNameRepairRunning,
+} from "./name-repair.js";
 import { attributeOutgoingMessage } from "./collab.js";
 import { scheduleAvatarFetch } from "./avatars.js";
 import {
@@ -54,6 +59,14 @@ function safeContentDispositionFilename(name) {
 }
 
 const router = express.Router();
+
+// 1 burst, 1 token / 120s — a full-history name backfill is a heavy, rarely
+// needed maintenance op; this keeps an impatient admin from stacking runs.
+const nameRepairLimiter = rateLimit({
+  capacity: 1,
+  refillPerSec: 1 / 120,
+  scope: "wa-name-repair",
+});
 
 const STATUS_BROADCAST = "status@broadcast";
 const isStatusJid = (jid) => jid === STATUS_BROADCAST || jid?.endsWith("@broadcast");
@@ -741,6 +754,58 @@ router.put(
 
     const chat = await getChatById(sess.id, chatId);
     res.json({ ok: true, chat });
+  })
+);
+
+// Admin-only historical sender-name repair. Backfills the shared `contacts`
+// table for group/incoming participants whose old rows still render
+// "Unknown"/"WhatsApp System" (saved before the live name-persist fix). Returns
+// immediately with the candidate count; the backfill runs in the background and
+// streams `repair:progress` → `repair:complete`, then `history_updated` so open
+// threads relabel with no manual reload. See backend/src/whatsapp/name-repair.js.
+router.post(
+  "/repair-names",
+  requireAuth(),
+  requireRole("admin"),
+  nameRepairLimiter,
+  requireCsrf(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess) return sendError(res, 503, "company WhatsApp not paired");
+    if (isNameRepairRunning(sess.id)) {
+      return sendError(res, 409, "name repair already running");
+    }
+    if (sessionManager.get(sess.id)?._manualSyncRunning) {
+      return sendError(res, 409, "sync running; try again shortly");
+    }
+
+    const io = req.app.get("io");
+    const candidates = await countNameRepairCandidates(sess.id);
+
+    // Fire-and-forget; respond now so the UI can switch to the progress strip.
+    repairHistoricalSenderNames(sess.id, {
+      batchSize: 500,
+      onProgress: (snap) => io?.to(`wa:${sess.id}`).emit("repair:progress", snap),
+    })
+      .then((summary) => {
+        io?.to(`wa:${sess.id}`).emit("repair:complete", {
+          sessionId: sess.id,
+          active: false,
+          ...summary,
+        });
+        io?.to(`wa:${sess.id}`).emit("history_updated", {
+          sessionId: sess.id,
+          ts: Date.now(),
+          reason: "name_repair",
+        });
+        logger.info({ userId: req.user?.id, sessionId: sess.id, ...summary }, "wa_name_repair_done");
+      })
+      .catch((e) =>
+        logger.error({ err: e?.message, sessionId: sess.id }, "wa_name_repair_failed")
+      );
+
+    res.json({ ok: true, candidates });
   })
 );
 
