@@ -771,6 +771,29 @@ class WhatsAppSession {
     return c?.name || c?.verifiedName || c?.notify || null;
   }
 
+  /**
+   * Apply (or clear) an admin custom rename to the in-memory name map so live
+   * group bubbles and live message pushes reflect it immediately, instead of
+   * waiting for a client refetch to pick up the DB COALESCE (which already
+   * leads with custom_name). `_normalize` reads `contactNames.get(sender)`
+   * first, so setting it here makes the custom name win on the hot path too.
+   *
+   * On clear (customName == null) we fall back to the Baileys-derived saved
+   * name if we have one, otherwise drop the entry so resolution degrades to
+   * pushName — never leaving a stale custom name behind.
+   */
+  setCustomContactName(jid, customName) {
+    if (!jid) return;
+    if (customName) {
+      this.contactNames.set(jid, customName);
+    } else {
+      const fallback = this.savedNames.get(jid) || null;
+      if (fallback) this.contactNames.set(jid, fallback);
+      else this.contactNames.delete(jid);
+    }
+    this.log.debug({ jid, hasCustom: !!customName }, "live_name_map_updated");
+  }
+
   async _applySavedContacts(contacts) {
     if (!Array.isArray(contacts)) return 0;
     // Persist the full contact row alongside the chat-name shortcut so the
@@ -1794,6 +1817,19 @@ class WhatsAppSession {
 
     const preview = type === "text" ? text : `[${type}]${text ? " " + text : ""}`;
     const status = typeof m.status === "number" ? m.status : fromMe ? 1 : undefined;
+
+    // Display-name resolution trace (DEBUG, hot path — mirrors wa_message_*).
+    // `source` records which tier of the priority chain won so a "wrong name"
+    // report can be triaged from logs without a repro.
+    const fromContact = !!this.contactNames.get(sender);
+    const nameSource = fromContact ? "contact" : pushName ? "pushName" : "none";
+    if (fromContact) {
+      this.log.debug({ id, sender, senderName }, "[CONTACT_RESOLVED]");
+    }
+    this.log.debug(
+      { id, chatId, sender, senderName, source: nameSource, fromMe },
+      "[DISPLAY_NAME_SELECTED]"
+    );
 
     return {
       id,

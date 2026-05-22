@@ -715,9 +715,18 @@ router.put(
     if (!ok) return sendError(res, 400, "rename rejected");
 
     // Push the freshly-resolved row to every connected client so chat list
-    // and headers update instantly without waiting for a refetch.
+    // and headers update instantly without waiting for a refetch. Also update
+    // the in-memory name map so live group bubbles / message pushes from this
+    // participant reflect the rename before any refetch.
     const live = sessionManager.get(sess.id);
-    if (live) live._emitChatDelta(chatId).catch(() => {});
+    if (live) {
+      live.setCustomContactName(chatId, customName || null);
+      live._emitChatDelta(chatId).catch(() => {});
+    }
+    logger.info(
+      { sessionId: sess.id, chatId, hasCustom: !!customName, by: req.user?.id || null },
+      "[CONTACT_UPDATED]"
+    );
 
     // Audit. Admin renames are worth recording for compliance + traceability.
     try {
