@@ -36,6 +36,39 @@ function compareMessages(a: Message, b: Message): number {
 // reference when the message is a duplicate so React skips the re-render.
 function mergeIncoming(cur: Message[], m: Message): Message[] {
   if (cur.some((x) => x.id === m.id)) return cur;
+
+  // Optimistic-echo reconciliation. A message we just sent comes back from the
+  // socket with its real (Baileys) id while our temporary `local-*` bubble is
+  // still on screen — and BEFORE the /send POST response's reconcileId runs.
+  // Dedup-by-id alone would render a second identical bubble for 1-2s (the
+  // "ghost bubble"). Match the echo to the pending local bubble by content and
+  // replace it in place, keeping the sender fields the echo lacks
+  // (senderRole/Id/Name, set at optimistic-add time). Guarded to real-id
+  // fromMe rows so optimisticAdd (which passes a local-* id) still inserts
+  // normally and two distinct identical sends stay two bubbles.
+  if (m.fromMe && !String(m.id).startsWith("local-")) {
+    const mi = cur.findIndex(
+      (x) =>
+        x.fromMe &&
+        typeof x.id === "string" &&
+        x.id.startsWith("local-") &&
+        x.type === m.type &&
+        (x.text || "") === (m.text || "") &&
+        Math.abs((Number(x.ts) || 0) - (Number(m.ts) || 0)) < 60_000
+    );
+    if (mi !== -1) {
+      const optim = cur[mi];
+      const next = cur.slice();
+      next[mi] = {
+        ...m,
+        senderRole: m.senderRole ?? optim.senderRole,
+        senderId: m.senderId ?? optim.senderId,
+        senderName: m.senderName ?? optim.senderName,
+      };
+      return next;
+    }
+  }
+
   let i = cur.length;
   while (i > 0 && compareMessages(cur[i - 1], m) > 0) i--;
   if (i === cur.length) return [...cur, m];
