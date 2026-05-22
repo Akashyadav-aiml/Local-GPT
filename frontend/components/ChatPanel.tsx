@@ -619,10 +619,11 @@ function Bubble({
                   senderLabel.system && "italic",
                 )}
               >
-                {/* Saved contacts use ~Name prefix; system labels
-                    render plain so "WhatsApp System" doesn't look like
-                    a contact alias. */}
-                {senderLabel.system ? senderLabel.name : `~${senderLabel.name}`}
+                {/* Saved contacts use ~Name prefix. A rendered group message
+                    always has a real participant (true system events are
+                    filtered server-side), so an unresolved sender shows
+                    "Unknown" — never "WhatsApp System". */}
+                {senderLabel.system ? "Unknown" : `~${senderLabel.name}`}
               </span>
             )}
           </div>

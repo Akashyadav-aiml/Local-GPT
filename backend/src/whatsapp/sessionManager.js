@@ -1342,6 +1342,26 @@ class WhatsAppSession {
             if (meta?.subject)
               await updateChatName(this.id, norm.chatId, meta.subject);
           } catch {}
+          // Freeze the participant's pushName under their JID (phone OR lid),
+          // NOT the group JID, so later messages from them — including history
+          // rows with no pushName — resolve to a name instead of the system
+          // fallback. Only fill when we have no higher-priority name cached
+          // (saved/custom names set via _applySavedContacts / rename win).
+          if (
+            norm.pushName &&
+            norm.sender &&
+            norm.sender !== norm.chatId &&
+            !this.contactNames.has(norm.sender)
+          ) {
+            this.contactNames.set(norm.sender, norm.pushName);
+            upsertContactPushName(this.id, norm.sender, norm.pushName).catch(
+              (e) =>
+                this.log.error(
+                  { err: e?.message, sender: norm.sender },
+                  "group_participant_pushname_failed"
+                )
+            );
+          }
         } else if (norm.pushName) {
           upsertContactPushName(this.id, norm.chatId, norm.pushName).catch(
             (e) =>
@@ -1718,6 +1738,35 @@ class WhatsAppSession {
     }
     const pushName = m.pushName || "";
     const senderName = this.contactNames.get(sender) || pushName || null;
+
+    // Group sender-resolution trace. True system events (join/leave/subject/
+    // encryption) are dropped earlier (SKIP_MESSAGE_KEYS / unwrap-null), so a
+    // group message reaching here ALWAYS has a real participant and must never
+    // be mislabeled "WhatsApp System". [GROUP_FALLBACK_USED] is WARN because an
+    // unresolved participant is a real data gap worth surfacing at info level.
+    if (chatId.endsWith("@g.us")) {
+      const participant = m.key.participant || null;
+      this.log.debug(
+        { id, chatId, participant, sender, lid: isLidJid(participant) },
+        "[GROUP_PARTICIPANT_FOUND]"
+      );
+      if (senderName) {
+        this.log.debug(
+          {
+            id,
+            sender,
+            senderName,
+            source: this.contactNames.get(sender) ? "contact" : "pushName",
+          },
+          "[GROUP_SENDER_RESOLVED]"
+        );
+      } else {
+        this.log.warn(
+          { id, chatId, sender, participant, hadPushName: !!pushName },
+          "[GROUP_FALLBACK_USED]"
+        );
+      }
+    }
 
     const inner = unwrapMessage(m.message);
     if (!inner || typeof inner !== "object") {
