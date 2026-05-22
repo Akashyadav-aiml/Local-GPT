@@ -737,6 +737,17 @@ function MediaSlot({
             )}
           </button>
         )}
+        {m.type === "document" && (
+          <a
+            href={lazy}
+            target="_blank"
+            rel="noreferrer"
+            className="text-[11.5px] font-medium px-2.5 py-1 rounded bg-wa-out text-wa-text hover:opacity-90 transition-opacity inline-flex items-center gap-1"
+            title="open"
+          >
+            Open
+          </a>
+        )}
         <a
           href={dl}
           className="text-[11.5px] font-medium px-2.5 py-1 rounded bg-wa-header text-wa-text hover:bg-wa-out inline-flex items-center gap-1 transition-colors"
@@ -781,21 +792,45 @@ function InlineMedia({ m, src }: { m: Message; src: string }) {
       <audio src={src} controls preload="metadata" className="mb-1 w-60 max-w-full" />
     );
   }
-  // document + any unknown type → clean downloadable file card (never a raw
-  // "Unsupported media type" label).
+  // document + any unknown type → clickable WhatsApp-style file tile. Clicking
+  // the name or "Open" views the file inline in a new tab (the /media route
+  // serves an inline content-type, so the browser renders PDFs); "Download"
+  // forces a save. Never a raw "Unsupported media type" label.
+  const ext = String(m.filename || "").split(".").pop() || "";
+  const kind = ext && ext.length <= 5 ? ext.toUpperCase() : "FILE";
   return (
-    <a
-      href={src}
-      target="_blank"
-      rel="noreferrer"
-      className="flex items-center gap-2.5 rounded-md p-2 mb-1 bg-wa-panel hover:bg-wa-header transition-colors"
-    >
-      <FileText size={18} className="text-wa-text shrink-0" />
-      <span className="text-[13px] truncate max-w-[200px] text-wa-text">
-        {m.filename || (m.type === "document" ? "Document" : "Attachment")}
-      </span>
-      <Download size={14} className="ml-auto text-wa-text-muted" />
-    </a>
+    <div className="flex items-center gap-2.5 rounded-md p-2.5 mb-1 bg-wa-panel max-w-[260px]">
+      <FileText size={24} className="text-wa-text-muted shrink-0" />
+      <div className="min-w-0 flex-1">
+        <a
+          href={src}
+          target="_blank"
+          rel="noreferrer"
+          title={m.filename || "Document"}
+          className="block text-[13px] truncate text-wa-text hover:underline"
+        >
+          {m.filename || (m.type === "document" ? "Document" : "Attachment")}
+        </a>
+        <div className="mt-0.5 flex items-center gap-2 text-[11px] text-wa-text-muted">
+          <span>{kind}</span>
+          <a
+            href={src}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-0.5 hover:text-wa-text"
+          >
+            Open
+          </a>
+          <a
+            href={src}
+            download={m.filename || ""}
+            className="inline-flex items-center gap-0.5 hover:text-wa-text"
+          >
+            <Download size={11} /> Download
+          </a>
+        </div>
+      </div>
+    </div>
   );
 }
 
