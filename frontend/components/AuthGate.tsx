@@ -6,6 +6,10 @@ import { disconnectSocket } from "@/lib/socket";
 import { RealtimeProvider } from "@/lib/realtime";
 import { CompanySessionProvider } from "@/lib/company-session";
 import { NotificationProvider } from "@/lib/notification-context";
+import {
+  registerServiceWorker,
+  autoResubscribeIfGranted,
+} from "@/lib/push";
 
 type Ctx = {
   user: SessionUser | null;
@@ -82,6 +86,42 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
       disconnectSocket();
     }
   }, [user?.id]);
+
+  // PWA + Web Push lifecycle. After any successful login:
+  //   1. Register the service worker (idempotent — no-op on subsequent calls).
+  //   2. Quietly re-subscribe to push if the user previously granted
+  //      permission. Never triggers a permission prompt — that's owned by
+  //      the settings page button (real user gesture required).
+  // Failures are swallowed: a missing service worker / lapsed key / OS push
+  // outage must not block the user from using the inbox.
+  useEffect(() => {
+    if (!user) return;
+    registerServiceWorker()
+      .then(() => autoResubscribeIfGranted())
+      .catch(() => {});
+  }, [user?.id]);
+
+  // Service worker → page bridge. When the user taps a push notification,
+  // the SW posts {type:"open_chat", chatId, url}. Navigate to /whatsapp
+  // and let the page route to the chat via the ?chat= search param. We
+  // don't hard-route here when already on /whatsapp because the
+  // WhatsAppWidget reads the search param and reacts on its own.
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    function onMessage(e: MessageEvent) {
+      const data = e.data || {};
+      if (data.type !== "open_chat") return;
+      try {
+        const target = data.url || `/whatsapp?chat=${encodeURIComponent(data.chatId || "")}`;
+        const cur = window.location.pathname + window.location.search;
+        if (cur !== target) {
+          router.push(target);
+        }
+      } catch {}
+    }
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, [router]);
 
   useEffect(() => {
     if (!ready) return;

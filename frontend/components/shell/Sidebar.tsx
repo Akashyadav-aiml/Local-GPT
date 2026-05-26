@@ -17,6 +17,9 @@ import {
   Bell,
   PanelLeftClose,
   PanelLeftOpen,
+  Tag,
+  BarChart3,
+  Sparkles,
 } from "lucide-react";
 
 type NavItem = {
@@ -31,7 +34,10 @@ type NavItem = {
 // when the portal is reopened. WhatsApp button below stays.
 const MENU: NavItem[] = [
   { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
+  { href: "/admin/agent-performance", label: "Agent Performance", icon: BarChart3, adminOnly: true },
+  { href: "/admin/tags", label: "Chat Tags", icon: Tag, adminOnly: true },
   { href: "/employees", label: "Employees", icon: Users },
+  { href: "/settings/canned-replies", label: "Canned Replies", icon: Sparkles },
   { href: "/settings/notifications", label: "Notifications", icon: Bell },
 ];
 const NAV: NavItem[] = [];

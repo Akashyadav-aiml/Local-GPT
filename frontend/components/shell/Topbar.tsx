@@ -170,13 +170,27 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
 
   if (!user) return null;
 
+  // Pick the first non-blank label among displayName/username, then take the
+  // first letter of up to two whitespace-separated tokens. `.filter(Boolean)`
+  // drops empty entries produced by leading/trailing whitespace in the
+  // source string (which would otherwise inject undefined slots into the
+  // join and leave a blank disc on certain HR-profile rows). Final `|| "?"`
+  // is the last-line guarantee that the Avatar pill always paints a
+  // visible character — required for non-admin users whose profile has a
+  // single non-Latin glyph (Hindi, Chinese) that some system fonts won't
+  // render as a glyph and would otherwise show as an empty tofu square.
+  const labelForInitials =
+    (user.displayName && user.displayName.trim()) ||
+    (user.username && user.username.trim()) ||
+    "?";
   const initials =
-    (user.displayName || user.username || "?")
+    labelForInitials
       .split(/\s+/)
       .map((s) => s[0])
+      .filter(Boolean)
       .slice(0, 2)
       .join("")
-      .toUpperCase();
+      .toUpperCase() || "?";
 
   return (
     <header className="h-16 flex items-center justify-between gap-3 px-4 md:px-6 border-b border-border-subtle bg-bg-surface/80 backdrop-blur sticky top-0 z-30">

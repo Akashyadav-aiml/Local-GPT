@@ -1,5 +1,5 @@
 "use client";
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   Paperclip,
@@ -17,16 +17,28 @@ import {
   Film,
   Music,
   Play,
+  Mic,
+  Square,
+  Forward,
+  Trash2,
+  SmilePlus,
+  MapPin,
+  Contact,
 } from "lucide-react";
 import type { Chat, Message } from "@/lib/types";
-import { postJSON, postForm, mediaUrl, lazyMediaUrl } from "@/lib/api";
+import { getJSON, postJSON, postForm, mediaUrl, lazyMediaUrl } from "@/lib/api";
 import { useMessages } from "@/lib/hooks/useMessages";
+import {
+  formatTypingLabel,
+  useTypingIndicator,
+} from "@/lib/hooks/useTypingIndicator";
 import {
   formatDateSeparator,
   formatMessageTime,
   isValidTs,
 } from "@/lib/datetime";
-import { senderDisplayLabel, chatInitials } from "@/lib/sender";
+import { senderDisplayLabel, senderSingleLine, chatInitials } from "@/lib/sender";
+import { useChatLock } from "@/lib/hooks/useChatLock";
 import Avatar from "./Avatar";
 import { useAuth } from "./AuthGate";
 import ChatHeaderMenu from "./ChatHeaderMenu";
@@ -103,7 +115,161 @@ export default function ChatPanel({
     reconcileId,
   } = useMessages(sessionId, chat.id);
   const { user } = useAuth();
+  const { typingUsers, notifyTyping } = useTypingIndicator(chat.id);
+  const { lock, mine: lockMine, heldByOther, acquire: takeOverLock } =
+    useChatLock(chat.id);
+  // Reply state — `replyTo` is the message being replied to. Set via the
+  // bubble "Reply" button (long-press / hover). Cleared on send or X-click.
+  const [replyTo, setReplyTo] = useState<Message | null>(null);
+  // Emoji picker visibility — toggled by the smile icon. Lazy-loaded on
+  // open so the emoji-mart bundle doesn't ship on first paint.
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  // First-unread anchor: captured on chat open from chat.lastReadTs. We
+  // freeze the value so new inbound messages don't shift the marker mid-
+  // session — the line stays put until next chat-open.
+  const [firstUnreadAnchor, setFirstUnreadAnchor] = useState<number>(0);
+  // Phase 3F — attach-menu state for contact / location share. Opens a
+  // small dropdown above the paperclip; clicking an item swaps in the
+  // matching modal. File-attach (image/document) remains on the paperclip
+  // direct-click for backward compat with muscle memory.
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [contactModalOpen, setContactModalOpen] = useState(false);
+  const [locationModalOpen, setLocationModalOpen] = useState(false);
+  // Forward target (Phase 3B). When set, open ForwardModal which loads
+  // /api/wa/company/chats and lets the user pick destinations.
+  const [forwardTarget, setForwardTarget] = useState<Message | null>(null);
+  // Voice recording state (Phase 3A). MediaRecorder owns the actual
+  // capture; we just track UI flags here. Recorder is started on
+  // mic-click and stopped on click again (or auto-stop on tab hide).
+  const [recState, setRecState] = useState<"idle" | "recording" | "uploading">(
+    "idle"
+  );
+  const [recElapsedSec, setRecElapsedSec] = useState(0);
+  const recRef = useRef<{
+    recorder: MediaRecorder;
+    stream: MediaStream;
+    chunks: BlobPart[];
+    startedAt: number;
+    tick: number;
+  } | null>(null);
+  async function toggleRecording() {
+    if (recState === "uploading") return;
+    if (recState === "recording") {
+      try {
+        recRef.current?.recorder.stop();
+      } catch {}
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : "audio/webm";
+      const recorder = new MediaRecorder(stream, { mimeType: mime });
+      const chunks: BlobPart[] = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+      };
+      recorder.onstop = async () => {
+        const cur = recRef.current;
+        recRef.current = null;
+        try {
+          stream.getTracks().forEach((t) => t.stop());
+        } catch {}
+        if (cur?.tick) {
+          window.clearInterval(cur.tick);
+        }
+        const blob = new Blob(chunks, { type: mime });
+        if (blob.size < 1024) {
+          setRecState("idle");
+          setRecElapsedSec(0);
+          return;
+        }
+        setRecState("uploading");
+        const form = new FormData();
+        form.append("chatId", chat.id);
+        form.append(
+          "file",
+          new File([blob], `voice-${Date.now()}.webm`, { type: mime })
+        );
+        try {
+          await postForm(`/api/wa/company/send/voice`, form);
+        } catch (e: any) {
+          alert("voice send failed: " + (e?.message || ""));
+        } finally {
+          setRecState("idle");
+          setRecElapsedSec(0);
+        }
+      };
+      const tick = window.setInterval(() => {
+        setRecElapsedSec((s) => s + 1);
+      }, 1000);
+      recRef.current = {
+        recorder,
+        stream,
+        chunks,
+        startedAt: Date.now(),
+        tick,
+      };
+      recorder.start(250);
+      setRecState("recording");
+      setRecElapsedSec(0);
+    } catch (e: any) {
+      alert("microphone access denied: " + (e?.message || ""));
+    }
+  }
+  // Auto-stop on tab hide so a forgotten recording doesn't keep the mic on.
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState !== "visible" && recRef.current) {
+        try {
+          recRef.current.recorder.stop();
+        } catch {}
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+  // Canned reply popover. Populated lazily from /api/wa/company/canned
+  // when the user types `/<shortcut>` in the composer.
+  const [cannedList, setCannedList] = useState<Array<{
+    id: number;
+    shortcut: string;
+    body: string;
+  }>>([]);
+  useEffect(() => {
+    setFirstUnreadAnchor(chat.lastReadTs || 0);
+    setReplyTo(null);
+    setEmojiOpen(false);
+  }, [chat.id]);
+  useEffect(() => {
+    getJSON<Array<{ id: number; shortcut: string; body: string }>>(
+      "/api/wa/company/canned"
+    )
+      .then(setCannedList)
+      .catch(() => setCannedList([]));
+  }, []);
+  // Declared before `cannedMatch` useMemo + `applyCanned` so neither
+  // hits a TDZ on `text`/`setText` during the render-phase factory call.
   const [text, setText] = useState("");
+  // Match a leading /token typed by the user — match is case-insensitive
+  // and only fires when the user is at the START of the textarea (so a
+  // mid-sentence "/" doesn't trigger).
+  const cannedMatch = useMemo(() => {
+    const m = /^\/([A-Za-z0-9_-]{1,60})$/.exec(text.trim());
+    if (!m) return [];
+    const needle = m[1].toLowerCase();
+    return cannedList
+      .filter((c) => c.shortcut.toLowerCase().startsWith(needle))
+      .slice(0, 8);
+  }, [text, cannedList]);
+  async function applyCanned(c: { id: number; body: string }) {
+    setText(c.body);
+    setEmojiOpen(false);
+    taRef.current?.focus();
+    // Best-effort usage_count bump.
+    postJSON(`/api/wa/company/canned/${c.id}/use`, {}).catch(() => {});
+  }
   const [sending, setSending] = useState(false);
   // Per-chat history-load state. Reset on chat.id change below so a
   // pending load in Chat A never leaks "Loading…" into Chat B if the
@@ -132,6 +298,37 @@ export default function ChatPanel({
   // 403 (viewer role) is silently ignored so viewers can still open chats.
   useEffect(() => {
     postJSON(`/api/wa/company/read/${encodeURIComponent(chat.id)}`, {}).catch(() => {});
+  }, [chat.id]);
+
+  // Live-keep-read: if the user has this chat open AND the tab is visible,
+  // every inbound message that grows the buffer must also re-mark-read so
+  // the backend's unread counter (and the sidebar badge fed by chat:update)
+  // doesn't bump while the user is staring at the conversation. Sound +
+  // desktop popup are already suppressed upstream by NotificationProvider's
+  // isReadingNow check; this closes the corresponding gap on the badge.
+  // Fire-and-forget; mark-read is idempotent server-side.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    if (messages.length === 0) return;
+    if (document.visibilityState !== "visible") return;
+    postJSON(`/api/wa/company/read/${encodeURIComponent(chat.id)}`, {}).catch(() => {});
+  }, [messages.length, chat.id]);
+
+  // Tab returning to foreground while this chat is open: catch up the
+  // unread counter that bumped while the tab was hidden. Mirrors the
+  // visibility-driven REST refetch already in useMessages — same trigger,
+  // different side effect. Without this, the user comes back to a chat
+  // they're already viewing but the sidebar still shows N unread until
+  // they re-open the chat.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => {
+      if (document.visibilityState !== "visible") return;
+      if (messagesRef.current.length === 0) return;
+      postJSON(`/api/wa/company/read/${encodeURIComponent(chat.id)}`, {}).catch(() => {});
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
   }, [chat.id]);
 
   // Auto-scroll only when the user is already near the bottom (200px
@@ -263,7 +460,13 @@ export default function ChatPanel({
   async function sendText() {
     const body = text.trim();
     if (!body || sending) return;
+    // Stop the typing indicator before the network round-trip so other
+    // agents don't see "X is typing…" lingering after the message lands.
+    notifyTyping(false);
     setSending(true);
+    // Snapshot the reply target so an async race (user clicks X mid-send)
+    // doesn't lose the quote.
+    const replyingTo = replyTo;
     // Optimistic insert: render the bubble immediately. The server-side
     // `message` event will dedupe by id when it arrives.
     const tempId = `local-${Date.now()}`;
@@ -281,13 +484,34 @@ export default function ChatPanel({
       senderRole: user?.role,
       senderId: user?.id,
       senderName: user?.username,
+      quoted: replyingTo
+        ? {
+            id: replyingTo.id,
+            chatId: replyingTo.chatId,
+            sender: replyingTo.sender || null,
+            preview: replyingTo.text || replyingTo.preview || `[${replyingTo.type}]`,
+            type: replyingTo.type,
+          }
+        : null,
     };
     optimisticAdd(optimistic);
     setText("");
+    setReplyTo(null);
+    setEmojiOpen(false);
     try {
       const resp = await postJSON<{ ok: boolean; id?: string | null }>(
         `/api/wa/company/send/text`,
-        { chatId: chat.id, text: body }
+        {
+          chatId: chat.id,
+          text: body,
+          quoted: replyingTo
+            ? {
+                id: replyingTo.id,
+                chatId: replyingTo.chatId,
+                sender: replyingTo.sender || null,
+              }
+            : null,
+        }
       );
       // Adopt the Baileys-assigned id so the upsert echo dedupes cleanly
       // instead of producing a duplicate bubble.
@@ -296,6 +520,7 @@ export default function ChatPanel({
       rollback(tempId);
       alert("send failed: " + e.message);
       setText(body);
+      setReplyTo(replyingTo);
     } finally {
       setSending(false);
     }
@@ -307,6 +532,7 @@ export default function ChatPanel({
       if (fileRef.current) fileRef.current.value = "";
       return;
     }
+    notifyTyping(false);
     setSending(true);
     const caption = text.trim();
     const tempId = `local-${Date.now()}`;
@@ -369,6 +595,26 @@ export default function ChatPanel({
               </div>
             )}
           </div>
+          {heldByOther && lock && (
+            <button
+              type="button"
+              onClick={takeOverLock}
+              title={`Open with ${lock.userName || "another agent"} — click to take over`}
+              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-full bg-status-warning/15 border border-status-warning/40 text-status-warning text-[11px] font-semibold hover:bg-status-warning/25 transition-colors max-w-[180px]"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-status-warning animate-pulse shrink-0" />
+              <span className="truncate">Handling: {lock.userName || `User ${lock.userId}`}</span>
+            </button>
+          )}
+          {lockMine && (
+            <span
+              title="You are currently handling this chat"
+              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-full bg-status-online/15 border border-status-online/40 text-status-online text-[11px] font-semibold"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-status-online shrink-0" />
+              You
+            </span>
+          )}
           <div className="flex items-center gap-1">
             <button
               className="min-w-11 min-h-11 inline-flex items-center justify-center rounded-full text-wa-text-muted hover:bg-wa-hover hover:text-wa-text transition-colors"
@@ -407,8 +653,18 @@ export default function ChatPanel({
           </div>
         )}
         <div className="space-y-1">
-          {messages.map((m, i) => {
-            const prev = messages[i - 1];
+          {messages
+            .filter((m) => {
+              // Phase 3C — hide rows the user has delete-for-me'd. Keep
+              // delete-for-everyone rows because we render them as
+              // "This message was deleted" placeholders.
+              if (Array.isArray(m.deletedForUserIds) && user?.id != null) {
+                if (m.deletedForUserIds.includes(user.id)) return false;
+              }
+              return true;
+            })
+            .map((m, i, arr) => {
+            const prev = arr[i - 1];
             const showDate = shouldShowDateSeparator(m, prev);
             // Day boundary breaks the visual grouping — a "TODAY" pill in
             // the middle of a same-author run would look wrong if the
@@ -419,20 +675,66 @@ export default function ChatPanel({
               !showDate &&
               prev.fromMe === m.fromMe &&
               m.ts - prev.ts < 60_000;
+            const isFirstUnread =
+              !m.fromMe &&
+              firstUnreadAnchor > 0 &&
+              m.ts > firstUnreadAnchor &&
+              (!prev || prev.ts <= firstUnreadAnchor);
             return (
               <Fragment key={m.id}>
                 {showDate && <DateSeparator label={formatDateSeparator(m.ts)} />}
+                {isFirstUnread && <FirstUnreadSeparator />}
                 <Bubble
                   sessionId={sessionId}
                   m={m}
                   isGroup={!!chat.isGroup}
                   grouped={grouped}
+                  myUserId={user?.id ?? null}
+                  isAdmin={user?.role === "admin"}
+                  onReply={() => setReplyTo(m)}
+                  onReact={(emoji) =>
+                    postJSON(
+                      `/api/wa/company/messages/${encodeURIComponent(chat.id)}/${encodeURIComponent(m.id)}/react`,
+                      { emoji }
+                    ).catch((e: any) => alert("react failed: " + e?.message))
+                  }
+                  onDelete={(scope) =>
+                    fetch(
+                      `/api/wa/company/messages/${encodeURIComponent(chat.id)}/${encodeURIComponent(m.id)}`,
+                      {
+                        method: "DELETE",
+                        credentials: "include",
+                        headers: {
+                          "Content-Type": "application/json",
+                          "X-CSRF-Token":
+                            (typeof document !== "undefined" &&
+                              document.cookie
+                                .split("; ")
+                                .find((c) => c.startsWith("portal_csrf="))
+                                ?.slice(12)) ||
+                            "",
+                        },
+                        body: JSON.stringify({ scope }),
+                      }
+                    ).catch(() => {})
+                  }
+                  onUndoDelete={() =>
+                    postJSON(
+                      `/api/wa/company/messages/${encodeURIComponent(chat.id)}/${encodeURIComponent(m.id)}/undo-delete`,
+                      {}
+                    ).catch((e: any) =>
+                      alert("undo failed: " + (e?.message || ""))
+                    )
+                  }
+                  onForward={() => setForwardTarget(m)}
                 />
               </Fragment>
             );
           })}
         </div>
       </div>
+
+      <TypingIndicatorRow users={typingUsers} />
 
       {/*
         Sticky composer. Sits at the bottom of the chat-thread flex column;
@@ -447,24 +749,131 @@ export default function ChatPanel({
           * textarea on mobile → 16px font-size (set globally in
             globals.css) so iOS doesn't auto-zoom on focus.
       */}
+      {cannedMatch.length > 0 && (
+        <div className="bg-wa-panel border-t border-wa-divider max-h-48 overflow-y-auto">
+          {cannedMatch.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => applyCanned(c)}
+              className="w-full text-left px-3 py-2 hover:bg-wa-hover border-b border-wa-divider last:border-b-0"
+            >
+              <div className="text-[12px] font-mono text-text-accent">
+                /{c.shortcut}
+              </div>
+              <div className="text-[12.5px] text-wa-text-muted truncate">
+                {c.body.length > 100 ? c.body.slice(0, 100) + "…" : c.body}
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+      {replyTo && (
+        <div className="bg-wa-header px-3 py-2 border-t border-wa-divider flex items-start gap-2">
+          <div className="flex-1 min-w-0 border-l-4 border-status-online pl-2 py-0.5">
+            <div className="text-[12px] font-semibold text-status-online truncate">
+              Replying to{" "}
+              {replyTo.fromMe
+                ? "yourself"
+                : replyTo.senderName || replyTo.pushName || replyTo.sender || "contact"}
+            </div>
+            <div className="text-[12.5px] text-wa-text-muted truncate">
+              {replyTo.text || replyTo.preview || `[${replyTo.type}]`}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setReplyTo(null)}
+            className="text-wa-text-muted hover:text-wa-text shrink-0 mt-0.5"
+            aria-label="cancel reply"
+            title="cancel reply"
+          >
+            ×
+          </button>
+        </div>
+      )}
+      {emojiOpen && (
+        <div className="bg-wa-header px-2 pb-2 border-t border-wa-divider">
+          <EmojiPickerLazy
+            onPick={(emoji) => {
+              setText((cur) => cur + emoji);
+              setEmojiOpen(false);
+              taRef.current?.focus();
+            }}
+          />
+        </div>
+      )}
       <div className="bg-wa-header flex items-end gap-1.5 sm:gap-2 px-2 sm:px-4 pt-2.5 pb-[max(env(safe-area-inset-bottom),0.625rem)]">
         <button
-          className="min-w-11 min-h-11 inline-flex items-center justify-center rounded-full text-wa-text-muted hover:text-wa-text hover:bg-wa-hover transition-colors"
+          onClick={() => setEmojiOpen((v) => !v)}
+          className={clsx(
+            "min-w-11 min-h-11 inline-flex items-center justify-center rounded-full transition-colors",
+            emojiOpen
+              ? "bg-wa-hover text-wa-text"
+              : "text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+          )}
           title="emoji"
           aria-label="emoji"
           type="button"
         >
           <Smile size={22} />
         </button>
-        <button
-          onClick={() => fileRef.current?.click()}
-          className="min-w-11 min-h-11 inline-flex items-center justify-center rounded-full text-wa-text-muted hover:text-wa-text hover:bg-wa-hover transition-colors"
-          title="attach image or document"
-          aria-label="attach"
-          type="button"
-        >
-          <Paperclip size={22} />
-        </button>
+        <div className="relative">
+          <button
+            onClick={() => setAttachMenuOpen((v) => !v)}
+            className={clsx(
+              "min-w-11 min-h-11 inline-flex items-center justify-center rounded-full transition-colors",
+              attachMenuOpen
+                ? "bg-wa-hover text-wa-text"
+                : "text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+            )}
+            title="attach"
+            aria-label="attach"
+            type="button"
+          >
+            <Paperclip size={22} />
+          </button>
+          {attachMenuOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-30"
+                onClick={() => setAttachMenuOpen(false)}
+              />
+              <div className="absolute z-40 bottom-12 left-0 bg-bg-surface border border-border-subtle rounded-lg shadow-lg py-1 min-w-[160px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttachMenuOpen(false);
+                    fileRef.current?.click();
+                  }}
+                  className="w-full text-left px-3 py-2 text-[13px] text-text-primary hover:bg-bg-elevated inline-flex items-center gap-2"
+                >
+                  <ImageIcon size={14} /> Photo or document
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttachMenuOpen(false);
+                    setContactModalOpen(true);
+                  }}
+                  className="w-full text-left px-3 py-2 text-[13px] text-text-primary hover:bg-bg-elevated inline-flex items-center gap-2"
+                >
+                  <Contact size={14} /> Contact card
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttachMenuOpen(false);
+                    setLocationModalOpen(true);
+                  }}
+                  className="w-full text-left px-3 py-2 text-[13px] text-text-primary hover:bg-bg-elevated inline-flex items-center gap-2"
+                >
+                  <MapPin size={14} /> Location
+                </button>
+              </div>
+            </>
+          )}
+        </div>
         <input
           ref={fileRef}
           type="file"
@@ -478,7 +887,15 @@ export default function ChatPanel({
         <textarea
           ref={taRef}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            const next = e.target.value;
+            setText(next);
+            // Emit typing only when there's actual content. Clearing the
+            // box (or never typing more than whitespace) sends false so
+            // other agents don't see a phantom typing indicator.
+            notifyTyping(next.trim().length > 0);
+          }}
+          onBlur={() => notifyTyping(false)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
@@ -494,6 +911,32 @@ export default function ChatPanel({
           // with the icon-button row.
           className="flex-1 resize-none bg-wa-panel rounded-lg px-3 sm:px-4 py-2 text-base md:text-[15px] leading-5 outline-none text-wa-text placeholder:text-wa-text-muted border border-wa-divider focus:border-wa-out min-h-11 max-h-[120px]"
         />
+        {/* Phase 3A — mic button replaces send when no text. Click toggles
+            recording; second click stops and uploads. */}
+        {text.trim().length === 0 ? (
+          <button
+            onClick={toggleRecording}
+            disabled={recState === "uploading"}
+            className={clsx(
+              "w-11 h-11 shrink-0 rounded-full flex items-center justify-center transition-opacity",
+              recState === "recording"
+                ? "bg-status-error text-text-primary animate-pulse"
+                : "bg-[var(--wa-primary)] text-[var(--wa-primary-fg)] hover:opacity-90 disabled:opacity-40"
+            )}
+            title={
+              recState === "recording"
+                ? `Stop & send (${recElapsedSec}s)`
+                : recState === "uploading"
+                  ? "Uploading…"
+                  : "Record voice message"
+            }
+            aria-label="voice message"
+            type="button"
+          >
+            {recState === "recording" ? <Square size={20} /> : <Mic size={22} />}
+          </button>
+        ) : null}
+        {text.trim().length > 0 && (
         <button
           onClick={sendText}
           disabled={sending || !text.trim()}
@@ -508,6 +951,399 @@ export default function ChatPanel({
         >
           <Send size={18} />
         </button>
+        )}
+      </div>
+      {forwardTarget && (
+        <ForwardModal
+          source={forwardTarget}
+          excludeChatId={chat.id}
+          onClose={() => setForwardTarget(null)}
+        />
+      )}
+      {contactModalOpen && (
+        <ContactShareModal
+          chatId={chat.id}
+          onClose={() => setContactModalOpen(false)}
+        />
+      )}
+      {locationModalOpen && (
+        <LocationShareModal
+          chatId={chat.id}
+          onClose={() => setLocationModalOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+function ForwardModal({
+  source,
+  excludeChatId,
+  onClose,
+}: {
+  source: Message;
+  excludeChatId: string;
+  onClose: () => void;
+}) {
+  const [chats, setChats] = useState<Chat[]>([]);
+  const [filter, setFilter] = useState("");
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    getJSON<Chat[]>("/api/wa/company/chats")
+      .then((r) =>
+        setChats(r.filter((c) => c.id !== excludeChatId && c.id !== "status@broadcast"))
+      )
+      .catch(() => setChats([]));
+  }, [excludeChatId]);
+
+  const visible = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return chats;
+    return chats.filter((c) => (c.name || c.id).toLowerCase().includes(q));
+  }, [chats, filter]);
+
+  function toggle(id: string) {
+    setPicked((cur) => {
+      const next = new Set(cur);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function send() {
+    if (picked.size === 0 || busy) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const r = await postJSON<{ forwarded: number; results: any[] }>(
+        `/api/wa/company/messages/${encodeURIComponent(source.chatId)}/${encodeURIComponent(source.id)}/forward`,
+        { targetChatIds: [...picked] }
+      );
+      if (r.forwarded < picked.size) {
+        setErr(`Sent to ${r.forwarded}/${picked.size}.`);
+      }
+      onClose();
+    } catch (e: any) {
+      setErr(e?.body?.error || e?.message || "forward failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
+      <div
+        className="bg-bg-surface border border-border-subtle rounded-lg shadow-xl w-full max-w-md max-h-[80vh] flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-4 py-3 border-b border-border-subtle">
+          <div className="text-sm font-semibold text-text-primary">
+            Forward to…
+          </div>
+          <div className="text-[12px] text-text-tertiary mt-0.5 truncate">
+            {source.type === "text"
+              ? source.text?.slice(0, 80)
+              : `[${source.type}] ${source.text || ""}`}
+          </div>
+        </div>
+        <div className="px-3 py-2 border-b border-border-subtle">
+          <input
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Search chats"
+            className="w-full text-[13px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-1.5 outline-none focus:border-text-accent"
+          />
+        </div>
+        <div className="flex-1 overflow-y-auto">
+          {visible.length === 0 ? (
+            <div className="px-4 py-6 text-center text-text-tertiary text-sm">
+              No chats.
+            </div>
+          ) : (
+            <ul>
+              {visible.map((c) => {
+                const sel = picked.has(c.id);
+                return (
+                  <li key={c.id}>
+                    <button
+                      type="button"
+                      onClick={() => toggle(c.id)}
+                      className={clsx(
+                        "w-full text-left px-3 py-2 flex items-center gap-2 hover:bg-bg-elevated",
+                        sel && "bg-text-accent/10"
+                      )}
+                    >
+                      <span
+                        className={clsx(
+                          "w-4 h-4 rounded border-2 inline-flex items-center justify-center shrink-0",
+                          sel
+                            ? "bg-text-accent border-text-accent"
+                            : "border-border-subtle"
+                        )}
+                      >
+                        {sel && <Check size={10} className="text-bg-base" />}
+                      </span>
+                      <span className="text-[13.5px] text-text-primary truncate">
+                        {c.name || c.id}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+        <div className="px-4 py-3 border-t border-border-subtle flex items-center gap-2">
+          {err && (
+            <span className="text-[12px] text-status-error flex-1 truncate">
+              {err}
+            </span>
+          )}
+          <span className="text-[12px] text-text-tertiary ml-auto">
+            {picked.size} selected
+          </span>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-sm px-3 py-1.5 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={busy || picked.size === 0}
+            onClick={send}
+            className="text-sm px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
+          >
+            {busy ? "Sending…" : "Forward"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Phase 3F — Contact card share. Sends a vCard via the existing send-media
+// pipeline. Minimal UI: name + phone, one contact per modal (multi-contact
+// support is a server-side capability we don't expose to the UI yet —
+// rarely needed for support workflows).
+function ContactShareModal({
+  chatId,
+  onClose,
+}: {
+  chatId: string;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function send() {
+    if (!name.trim() || !phone.trim() || busy) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await postJSON("/api/wa/company/send/contact", {
+        chatId,
+        contacts: [{ name: name.trim(), phone: phone.trim() }],
+      });
+      onClose();
+    } catch (e: any) {
+      setErr(e?.body?.error || e?.message || "send failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
+      <div
+        className="bg-bg-surface border border-border-subtle rounded-lg shadow-xl w-full max-w-sm"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-4 py-3 border-b border-border-subtle">
+          <div className="text-sm font-semibold text-text-primary">
+            Share a contact
+          </div>
+          <div className="text-[12px] text-text-tertiary mt-0.5">
+            Customer gets a tap-to-save WhatsApp contact card.
+          </div>
+        </div>
+        <div className="p-4 space-y-3">
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value.slice(0, 100))}
+            placeholder="Display name"
+            className="w-full text-[13.5px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent"
+            autoFocus
+          />
+          <input
+            value={phone}
+            onChange={(e) => setPhone(e.target.value.replace(/[^\d+ ()-]/g, "").slice(0, 30))}
+            placeholder="Phone (+country code)"
+            className="w-full text-[13.5px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent"
+          />
+          {err && <div className="text-xs text-status-error">{err}</div>}
+        </div>
+        <div className="px-4 py-3 border-t border-border-subtle flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-sm px-3 py-1.5 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={busy || !name.trim() || !phone.trim()}
+            onClick={send}
+            className="text-sm px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
+          >
+            {busy ? "Sending…" : "Send"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Phase 3F — Location share. Tries geolocation API for the operator's
+// current position; falls back to manual lat/lng input. Optional
+// name/address labels render as the pin title in the customer's
+// preview tile.
+function LocationShareModal({
+  chatId,
+  onClose,
+}: {
+  chatId: string;
+  onClose: () => void;
+}) {
+  const [lat, setLat] = useState("");
+  const [lng, setLng] = useState("");
+  const [name, setName] = useState("");
+  const [address, setAddress] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  function useMyLocation() {
+    if (!navigator.geolocation) {
+      setErr("Geolocation not supported in this browser.");
+      return;
+    }
+    setErr(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLat(String(pos.coords.latitude.toFixed(6)));
+        setLng(String(pos.coords.longitude.toFixed(6)));
+      },
+      (e) => setErr(e.message || "could not get location"),
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  }
+
+  async function send() {
+    const latitude = Number(lat);
+    const longitude = Number(lng);
+    if (
+      !Number.isFinite(latitude) ||
+      !Number.isFinite(longitude) ||
+      latitude < -90 ||
+      latitude > 90 ||
+      longitude < -180 ||
+      longitude > 180 ||
+      busy
+    )
+      return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await postJSON("/api/wa/company/send/location", {
+        chatId,
+        latitude,
+        longitude,
+        name: name.trim() || undefined,
+        address: address.trim() || undefined,
+      });
+      onClose();
+    } catch (e: any) {
+      setErr(e?.body?.error || e?.message || "send failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
+      <div
+        className="bg-bg-surface border border-border-subtle rounded-lg shadow-xl w-full max-w-sm"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-4 py-3 border-b border-border-subtle">
+          <div className="text-sm font-semibold text-text-primary">
+            Share a location
+          </div>
+          <div className="text-[12px] text-text-tertiary mt-0.5">
+            Customer sees a static-map preview that opens in their maps app.
+          </div>
+        </div>
+        <div className="p-4 space-y-3">
+          <button
+            type="button"
+            onClick={useMyLocation}
+            className="text-xs px-3 py-1.5 rounded-md border border-border-subtle text-text-accent hover:bg-bg-elevated inline-flex items-center gap-1"
+          >
+            <MapPin size={12} /> Use my current location
+          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              value={lat}
+              onChange={(e) => setLat(e.target.value)}
+              placeholder="Latitude"
+              className="text-[13.5px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent"
+            />
+            <input
+              value={lng}
+              onChange={(e) => setLng(e.target.value)}
+              placeholder="Longitude"
+              className="text-[13.5px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent"
+            />
+          </div>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value.slice(0, 200))}
+            placeholder="Place name (optional)"
+            className="w-full text-[13.5px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent"
+          />
+          <input
+            value={address}
+            onChange={(e) => setAddress(e.target.value.slice(0, 500))}
+            placeholder="Address (optional)"
+            className="w-full text-[13.5px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent"
+          />
+          {err && <div className="text-xs text-status-error">{err}</div>}
+        </div>
+        <div className="px-4 py-3 border-t border-border-subtle flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-sm px-3 py-1.5 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={busy || !lat || !lng}
+            onClick={send}
+            className="text-sm px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
+          >
+            {busy ? "Sending…" : "Send"}
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -573,14 +1409,123 @@ function Bubble({
   m,
   isGroup,
   grouped,
+  myUserId,
+  isAdmin,
+  onReply,
+  onReact,
+  onDelete,
+  onUndoDelete,
+  onForward,
 }: {
   sessionId: string;
   m: Message;
   isGroup: boolean;
   grouped: boolean;
+  myUserId: number | null;
+  isAdmin: boolean;
+  onReply?: () => void;
+  onReact?: (emoji: string) => void;
+  onDelete?: (scope: "me" | "everyone") => void;
+  onUndoDelete?: () => void;
+  onForward?: () => void;
 }) {
   const me = m.fromMe;
   const time = formatMessageTime(m.ts);
+  const [reactOpen, setReactOpen] = useState(false);
+  // Tap-to-reveal on touch devices. Desktop keeps hover (group-hover/bubble).
+  // On (hover: none) devices a tap on the bubble toggles the actions row so
+  // mobile users can reach Reply/React/Forward/Delete without long-press.
+  const [touchActionsOpen, setTouchActionsOpen] = useState(false);
+  const isTouch = useMemo(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return false;
+    return window.matchMedia("(hover: none)").matches;
+  }, []);
+
+  // Phase 3C — deleted-for-everyone placeholder. Replace the message BODY
+  // only; keep the original sender attribution (incoming-group header for
+  // !me/group rows, portalSenderLabel for outgoing portal rows) and the
+  // original bubble side+color so a deleted bubble can't visually inherit
+  // another sender's identity. Sender state (senderRole/Id/Name, sender
+  // JID, pushName, senderIsSaved) is preserved across the message-update
+  // merge in useMessages — this branch just renders what's already on `m`.
+  if (m.deletedForEveryoneAt) {
+    const deletedIncomingLabel = !me && isGroup
+      ? senderDisplayLabel(m.sender, m.senderName, m.pushName)
+      : null;
+    const deletedResolvedName = (m.senderName || "").trim();
+    const deletedSavedSender =
+      !!deletedIncomingLabel &&
+      !deletedIncomingLabel.system &&
+      !!deletedResolvedName &&
+      !!m.senderIsSaved;
+    const deletedPortalLabel = me ? portalSenderLabel(m) : null;
+    return (
+      <div className={clsx("flex", me ? "justify-end" : "justify-start")}>
+        <div
+          className={clsx(
+            "max-w-[85%] md:max-w-[65%] px-2.5 py-1.5",
+            me ? "bg-wa-out text-wa-text" : "bg-wa-in text-wa-text",
+            grouped
+              ? "rounded-bubble"
+              : me
+                ? "rounded-bubble rounded-tr-sm bubble-tail-r"
+                : "rounded-bubble rounded-tl-sm bubble-tail-l"
+          )}
+        >
+          {deletedIncomingLabel &&
+            (deletedSavedSender || deletedIncomingLabel.phone || deletedIncomingLabel.name) && (
+              <div className="mb-0.5 flex items-baseline gap-1.5 text-[13px] leading-tight">
+                {deletedSavedSender ? (
+                  <span className="font-semibold text-wa-out-tick">
+                    {deletedResolvedName}
+                  </span>
+                ) : (
+                  <>
+                    {deletedIncomingLabel.phone && (
+                      <span className="font-semibold text-wa-out-tick">
+                        {deletedIncomingLabel.phone}
+                      </span>
+                    )}
+                    {deletedIncomingLabel.name && (
+                      <span
+                        className={clsx(
+                          "text-wa-text-muted",
+                          deletedIncomingLabel.system && "italic",
+                        )}
+                      >
+                        {deletedIncomingLabel.system ? "Unknown" : `~${deletedIncomingLabel.name}`}
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          {deletedPortalLabel && (
+            <div className="text-[12px] font-semibold text-wa-out-tick mb-0.5">
+              {deletedPortalLabel}
+            </div>
+          )}
+          <div className="text-[13px] italic text-wa-text-muted flex items-center gap-2 flex-wrap">
+            <span>
+              <Trash2 size={11} className="inline mr-1 -mt-0.5" />
+              This message was deleted
+            </span>
+            {onUndoDelete && (me || isAdmin) && (
+              <button
+                type="button"
+                onClick={onUndoDelete}
+                className="not-italic text-[12px] font-medium text-wa-link hover:underline px-1 py-0.5 rounded"
+                title="Restore this message locally (recipient phone stays deleted)"
+                aria-label="undo delete"
+              >
+                Undo
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
   // Media bubbles hug their content with tight padding (WhatsApp-style); text
   // bubbles keep the roomier text padding. MediaSlot renders nothing for type
   // "text", so this also answers "is there a media card in this bubble?".
@@ -591,22 +1536,28 @@ function Bubble({
   const senderLabel = !me && isGroup
     ? senderDisplayLabel(m.sender, m.senderName, m.pushName)
     : null;
-  // A saved/renamed contact resolves into m.senderName (custom_name wins in the
-  // backend COALESCE) and that resolved name differs from the raw message
-  // pushName. WhatsApp shows such address-book contacts by their clean name —
-  // no phone, no "~" unsaved-pushname marker. Unknown/unsaved senders keep the
-  // "+phone ~pushName" form. (Phone-JID participants; a participant that only
-  // ever arrives as an unmapped @lid is a separate identity-mapping gap.)
+  // A saved/renamed contact has a backing row in `contacts` whose custom_name,
+  // saved name, verified_name, or notify is non-NULL — surfaced by the backend
+  // as `senderIsSaved`. We trust the flag instead of comparing the resolved
+  // name to pushName (Issue #4: that comparison renders "+phone ~Rahul" when
+  // admin renames to a string matching the contact's pushName).
   const resolvedSenderName = (m.senderName || "").trim();
   const savedSender =
     !!senderLabel &&
     !senderLabel.system &&
     !!resolvedSenderName &&
-    resolvedSenderName.toLowerCase() !== (m.pushName || "").trim().toLowerCase();
+    !!m.senderIsSaved;
 
   return (
-    <div className={clsx("flex", me ? "justify-end" : "justify-start")}>
+    <div className={clsx("group/bubble flex", me ? "justify-end" : "justify-start")}>
       <div
+        onClick={() => {
+          // Touch devices have no hover state — tap the bubble to reveal
+          // the actions row, tap elsewhere (handled by the fixed overlay
+          // below) to dismiss. Desktop ignores this; hover still drives
+          // visibility there.
+          if (isTouch) setTouchActionsOpen((v) => !v);
+        }}
         className={clsx(
           // overflow-wrap:anywhere instead of break-words so long URLs and
           // unbroken tokens wrap inside the bubble instead of pushing the
@@ -627,6 +1578,121 @@ function Bubble({
               : "rounded-bubble rounded-tl-sm bubble-tail-l"
         )}
       >
+        {m.quoted && <QuotedBlock quoted={m.quoted} me={me} />}
+        {isTouch && touchActionsOpen && (
+          <div
+            className="fixed inset-0 z-20"
+            onClick={(e) => {
+              e.stopPropagation();
+              setTouchActionsOpen(false);
+            }}
+          />
+        )}
+        <div
+          className={clsx(
+            "absolute -top-3 transition-opacity flex gap-1 z-30",
+            // Stay visible whenever the bubble is hovered, the touch
+            // actions sheet is open, OR the reaction picker is open.
+            // Without the reactOpen override the toolbar's
+            // `opacity-0 group-hover/bubble:opacity-100` gating collapsed
+            // the moment the cursor moved off the bubble into the emoji
+            // row below — the popup vanished mid-pick.
+            reactOpen || (isTouch && touchActionsOpen)
+              ? "opacity-100"
+              : "opacity-0 group-hover/bubble:opacity-100",
+            me ? "-left-1 flex-row-reverse" : "-right-1"
+          )}
+        >
+          {onReply && (
+            <button
+              type="button"
+              onClick={onReply}
+              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-6 h-6 inline-flex items-center justify-center shadow"
+              title="reply"
+              aria-label="reply"
+            >
+              ↩
+            </button>
+          )}
+          {onReact && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setReactOpen((v) => !v)}
+                className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-6 h-6 inline-flex items-center justify-center shadow"
+                title="react"
+                aria-label="react"
+              >
+                <SmilePlus size={11} />
+              </button>
+              {reactOpen && (
+                <>
+                  <div className="fixed inset-0 z-30" onClick={() => setReactOpen(false)} />
+                  <div className="absolute z-40 mt-1 right-0 bg-bg-surface border border-border-subtle rounded-full shadow-lg px-1.5 py-1 flex gap-0.5">
+                    {["👍", "❤️", "😂", "😮", "😢", "🙏"].map((emoji) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => {
+                          setReactOpen(false);
+                          onReact(emoji);
+                        }}
+                        className="text-[16px] hover:scale-125 transition-transform px-1"
+                      >
+                        {emoji}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+          {onForward && (
+            <button
+              type="button"
+              onClick={onForward}
+              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-6 h-6 inline-flex items-center justify-center shadow"
+              title="forward"
+              aria-label="forward"
+            >
+              <Forward size={11} />
+            </button>
+          )}
+          {onDelete && (
+            <button
+              type="button"
+              onClick={() => {
+                // Shared-inbox model: any agent can delete-for-everyone any
+                // outbound message (the company WhatsApp is the single
+                // sender for the team, so "who in the team typed it"
+                // doesn't gate the revoke). Inbound messages can never be
+                // revoked — WhatsApp protocol only lets the original
+                // sender recall. Admin gets the option on every row; the
+                // backend Baileys call simply no-ops on inbound msgIds.
+                const canDeleteForEveryone = me || isAdmin;
+                const choices: Array<{ label: string; scope: "me" | "everyone" }> = [
+                  { label: "Delete for me", scope: "me" },
+                ];
+                if (canDeleteForEveryone) {
+                  choices.push({ label: "Delete for everyone", scope: "everyone" });
+                }
+                // Cheap prompt — replace with a proper menu when we add a
+                // shared bubble-actions popover library.
+                const labels = choices.map((c, i) => `${i + 1}. ${c.label}`).join("\n");
+                const pick = prompt(`Delete?\n${labels}\nType 1${choices.length > 1 ? " or 2" : ""}:`);
+                const idx = Number(pick) - 1;
+                if (Number.isFinite(idx) && choices[idx]) {
+                  onDelete(choices[idx].scope);
+                }
+              }}
+              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-status-error rounded-full w-6 h-6 inline-flex items-center justify-center shadow"
+              title="delete"
+              aria-label="delete"
+            >
+              <Trash2 size={11} />
+            </button>
+          )}
+        </div>
         {senderLabel && (savedSender || senderLabel.phone || senderLabel.name) && (
           <div className="mb-0.5 flex items-baseline gap-1.5 text-[13px] leading-tight">
             {savedSender ? (
@@ -672,7 +1738,115 @@ function Bubble({
           <StatusTick status={m.status} me={me} />
         </div>
         <div className="clear-both" />
+        {m.reactions && m.reactions.length > 0 && (
+          <ReactionsChip reactions={m.reactions} />
+        )}
       </div>
+    </div>
+  );
+}
+
+function QuotedBlock({
+  quoted,
+  me,
+}: {
+  quoted: NonNullable<Message["quoted"]>;
+  me: boolean;
+}) {
+  return (
+    <div
+      className={clsx(
+        "mb-1 rounded-md px-2 py-1 border-l-4 text-[12.5px] bg-black/10 dark:bg-white/5",
+        me ? "border-status-online" : "border-text-accent"
+      )}
+    >
+      <div className="text-[11px] font-semibold opacity-80 truncate">
+        {quoted.senderName?.trim()
+          ? quoted.senderName.trim()
+          : quoted.sender
+            ? senderSingleLine(quoted.sender, null, null)
+            : "Message"}
+      </div>
+      <div className="text-wa-text-muted truncate">
+        {quoted.preview ||
+          (quoted.type !== "text" ? `[${quoted.type}]` : "")}
+      </div>
+    </div>
+  );
+}
+
+function ReactionsChip({ reactions }: { reactions: NonNullable<Message["reactions"]> }) {
+  // Group by emoji and count.
+  const grouped = new Map<string, number>();
+  for (const r of reactions) {
+    if (!r?.emoji) continue;
+    grouped.set(r.emoji, (grouped.get(r.emoji) || 0) + 1);
+  }
+  if (grouped.size === 0) return null;
+  return (
+    <div className="absolute -bottom-3 right-2 inline-flex items-center gap-0.5 bg-bg-elevated border border-border-subtle rounded-full px-1.5 py-0.5 shadow-sm">
+      {[...grouped.entries()].map(([emoji, count]) => (
+        <span key={emoji} className="text-[12px] leading-none">
+          {emoji}
+          {count > 1 && (
+            <span className="ml-0.5 text-[10px] text-text-tertiary">{count}</span>
+          )}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function FirstUnreadSeparator() {
+  return (
+    <div className="flex justify-center my-3">
+      <div className="px-3 py-1 rounded-md bg-status-online/15 border border-status-online/40 text-[12px] tracking-wide text-status-online font-semibold">
+        New messages
+      </div>
+    </div>
+  );
+}
+
+// emoji-mart lazy loader — keeps the ~80KB picker out of first paint.
+let _emojiMod: any = null;
+function EmojiPickerLazy({ onPick }: { onPick: (emoji: string) => void }) {
+  const [mod, setMod] = useState<any>(_emojiMod);
+  useEffect(() => {
+    let alive = true;
+    if (mod) return;
+    Promise.all([
+      import("@emoji-mart/data").then((m) => m.default || m),
+      import("@emoji-mart/react").then((m) => m.default || m),
+    ])
+      .then(([data, Picker]) => {
+        if (!alive) return;
+        _emojiMod = { data, Picker };
+        setMod(_emojiMod);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [mod]);
+  if (!mod) {
+    return (
+      <div className="h-[260px] flex items-center justify-center text-wa-text-muted text-xs">
+        Loading emoji…
+      </div>
+    );
+  }
+  const { data, Picker } = mod;
+  return (
+    <div className="max-h-[320px] overflow-hidden">
+      <Picker
+        data={data}
+        previewPosition="none"
+        skinTonePosition="search"
+        navPosition="bottom"
+        emojiSize={22}
+        emojiButtonSize={32}
+        onEmojiSelect={(e: any) => onPick(e.native || "")}
+      />
     </div>
   );
 }
@@ -795,8 +1969,24 @@ function InlineMedia({ m, src }: { m: Message; src: string }) {
     );
   }
   if (m.type === "audio") {
+    // Width matches the document tile (260px) so a chat with mixed audio +
+    // doc messages renders consistent column edges. No background here —
+    // the outer bubble already supplies the visual container; nesting a
+    // second `bg-wa-panel rounded-md` was creating a double-bubble look.
     return (
-      <audio src={src} controls preload="metadata" className="mb-1 w-60 max-w-full" />
+      <div className="mb-1 flex items-center gap-2 w-[260px] max-w-full">
+        <audio
+          src={src}
+          controls
+          preload="metadata"
+          className="flex-1 min-w-0"
+        />
+        {typeof m.durationSeconds === "number" && m.durationSeconds > 0 && (
+          <span className="text-[11px] text-wa-text-muted tabular-nums shrink-0">
+            {formatAudioDuration(m.durationSeconds)}
+          </span>
+        )}
+      </div>
     );
   }
   // document + any unknown type → clickable WhatsApp-style file tile. Clicking
@@ -805,8 +1995,13 @@ function InlineMedia({ m, src }: { m: Message; src: string }) {
   // forces a save. Never a raw "Unsupported media type" label.
   const ext = String(m.filename || "").split(".").pop() || "";
   const kind = ext && ext.length <= 5 ? ext.toUpperCase() : "FILE";
+  // Width matches the audio tile so audio + doc render with consistent
+  // column edges in a mixed thread. WhatsApp keeps a subtle darker inner
+  // panel for documents (visual file-attachment hint) — preserved here as
+  // bg-wa-panel + p-2.5. No outer "rounded-md" because the parent bubble
+  // already supplies rounded corners; nesting compounded the radius.
   return (
-    <div className="flex items-center gap-2.5 rounded-md p-2.5 mb-1 bg-wa-panel max-w-[260px]">
+    <div className="flex items-center gap-2.5 p-2.5 mb-1 bg-wa-panel w-[260px] max-w-full rounded">
       <FileText size={24} className="text-wa-text-muted shrink-0" />
       <div className="min-w-0 flex-1">
         <a
@@ -859,4 +2054,47 @@ function ImageMedia({ src }: { src: string }) {
 function CachedMedia({ m, me }: { m: Message; me: boolean }) {
   void me;
   return <InlineMedia m={m} src={mediaUrl(m.mediaUrl)} />;
+}
+
+function formatAudioDuration(secs: number): string {
+  if (!secs || secs < 0) return "0:00";
+  const s = Math.round(secs);
+  const mm = Math.floor(s / 60);
+  const ss = s % 60;
+  return `${mm}:${ss.toString().padStart(2, "0")}`;
+}
+
+// Ephemeral row above the composer. Renders nothing when no other agents
+// are typing — the chat panel reclaims the vertical space. Hidden behind a
+// `users.length === 0` guard rather than CSS visibility so it doesn't take
+// any layout height while idle.
+function TypingIndicatorRow({
+  users,
+}: {
+  users: { userId: number; userName: string; until: number }[];
+}) {
+  if (users.length === 0) return null;
+  const label = formatTypingLabel(users);
+  return (
+    <div
+      aria-live="polite"
+      className="px-4 pt-1 pb-0.5 bg-wa-header text-[12px] text-wa-text-muted flex items-center gap-2 select-none"
+    >
+      <span className="inline-flex items-center gap-0.5" aria-hidden>
+        <Dot delay="0ms" />
+        <Dot delay="150ms" />
+        <Dot delay="300ms" />
+      </span>
+      <span className="truncate">{label}</span>
+    </div>
+  );
+}
+
+function Dot({ delay }: { delay: string }) {
+  return (
+    <span
+      className="inline-block w-1 h-1 rounded-full bg-wa-text-muted animate-bounce"
+      style={{ animationDelay: delay, animationDuration: "900ms" }}
+    />
+  );
 }

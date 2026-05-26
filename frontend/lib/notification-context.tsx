@@ -34,7 +34,7 @@ import {
 import { useRouter } from "next/navigation";
 
 import { getJSON, patchJSON, mediaUrl } from "@/lib/api";
-import { useSocketEvent, useOnReconnect } from "@/lib/realtime";
+import { useSocketEvent, useOnReconnect, useRealtime } from "@/lib/realtime";
 import { notificationSound } from "@/lib/notification-sound";
 import {
   notificationDesktop,
@@ -110,6 +110,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const { user } = useAuth();
   const { state: company } = useCompanySession();
   const router = useRouter();
+  const rt = useRealtime();
 
   const [settings, setSettings] = useState<NotificationSettings | null>(null);
   const [unreadTotal, setUnreadTotal] = useState(0);
@@ -375,9 +376,24 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       activeChatRef.current = id;
       // Opening a chat = the user is now reading it; reset its popup tally.
       if (id) clearAggregate(id);
+      // Tell the backend which chat this tab is reading so the push fan-out
+      // can suppress redundant lock-screen pushes for it (the socket emit
+      // still fires, which produces the in-app sound and popup if the user
+      // navigates away — but no push lands on a tab the user is staring at).
+      try {
+        rt?.socket?.emit?.("presence:active_chat", id);
+      } catch {}
     },
-    [clearAggregate]
+    [clearAggregate, rt?.socket]
   );
+
+  // Re-broadcast active chat after socket reconnect so a transient outage
+  // doesn't leave the backend with stale state.
+  useOnReconnect(() => {
+    try {
+      rt?.socket?.emit?.("presence:active_chat", activeChatRef.current);
+    } catch {}
+  }, [rt?.socket]);
 
   const requestDesktopPermission = useCallback(async () => {
     const result = await notificationDesktop.requestPermission();

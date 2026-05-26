@@ -97,7 +97,55 @@ export function senderDisplayLabel(
   const phone = isProbablePhone(jid) ? formatPhoneNumber(jid!.split("@")[0]) : null;
 
   if (!phone && !name) {
-    return { phone: null, name: "WhatsApp System", system: true };
+    // Last-resort fallback chain when the backend resolution produced no
+    // saved name / push_name / verified_name / notify / formatted phone.
+    //
+    // WhatsApp anonymizes group participants behind LID aliases
+    // (`<digits>@lid`). The same LID is stable per participant per
+    // session, so surfacing it as a number-shaped identifier still lets
+    // the user distinguish senders ("the +1234567890123 person again")
+    // — better than no header at all. Pattern matches the user's spec
+    // priority: phone-fallback when nothing else is available.
+    //
+    // BUT NEVER fall back for WhatsApp-internal namespaces:
+    //   * `@g.us` group ids
+    //   * `120363*` community / newsletter / broadcast ids
+    //   * `@broadcast` / `@newsletter` domains
+    // Those IDs are not participants — surfacing them as `+<digits>`
+    // would render a meaningless 18-digit "phone".
+    if (jid) {
+      const at = jid.indexOf("@");
+      const localPart = at >= 0 ? jid.slice(0, at) : jid;
+      const domain = at >= 0 ? jid.slice(at + 1) : "";
+      const isDigits = /^\d+$/.test(localPart);
+      // WhatsApp's reserved internal namespace — group / community /
+      // newsletter / broadcast ids — never a real participant.
+      const isInternalNamespace =
+        localPart.startsWith("120363") ||
+        domain === "g.us" ||
+        domain === "broadcast" ||
+        domain === "newsletter";
+      // Accept any digit-only participant JID (with reasonable length).
+      // Covers:
+      //   * `<phone>@s.whatsapp.net` rows where length > 15 made
+      //     `isProbablePhone` reject the JID (newer WA LID-shaped phone JIDs
+      //     are 18-19 digits and slip past the phone formatter above).
+      //   * `<digits>@lid` anonymous group-participant aliases.
+      //   * `<phone>@c.us` legacy 1-on-1 JIDs that lost their formatter path.
+      // Lower bound 8 = shortest legal E.164 length. No upper bound so 18-19
+      // digit LID-shaped identifiers still surface as `+<digits>`.
+      if (isDigits && !isInternalNamespace && localPart.length >= 8) {
+        return { phone: `+${localPart}`, name: null, system: false };
+      }
+    }
+    // True absolute-no-data path. Returns `name: null` so the bubble
+    // header guard at ChatPanel.tsx (`savedSender || phone || name`)
+    // falls through and hides the header entirely — never renders a
+    // raw group id / internal namespace id / "Unknown" placeholder.
+    // `system: true` is preserved so `senderSingleLine` (chat-list /
+    // topbar) still falls through to its "WhatsApp System" string
+    // fallback — those surfaces need a non-empty label.
+    return { phone: null, name: null, system: true };
   }
   return { phone, name, system: false };
 }

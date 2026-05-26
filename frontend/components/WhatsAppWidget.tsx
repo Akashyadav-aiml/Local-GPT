@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import clsx from "clsx";
 import {
@@ -10,7 +10,13 @@ import {
   Phone,
   Wifi,
 } from "lucide-react";
-import { postJSON } from "@/lib/api";
+import { getJSON, postJSON } from "@/lib/api";
+import FilterBar, {
+  DEFAULT_INBOX_FILTER,
+  isDefaultFilter,
+  type InboxFilter,
+} from "./inbox/FilterBar";
+import BulkActionBar from "./inbox/BulkActionBar";
 import QRLogin from "./QRLogin";
 import ChatList from "./ChatList";
 import ChatPanel from "./ChatPanel";
@@ -52,6 +58,46 @@ export default function WhatsAppWidget() {
 
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
+  // Per-user chat prefs (pin/archive/mute). Loaded once on mount and
+  // refreshed on any local pref change. Merged into visible chats below.
+  const [chatPrefs, setChatPrefs] = useState<
+    Map<string, { pinnedAt: number | null; archivedAt: number | null }>
+  >(new Map());
+  const refreshChatPrefs = useCallback(() => {
+    getJSON<Array<{ chatId: string; pinnedAt: number | null; archivedAt: number | null }>>(
+      "/api/wa/company/chats/prefs/all"
+    )
+      .then((rows) => {
+        const m = new Map<string, { pinnedAt: number | null; archivedAt: number | null }>();
+        for (const r of rows) m.set(r.chatId, { pinnedAt: r.pinnedAt, archivedAt: r.archivedAt });
+        setChatPrefs(m);
+      })
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    refreshChatPrefs();
+    // Refresh periodically because prefs can change from another tab.
+    const t = setInterval(refreshChatPrefs, 30_000);
+    return () => clearInterval(t);
+  }, [refreshChatPrefs]);
+  const [showArchived, setShowArchived] = useState(false);
+  // Phase 2A — server-side ownership/status/tag filters.
+  const [inboxFilter, setInboxFilter] = useState<InboxFilter>(DEFAULT_INBOX_FILTER);
+  // Multi-select mode for bulk operations.
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  function toggleSelect(id: string) {
+    setSelectedIds((cur) => {
+      const next = new Set(cur);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+  function exitSelectMode() {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+  }
   // Contact-info side drawer. Opens on chat-header click. Closes on
   // chat switch so the drawer never displays a stale identity.
   const [contactInfoOpen, setContactInfoOpen] = useState(false);
@@ -151,9 +197,83 @@ export default function WhatsAppWidget() {
 
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return chats;
-    return chats.filter((c) => (c.name || c.id).toLowerCase().includes(q));
-  }, [chats, filter]);
+    let out = chats;
+    // Phase 3E — archive filter. Hidden by default; user toggle reveals.
+    if (!showArchived) {
+      out = out.filter((c) => !chatPrefs.get(c.id)?.archivedAt);
+    } else {
+      out = out.filter((c) => !!chatPrefs.get(c.id)?.archivedAt);
+    }
+    if (q) out = out.filter((c) => (c.name || c.id).toLowerCase().includes(q));
+    if (inboxFilter.own === "mine" && user) {
+      out = out.filter((c) => c.claimedByUserId === user.id);
+    } else if (inboxFilter.own === "unassigned") {
+      out = out.filter((c) => !c.claimedByUserId);
+    }
+    if (inboxFilter.status !== "all") {
+      out = out.filter((c) => (c.status || "open") === inboxFilter.status);
+    }
+    if (inboxFilter.tagIds.length > 0) {
+      out = out.filter((c) =>
+        (c.tags || []).some((t) => inboxFilter.tagIds.includes(t.id))
+      );
+    }
+    // Pin-sort — pinned chats float to the top; secondary sort by last_ts
+    // is preserved from the backend ORDER BY.
+    out = [...out].sort((a, b) => {
+      const pa = chatPrefs.get(a.id)?.pinnedAt || 0;
+      const pb = chatPrefs.get(b.id)?.pinnedAt || 0;
+      if (pa && !pb) return -1;
+      if (pb && !pa) return 1;
+      if (pa && pb) return pb - pa;
+      return 0;
+    });
+    return out;
+  }, [chats, filter, inboxFilter, user, chatPrefs, showArchived]);
+
+  // Cross-chat message search — only fires when the local chat-name filter
+  // is at least 2 chars. Debounced 300ms. Calls /api/wa/company/search
+  // backed by the messages.search_tsv GIN index.
+  const [searchResults, setSearchResults] = useState<Array<{
+    chatId: string;
+    chatName: string;
+    chatAvatarUrl: string | null;
+    chatIsGroup: boolean;
+    messageId: string;
+    ts: number;
+    snippet: string;
+    fromMe: boolean;
+  }>>([]);
+  const [searchBusy, setSearchBusy] = useState(false);
+  useEffect(() => {
+    const q = filter.trim();
+    if (q.length < 2) {
+      setSearchResults([]);
+      setSearchBusy(false);
+      return;
+    }
+    let alive = true;
+    setSearchBusy(true);
+    const t = setTimeout(() => {
+      getJSON<{ q: string; results: any[] }>(
+        `/api/wa/company/search?q=${encodeURIComponent(q)}&limit=30`
+      )
+        .then((r) => {
+          if (!alive) return;
+          setSearchResults(r.results || []);
+        })
+        .catch(() => {
+          if (alive) setSearchResults([]);
+        })
+        .finally(() => {
+          if (alive) setSearchBusy(false);
+        });
+    }, 300);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [filter]);
 
   const activeChat = chats.find((c) => c.id === activeChatId) || null;
 
@@ -200,7 +320,7 @@ export default function WhatsAppWidget() {
               <InboxHeader company={company} />
               <div className="flex-1 flex flex-col min-h-0 bg-wa-panel">
                 <div className="px-3 py-2 bg-wa-panel border-b border-wa-divider">
-                  <div className="flex items-center bg-wa-header rounded-lg px-3">
+                  <div className="flex items-center bg-wa-header rounded-lg px-3 gap-2">
                     <Search size={16} className="text-wa-text-muted" />
                     <input
                       value={filter}
@@ -209,8 +329,45 @@ export default function WhatsAppWidget() {
                       className="bg-transparent flex-1 px-3 py-2 text-[14px] outline-none text-wa-text placeholder:text-wa-text-muted"
                       aria-label="search chats"
                     />
+                    <button
+                      type="button"
+                      onClick={() => setShowArchived((v) => !v)}
+                      className={clsx(
+                        "text-[11px] px-2 py-1 rounded-md border font-medium",
+                        showArchived
+                          ? "bg-text-accent text-bg-base border-text-accent"
+                          : "bg-bg-elevated text-text-tertiary border-border-subtle hover:text-text-primary"
+                      )}
+                      title={showArchived ? "Showing archived only" : "Show archived chats"}
+                    >
+                      {showArchived ? "Archived" : "Inbox"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectMode) exitSelectMode();
+                        else setSelectMode(true);
+                      }}
+                      className={clsx(
+                        "text-[11px] px-2 py-1 rounded-md border font-medium",
+                        selectMode
+                          ? "bg-text-accent text-bg-base border-text-accent"
+                          : "bg-bg-elevated text-text-tertiary border-border-subtle hover:text-text-primary"
+                      )}
+                      title={selectMode ? "Exit select" : "Multi-select for bulk actions"}
+                    >
+                      {selectMode ? "Done" : "Select"}
+                    </button>
                   </div>
                 </div>
+                <FilterBar value={inboxFilter} onChange={setInboxFilter} />
+                {selectMode && (
+                  <BulkActionBar
+                    selectedIds={selectedIds}
+                    onCleared={exitSelectMode}
+                    onRefetch={refetch}
+                  />
+                )}
                 {connection !== "connected" && (
                   <ConnectionBanner
                     state={connection}
@@ -230,6 +387,56 @@ export default function WhatsAppWidget() {
                     messagesTotal={sync.messagesTotal}
                   />
                 )}
+                {filter.trim().length >= 2 && searchResults.length > 0 && (
+                  <div className="border-b border-wa-divider max-h-[40%] overflow-y-auto bg-wa-panel">
+                    <div className="px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-text-tertiary flex items-center justify-between">
+                      <span>Messages</span>
+                      <span className="text-[10px] text-text-tertiary">
+                        {searchResults.length}
+                        {searchBusy && " · …"}
+                      </span>
+                    </div>
+                    <ul role="list">
+                      {searchResults.map((r) => (
+                        <li key={`${r.chatId}::${r.messageId}`}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveChatId(r.chatId);
+                              setFilter("");
+                            }}
+                            className="w-full text-left px-3 py-2 hover:bg-wa-hover flex items-start gap-2 transition-colors"
+                          >
+                            <Avatar
+                              src={r.chatAvatarUrl}
+                              alt={r.chatName}
+                              initials={chatInitials(r.chatName || r.chatId)}
+                              isGroup={r.chatIsGroup}
+                              size={32}
+                            />
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-baseline justify-between gap-2">
+                                <span className="text-[13px] font-semibold text-wa-text truncate">
+                                  {r.chatName || r.chatId}
+                                </span>
+                                <span className="text-[11px] text-wa-text-muted shrink-0">
+                                  {new Date(r.ts).toLocaleDateString()}
+                                </span>
+                              </div>
+                              <div
+                                className="text-[12.5px] text-wa-text-muted truncate"
+                                // Snippet contains <b>...</b> markers from
+                                // Postgres ts_headline — render as HTML to
+                                // highlight the matched terms.
+                                dangerouslySetInnerHTML={{ __html: r.snippet }}
+                              />
+                            </div>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {showInitialSync ? (
                   <SyncingEmpty />
                 ) : (
@@ -237,6 +444,9 @@ export default function WhatsAppWidget() {
                     chats={visible}
                     activeId={activeChatId}
                     onSelect={setActiveChatId}
+                    selectMode={selectMode}
+                    selectedIds={selectedIds}
+                    onToggleSelect={toggleSelect}
                   />
                 )}
               </div>

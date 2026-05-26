@@ -136,6 +136,15 @@ function normalizeGroupMeta(raw) {
         .filter((p) => p && p.id)
         .map((p) => ({
           jid: stripDevice(p.id),
+          // Baileys hands us the phone-number JID (p.jid) and self-reported
+          // names alongside the possibly-@lid p.id. Preserve them so Group Info
+          // can resolve a display name + real phone without relying on the
+          // volatile in-memory lidToPn cache. Additive — existing readers that
+          // only use jid/isAdmin/isSuperAdmin are unaffected.
+          pn: p.jid ? stripDevice(p.jid) : null,
+          name: p.name || null,
+          notify: p.notify || null,
+          verifiedName: p.verifiedName || null,
           isAdmin: p.admin === "admin" || p.admin === "superadmin",
           isSuperAdmin: p.admin === "superadmin",
         }))

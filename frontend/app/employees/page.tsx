@@ -2,9 +2,9 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useAuth } from "@/components/AuthGate";
-import { getJSON } from "@/lib/api";
+import { getJSON, postJSON } from "@/lib/api";
 import type { Employee, EmployeePage, Department } from "@/lib/types";
-import { Search, Plus, MessageSquare, UserX } from "lucide-react";
+import { Search, Plus, MessageSquare, UserX, Trash2 } from "lucide-react";
 import {
   listPresence,
   PresenceRow,
@@ -57,6 +57,7 @@ export default function EmployeesPage() {
   const [showTerminated, setShowTerminated] = useState(false);
   const [page, setPage] = useState(1);
   const [err, setErr] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
 
   async function reload() {
     setErr(null);
@@ -149,6 +150,28 @@ export default function EmployeesPage() {
     [data]
   );
 
+  async function handleDelete(emp: Employee) {
+    if (typeof window !== "undefined") {
+      const ok = window.confirm(
+        `Delete ${emp.name}? This will mark the employee as terminated and disable their login. ` +
+          `Past activity (chats, notes, audit) is preserved. Use "Show terminated" to view archived rows.`
+      );
+      if (!ok) return;
+    }
+    setErr(null);
+    setDeletingId(emp.id);
+    try {
+      await postJSON(`/api/employees/${emp.id}/archive`, {});
+      await reload();
+    } catch (e: any) {
+      setErr(e?.body?.error || e?.message || "delete failed");
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  const isAdmin = user?.role === "admin";
+
   return (
     <div className="max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-8">
       <div className="flex items-center justify-between mb-6 gap-3 flex-wrap">
@@ -232,16 +255,21 @@ export default function EmployeesPage() {
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Manager</th>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Status</th>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Presence</th>
+              {isAdmin && (
+                <th className="text-right px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Actions</th>
+              )}
             </tr>
           </thead>
           <tbody>
             {!data && (
               <>
-                <tr><td colSpan={6}><SkeletonRow cols={6} /></td></tr>
-                <tr><td colSpan={6}><SkeletonRow cols={6} /></td></tr>
-                <tr><td colSpan={6}><SkeletonRow cols={6} /></td></tr>
-                <tr><td colSpan={6}><SkeletonRow cols={6} /></td></tr>
-                <tr><td colSpan={6}><SkeletonRow cols={6} /></td></tr>
+                {[0, 1, 2, 3, 4].map((i) => (
+                  <tr key={i}>
+                    <td colSpan={isAdmin ? 7 : 6}>
+                      <SkeletonRow cols={isAdmin ? 7 : 6} />
+                    </td>
+                  </tr>
+                ))}
               </>
             )}
             {data?.items.map((e) => (
@@ -250,6 +278,9 @@ export default function EmployeesPage() {
                 e={e}
                 presence={presence.get(e.user_id) || null}
                 showPresence
+                isAdmin={isAdmin}
+                onDelete={isAdmin ? handleDelete : undefined}
+                deleting={deletingId === e.id}
               />
             ))}
           </tbody>
@@ -304,12 +335,19 @@ function EmployeeRow({
   e,
   presence,
   showPresence,
+  isAdmin,
+  onDelete,
+  deleting,
 }: {
   e: Employee;
   presence: PresenceRow | null;
   showPresence: boolean;
+  isAdmin: boolean;
+  onDelete?: (e: Employee) => void;
+  deleting?: boolean;
 }) {
   const status: PresenceStatus = presence?.status ?? "offline";
+  const alreadyTerminated = e.employment_status === "terminated";
   return (
     <tr className="border-t border-border-subtle hover:bg-bg-elevated transition-colors">
       <td className="px-4 py-2.5">
@@ -333,6 +371,20 @@ function EmployeeRow({
               {status === "online" ? "now" : relativeTime(presence?.last_seen ?? null)}
             </span>
           </div>
+        </td>
+      )}
+      {isAdmin && (
+        <td className="px-4 py-2.5 text-right">
+          <button
+            type="button"
+            onClick={() => onDelete?.(e)}
+            disabled={alreadyTerminated || deleting}
+            title={alreadyTerminated ? "Already terminated" : "Delete employee (mark terminated, disable login)"}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-text-secondary hover:text-text-accent hover:bg-bg-base border border-transparent hover:border-border-subtle transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-text-secondary disabled:hover:bg-transparent disabled:hover:border-transparent"
+          >
+            <Trash2 size={14} />
+            {deleting ? "Deleting…" : "Delete"}
+          </button>
         </td>
       )}
     </tr>

@@ -6,6 +6,19 @@
 // once per normalized message; everything notification-shaped lives here so the
 // trigger rules and payload shape can't drift across call sites.
 //
+// Two parallel fan-outs share the same trigger:
+//   1. Socket emit  → in-app sound + popup (every connected client decides
+//                     locally via NotificationProvider whether to play the
+//                     sound based on its mute/quiet-hours/active-chat state).
+//   2. Web Push     → mobile/desktop OS lock-screen push for users who
+//                     subscribed via service worker. Server-side gating
+//                     respects per-user mute, quiet hours, per-chat mute,
+//                     and active-chat suppression (a user actively viewing
+//                     chat X on web gets the socket emit but NOT a push).
+//
+// Both run from the same `maybeEmitNotification` call so a regression in
+// one fan-out can't silently keep the other firing.
+//
 // TRIGGER RULES — ALL must hold. These intentionally exclude every
 // non-live provenance so the chime/popup NEVER fires for:
 //   * chat history sync          (source === "history")
@@ -104,5 +117,182 @@ export function maybeEmitNotification(session, norm, { source, type }) {
     },
     "[NOTIFICATION_SENT]"
   );
+
+  // Parallel fan-out: Web Push. Fire-and-forget so a slow push gateway
+  // never delays the socket emit (already done) or back-pressures the
+  // persistence path. Errors are swallowed inside fanOutWebPush — push is
+  // an enhancement, never load-bearing.
+  fanOutWebPush(session, payload);
+
   return true;
+}
+
+// Lazy imports — these modules pull in DB + web-push and we don't want to
+// require notifications/service.js consumers to wire them at import time.
+// Resolved on first call so unit tests of shouldNotify/buildNotificationPayload
+// don't touch DB.
+let _pushMod = null;
+let _pushDbMod = null;
+let _presenceMod = null;
+let _authPoolMod = null;
+async function lazyDeps() {
+  if (!_pushMod) {
+    _pushMod = await import("./push.js");
+    _pushDbMod = await import("./db.js");
+    _presenceMod = await import("../realtime/presence-bridge.js");
+    _authPoolMod = await import("../../db.js");
+  }
+  return {
+    push: _pushMod,
+    pushDb: _pushDbMod,
+    presence: _presenceMod,
+    pool: _authPoolMod.pool,
+  };
+}
+
+// 60s cache of "who should receive shared-inbox notifications". Today this
+// is "every enabled, active auth_user" — admin/operator/hr/manager all read
+// the same inbox. Re-evaluate when role-based delivery enters the picture.
+let _audienceCache = { ts: 0, ids: [] };
+const AUDIENCE_TTL_MS = 60_000;
+
+async function getAudienceUserIds(pool) {
+  const now = Date.now();
+  if (_audienceCache.ts && now - _audienceCache.ts < AUDIENCE_TTL_MS) {
+    return _audienceCache.ids;
+  }
+  try {
+    // Active users only — DB column varies by deployment; check both common
+    // spellings. enabled is the existing column per CLAUDE.md / auth schema.
+    const { rows } = await pool.query(
+      `SELECT id FROM auth_users WHERE enabled = TRUE ORDER BY id`
+    );
+    _audienceCache = { ts: now, ids: rows.map((r) => Number(r.id)) };
+  } catch (e) {
+    // If the query fails, return the last good list rather than fanning
+    // out to nobody — degraded > silent.
+    if (!_audienceCache.ids.length) _audienceCache = { ts: now, ids: [] };
+  }
+  return _audienceCache.ids;
+}
+
+/**
+ * Push policy gate. Mirrors the frontend rules so the same prefs always
+ * land at the same answer regardless of which fan-out delivers.
+ *
+ *  - sound_enabled OR desktop_enabled OFF       → push deliver? still YES
+ *    (those flags control in-app behaviour; push is a separate channel.
+ *    The user can revoke push per-device in settings if they want silence.)
+ *  - mute_until > now                            → skip
+ *  - in quiet hours (start..end, wrapping ok)    → skip
+ *  - chat-level mute for this chat               → skip
+ */
+export function evaluatePushPolicy(settings, chatPrefs, now = Date.now()) {
+  if (!settings) return { deliver: true, reason: "no_settings" };
+  if (settings.muteUntil && Number(settings.muteUntil) > now) {
+    return { deliver: false, reason: "global_muted" };
+  }
+  if (chatPrefs?.mutedUntil && Number(chatPrefs.mutedUntil) > now) {
+    return { deliver: false, reason: "chat_muted" };
+  }
+  const qhs = settings.quietHoursStart;
+  const qhe = settings.quietHoursEnd;
+  if (qhs != null && qhe != null && qhs !== qhe) {
+    const d = new Date(now);
+    const h = d.getHours();
+    const inWindow =
+      qhs < qhe ? h >= qhs && h < qhe : h >= qhs || h < qhe; // wraps midnight
+    if (inWindow) return { deliver: false, reason: "quiet_hours" };
+  }
+  return { deliver: true, reason: "ok" };
+}
+
+async function fanOutWebPush(session, payload) {
+  let deps;
+  try {
+    deps = await lazyDeps();
+  } catch (e) {
+    session.log.warn({ err: e?.message }, "push_deps_load_failed");
+    return;
+  }
+  if (!deps.push.webPushEnabled()) return;
+
+  let userIds;
+  try {
+    userIds = await getAudienceUserIds(deps.pool);
+  } catch (e) {
+    session.log.warn({ err: e?.message }, "push_audience_failed");
+    return;
+  }
+  if (!userIds.length) return;
+
+  const pushPayload = {
+    title: payload.customerName || "WhatsApp",
+    body: payload.preview || "New message",
+    chatId: payload.chatId,
+    sessionId: payload.sessionId,
+    messageId: payload.messageId,
+    avatar: payload.avatar || null,
+    ts: payload.ts,
+    url: `/whatsapp?chat=${encodeURIComponent(payload.chatId)}`,
+  };
+
+  // Optional per-chat mute lookup — uses the chat_user_prefs table when
+  // it exists (Phase 1D.6). Best-effort: if the table doesn't exist yet
+  // the lookup throws + we fall through to "no chat-level mute". Cached
+  // per-message to avoid N queries against the same table.
+  let chatPrefsByUser = null;
+  try {
+    const { rows } = await deps.pool.query(
+      `SELECT user_id, muted_until FROM chat_user_prefs
+        WHERE session_id = $1 AND chat_id = $2 AND muted_until IS NOT NULL`,
+      [payload.sessionId, payload.chatId]
+    );
+    chatPrefsByUser = new Map(
+      rows.map((r) => [Number(r.user_id), { mutedUntil: Number(r.muted_until) }])
+    );
+  } catch {
+    chatPrefsByUser = new Map();
+  }
+
+  await Promise.all(
+    userIds.map(async (userId) => {
+      // Active-chat suppression — user already looking at this chat on web.
+      if (deps.presence.isUserActivelyViewing(userId, payload.chatId)) {
+        session.log.debug(
+          { userId, chatId: payload.chatId },
+          "[PUSH_SKIPPED] active_chat"
+        );
+        return;
+      }
+      let settings;
+      try {
+        settings = await deps.pushDb.getOrCreateSettings(userId);
+      } catch {
+        // Settings lookup failed — default to deliver (degraded > silent).
+        settings = null;
+      }
+      const policy = evaluatePushPolicy(
+        settings,
+        chatPrefsByUser.get(userId) || null
+      );
+      if (!policy.deliver) {
+        session.log.debug(
+          { userId, chatId: payload.chatId, reason: policy.reason },
+          "[PUSH_SKIPPED]"
+        );
+        return;
+      }
+      try {
+        await deps.push.sendPushToUser(userId, pushPayload, {
+          chatId: payload.chatId,
+        });
+      } catch (e) {
+        session.log.warn(
+          { err: e?.message, userId, chatId: payload.chatId },
+          "push_send_threw_unexpectedly"
+        );
+      }
+    })
+  );
 }

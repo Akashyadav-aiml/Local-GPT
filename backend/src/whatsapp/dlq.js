@@ -30,6 +30,19 @@ export const DLQ_DIR = process.env.DLQ_DIR
   : path.resolve(__dirname, "../../dlq");
 
 const DLQ_FILE = path.join(DLQ_DIR, "inbound.jsonl");
+// Permanently-unreplayable entries (session row gone, or repeated transient
+// failures past the retry budget) move here so the live queue cannot grow
+// without bound. Archive is append-only and never auto-drained — ops can
+// inspect or replay manually.
+const DLQ_DEAD_FILE = path.join(DLQ_DIR, "inbound.dead.jsonl");
+const DLQ_MAX_ATTEMPTS = Math.max(
+  1,
+  Number(process.env.DLQ_MAX_ATTEMPTS) || 50
+);
+const DLQ_MAX_AGE_MS = Math.max(
+  60_000,
+  Number(process.env.DLQ_MAX_AGE_MS) || 30 * 24 * 60 * 60 * 1000
+);
 
 let initPromise = null;
 async function ensureDir() {
@@ -51,14 +64,22 @@ async function ensureDir() {
 export async function writeToDlq({ sessionId, rawMessage, error }) {
   try {
     await ensureDir();
+    const now = Date.now();
     const entry = {
       sessionId,
       waMessageId: rawMessage?.key?.id || null,
       chatId: rawMessage?.key?.remoteJid || null,
       timestamp:
-        Number(rawMessage?.messageTimestamp) * 1000 || Date.now(),
+        Number(rawMessage?.messageTimestamp) * 1000 || now,
       error: error?.message || String(error || "unknown"),
-      createdAt: Date.now(),
+      createdAt: now,
+      // First time this WAMessage entered the DLQ. Preserved across replay
+      // re-writes so we can archive entries older than DLQ_MAX_AGE_MS even
+      // if they keep failing for fresh reasons each pass.
+      firstSeenAt: now,
+      // Bumped on every replay that re-enqueues this entry. Entries above
+      // DLQ_MAX_ATTEMPTS are archived to inbound.dead.jsonl.
+      attemptCount: 0,
       rawMessage,
     };
     await fsp.appendFile(DLQ_FILE, JSON.stringify(entry) + "\n", "utf8");
@@ -116,7 +137,10 @@ export async function replayDlq(sessionManager) {
 
   let replayed = 0;
   let failed = 0;
+  let archived = 0;
   const stillFailed = [];
+  const deadLines = [];
+  const now = Date.now();
 
   for (const line of lines) {
     let entry;
@@ -126,10 +150,36 @@ export async function replayDlq(sessionManager) {
       logger.warn({ err: e.message }, "dlq_corrupt_line_dropped");
       continue;
     }
+    // Backfill new fields for entries written before this version landed.
+    if (typeof entry.firstSeenAt !== "number") {
+      entry.firstSeenAt = entry.createdAt || now;
+    }
+    if (typeof entry.attemptCount !== "number") {
+      entry.attemptCount = 0;
+    }
+    // Retire entries that have either exhausted the retry budget or sat
+    // in the DLQ longer than DLQ_MAX_AGE_MS. Both conditions catch the
+    // permanently-unreplayable case (session row deleted, message format
+    // unsupported by current schema) without dropping data.
+    const tooOld = now - entry.firstSeenAt > DLQ_MAX_AGE_MS;
+    if (entry.attemptCount >= DLQ_MAX_ATTEMPTS || tooOld) {
+      deadLines.push(
+        JSON.stringify({
+          ...entry,
+          archivedAt: now,
+          archivedReason: tooOld ? "max_age" : "max_attempts",
+        })
+      );
+      archived++;
+      continue;
+    }
     const sess = sessionManager.get(entry.sessionId);
     if (!sess || typeof sess._persistIncomingMessage !== "function") {
-      // Session not currently running — keep the entry for the next pass.
-      stillFailed.push(line);
+      // Session not currently running — keep the entry for the next pass
+      // but record the attempt so a permanently-absent session eventually
+      // archives instead of looping forever.
+      entry.attemptCount++;
+      stillFailed.push(JSON.stringify(entry));
       continue;
     }
     try {
@@ -147,7 +197,8 @@ export async function replayDlq(sessionManager) {
       // Belt-and-braces — wrap of _persistIncomingMessage should already
       // catch, but never crash the replay loop on a stray throw.
       failed++;
-      stillFailed.push(line);
+      entry.attemptCount++;
+      stillFailed.push(JSON.stringify(entry));
       logger.error(
         { err: e.message, waMessageId: entry.waMessageId },
         "dlq_replay_failed"
@@ -164,9 +215,38 @@ export async function replayDlq(sessionManager) {
   await fsp.writeFile(tmp, out, "utf8");
   await fsp.rename(tmp, DLQ_FILE);
 
+  if (deadLines.length) {
+    try {
+      await fsp.appendFile(
+        DLQ_DEAD_FILE,
+        deadLines.join("\n") + "\n",
+        "utf8"
+      );
+      logger.warn({ archived }, "dlq_entries_archived");
+    } catch (e) {
+      // Archive write fail is non-fatal — better to log loudly than
+      // re-insert the dead entries into the live file and risk an infinite
+      // loop. They're already removed from inbound.jsonl above.
+      logger.error(
+        { err: e.message, archived },
+        "dlq_archive_write_failed"
+      );
+    }
+  }
+
   logger.info(
-    { replayed, failed, remaining: stillFailed.length },
+    {
+      replayed,
+      failed,
+      archived,
+      remaining: stillFailed.length,
+    },
     "dlq_replay_done"
   );
-  return { replayed, failed, remaining: stillFailed.length };
+  return {
+    replayed,
+    failed,
+    archived,
+    remaining: stillFailed.length,
+  };
 }

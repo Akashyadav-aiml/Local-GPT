@@ -30,6 +30,8 @@ import {
   purgeSessionData,
   upsertContacts,
   upsertContactPushName,
+  applyReaction,
+  pool,
 } from "../../db.js";
 import {
   getSession,
@@ -46,6 +48,10 @@ import {
   closeOpenEvent,
 } from "./events.js";
 import { writeToDlq } from "./dlq.js";
+import {
+  consumePendingAttribution,
+  registerPendingAttribution,
+} from "./collab.js";
 import {
   scheduleAvatarFetch,
   backfillSessionAvatars,
@@ -88,6 +94,16 @@ const jidToPnFromKey = (key) => {
   return typeof pn === "string" && pn.endsWith("@s.whatsapp.net") ? pn : null;
 };
 
+// Soft cap on the per-session lidToPn Map. The cache is a perf shortcut —
+// missing an entry falls back to the contacts table (and to p.pn in newer
+// group metadata), so eviction is safe. FIFO eviction is sufficient; we
+// don't need access-recency. Override via env if a session legitimately
+// talks to >5000 unique participants.
+const LID_CACHE_MAX = Math.max(
+  100,
+  Number(process.env.LID_CACHE_MAX) || 5000
+);
+
 // Peel wrappers that hide the real content under `.message`. Without this,
 // every ephemeral/view-once/captioned-document arrives as "[unsupported
 // message type]". `deviceSentMessage` is the wrapper Baileys delivers when
@@ -113,6 +129,11 @@ function unwrapMessage(message, depth = 0) {
 
 // Message types that are protocol/system and have no user-visible payload.
 // Storing them as "[unsupported]" rows pollutes the chat panel.
+//
+// Note: `reactionMessage` is intercepted earlier by `unwrapReaction` so it
+// never reaches the normalize step; it stays listed here as a defensive
+// belt-and-braces in case a reaction slips past the interception path
+// (e.g. nested inside an ephemeralMessage envelope).
 const SKIP_MESSAGE_KEYS = new Set([
   "protocolMessage",
   "senderKeyDistributionMessage",
@@ -121,6 +142,44 @@ const SKIP_MESSAGE_KEYS = new Set([
   "messageContextInfo",
   "messageStubType",
 ]);
+
+/**
+ * Extract a reaction payload from a raw Baileys WAMessage, if any.
+ * Returns null when this isn't a reaction. Handles the common envelope
+ * shapes (ephemeralMessage → message; deviceSentMessage → message).
+ */
+function unwrapReaction(m) {
+  if (!m?.key?.remoteJid) return null;
+  let body = m.message;
+  // Peel ephemeral / view-once / deviceSent wrappers — the reaction proto
+  // shows up at the bottom of these stacks.
+  for (let i = 0; i < 3 && body; i++) {
+    if (body.ephemeralMessage?.message) {
+      body = body.ephemeralMessage.message;
+      continue;
+    }
+    if (body.deviceSentMessage?.message) {
+      body = body.deviceSentMessage.message;
+      continue;
+    }
+    if (body.viewOnceMessageV2?.message) {
+      body = body.viewOnceMessageV2.message;
+      continue;
+    }
+    break;
+  }
+  const r = body?.reactionMessage;
+  if (!r?.key?.id) return null;
+  return {
+    chatId: r.key.remoteJid || m.key.remoteJid,
+    targetId: r.key.id,
+    emoji: typeof r.text === "string" ? r.text : "",
+    sender: m.key.participant || (m.key.fromMe ? null : m.key.remoteJid),
+    ts: r.senderTimestampMs
+      ? Number(r.senderTimestampMs)
+      : Number(m.messageTimestamp) * 1000 || Date.now(),
+  };
+}
 
 // Baileys' own logger is noisy and PII-leaky (logs message bodies). Keep silent
 // and route lifecycle events through the structured app logger ourselves.
@@ -192,6 +251,12 @@ class WhatsAppSession {
     // on key.senderPn the first time we see a message. Cache it so later
     // chats.upsert / chats.update rows for the same LID can be remapped.
     this.lidToPn = new Map();
+    // Per-chat LID→PN map: chatId -> (lidJid -> pnJid). Durable correctness
+    // backstop scoped per group so a LID that maps to different PNs in two
+    // different groups (rare Baileys edge case) stays disambiguated. Filled
+    // from `group_metadata.participants[]` by the boot warmer and every
+    // groups.upsert/update/group-participants.update handler.
+    this._groupParticipantPn = new Map();
     this.stopped = false;
 
     // Coalesced chat-list rebroadcast — same trick as before but scoped to room.
@@ -259,6 +324,81 @@ class WhatsAppSession {
 
   emit(event, payload) {
     this.io.to(this.room).emit(event, payload);
+  }
+
+  // Bounded setter for `lidToPn`. Evicts the oldest entry (Map iteration
+  // order is insertion order) before adding a new one beyond LID_CACHE_MAX.
+  // Used everywhere a LID→PN mapping is learned so the Map cannot grow
+  // unbounded over the weeks-to-months lifetime of a paired session.
+  _cacheLid(lid, pn) {
+    if (!lid || !pn) return;
+    if (
+      this.lidToPn.size >= LID_CACHE_MAX &&
+      !this.lidToPn.has(lid)
+    ) {
+      const oldest = this.lidToPn.keys().next().value;
+      if (oldest !== undefined) this.lidToPn.delete(oldest);
+    }
+    this.lidToPn.set(lid, pn);
+  }
+
+  // Per-chat LID→PN durable fallback. Same LID can in theory map to different
+  // PNs across groups (rare Baileys edge case), so scope by chat. Populated
+  // by `_indexGroupMetaParticipants` (called from the boot warmer + every
+  // groups.upsert/update/group-participants.update handler). Read inside
+  // `_normalize` after the global `lidToPn` LRU misses, so the global cache
+  // stays the hot path and this Map is the correctness backstop.
+  _cacheGroupParticipantPn(chatId, lid, pn) {
+    if (!chatId || !lid || !pn) return;
+    let m = this._groupParticipantPn.get(chatId);
+    if (!m) {
+      m = new Map();
+      this._groupParticipantPn.set(chatId, m);
+    }
+    m.set(lid, pn);
+  }
+
+  // Walk a normalized group metadata payload and cache every (lid → pn) pair
+  // both globally (for the live `_normalize` hot path) and per-chat (for the
+  // durable cross-group fallback). Idempotent; safe to call multiple times.
+  _indexGroupMetaParticipants(chatId, meta) {
+    const ps = Array.isArray(meta?.participants) ? meta.participants : [];
+    let n = 0;
+    for (const p of ps) {
+      const lid = typeof p?.jid === "string" && p.jid.endsWith("@lid") ? p.jid : null;
+      const pn = typeof p?.pn === "string" && p.pn.endsWith("@s.whatsapp.net") ? p.pn : null;
+      if (!lid || !pn) continue;
+      this._cacheLid(lid, pn);
+      this._cacheGroupParticipantPn(chatId, lid, pn);
+      n++;
+    }
+    return n;
+  }
+
+  // Boot warmer: hydrates `lidToPn` + `_groupParticipantPn` from the durable
+  // `group_metadata.participants[]` JSONB column. Runs once inside `start()`
+  // BEFORE the socket event handlers attach, so the very first inbound
+  // messaging-history.set chunk on this connection already has remap data
+  // even though the in-memory caches were empty on process boot. Cheap: one
+  // SELECT, bounded by the per-tenant group roster.
+  async _warmLidToPnFromGroupMeta() {
+    try {
+      const { rows } = await pool.query(
+        `SELECT group_id, participants FROM group_metadata WHERE session_id = $1`,
+        [this.id]
+      );
+      let warmed = 0;
+      let groups = 0;
+      for (const r of rows) {
+        const ps = Array.isArray(r.participants) ? r.participants : [];
+        const meta = { participants: ps };
+        warmed += this._indexGroupMetaParticipants(r.group_id, meta);
+        groups++;
+      }
+      this.log.info({ groups, warmed }, "lid_to_pn_warmed_from_group_meta");
+    } catch (e) {
+      this.log.warn({ err: e?.message }, "lid_to_pn_warm_failed");
+    }
   }
 
   /**
@@ -345,9 +485,37 @@ class WhatsAppSession {
     // Track when this connection attempt began so the eventual `wa_connected`
     // log line carries durationMs (handshake + history-handshake total).
     this._connectStartedAt = Date.now();
+    // Transition the row to 'resuming' so the admin UI can render a yellow
+    // "Reconnecting…" pill instead of a stale-green "connected" during the
+    // handshake. If the handshake succeeds, _setConnected(true) overwrites
+    // back to 'connected'. If it fails with loggedOut, the existing wipe
+    // path resets to 'pending'. Either way the misleading "connected"
+    // window is closed.
+    updateSessionStatus(this.id, "resuming").catch(() => {});
+    // Snapshot the newest message ts we already have in DB. Used by
+    // _onHistorySet to compute history_gap_seconds — the elapsed time
+    // between "last message we knew about" and "newest message in the
+    // first reconnect history chunk". A long gap = the backend was offline
+    // while WhatsApp queued + then redelivered. Best-effort: failure here
+    // just means we won't surface a gap alert on this reconnect.
+    try {
+      const { rows } = await pool.query(
+        `SELECT COALESCE(MAX(ts), 0)::bigint AS m FROM messages WHERE session_id = $1`,
+        [this.id]
+      );
+      this._gapBaselineTs = Number(rows[0]?.m) || 0;
+    } catch {
+      this._gapBaselineTs = 0;
+    }
     await fsp.mkdir(this.authDir(), { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(this.authDir());
     const { version } = await fetchLatestBaileysVersion();
+
+    // Warm LID→PN caches from durable `group_metadata.participants[]` BEFORE
+    // makeWASocket. Doing it AFTER but BEFORE onEv races the socket — Baileys
+    // can fire `connection.update` during the few-ms gap and the event is
+    // lost. Pure DB read, no socket dependency, so it's safe to run here.
+    await this._warmLidToPnFromGroupMeta();
 
     this.sock = makeWASocket({
       version,
@@ -719,6 +887,31 @@ class WhatsAppSession {
         // does not show stale data. Push an admin alert so ops sees the
         // re-pair requirement immediately instead of when the inbox
         // mysteriously stops updating.
+        //
+        // INTENTIONAL DATA LOSS — read before changing.
+        //
+        // `purgeSessionData(this.id)` below DELETEs every row in chats,
+        // messages, and contacts for this session. This wipes:
+        //   * all customer message history (only recoverable from WA's
+        //     own server retention window once re-paired)
+        //   * every portal-sender attribution column on those rows
+        //     (sender_role, sender_name, replied_by_user_id) — the
+        //     `backfill_sender_role_v1` migration cannot recover these
+        //     because the rows themselves are gone
+        //   * every cached contact name override (custom_name)
+        //
+        // The rationale: a "loggedOut" disconnect means the WhatsApp
+        // account was unlinked from the phone. A re-pair almost always
+        // means a new device + potentially a new phone number. Carrying
+        // stale chats forward into the new pairing would show messages
+        // attributed to a session that no longer exists, and the new
+        // pairing's history sync (messaging-history.set) brings the
+        // relevant window back automatically.
+        //
+        // The trade-off is that admin labels on PRE-LOGOUT outgoing
+        // messages cannot be restored after re-pair. The wa_alert below
+        // surfaces this to operators so they're not surprised when the
+        // inbox restarts empty.
         this.io
           ?.to("role:admin")
           .emit("wa_alert", {
@@ -726,6 +919,9 @@ class WhatsAppSession {
             sessionId: this.id,
             reason: reasonName,
             ts: Date.now(),
+            // Operator-visible field — the admin status page surfaces this
+            // in the drift banner so the consequence is communicated.
+            dataLoss: "all_chats_messages_contacts",
           });
         try {
           await fsp.rm(this.authDir(), { recursive: true, force: true });
@@ -943,6 +1139,41 @@ class WhatsAppSession {
     // waiting on the idle watchdog.
     if (isLatest === true) {
       this._markSyncComplete();
+      // History-gap metric. Compare the newest message ts we just persisted
+      // against the newest ts we had in DB BEFORE this run (snapshot
+      // captured at the top of `start()` via _gapBaselineTs). If the gap
+      // exceeds 1h we likely missed messages during a backend outage —
+      // emit a wa_alert to the admin room so the timeline panel can
+      // surface it. Idempotent: clearing the baseline so the next reconnect
+      // measures its own window. Only meaningful when prior runs had
+      // already filled in the DB; on a fresh pair the baseline is 0 so the
+      // "gap" is the whole conversation history (suppressed).
+      const baseline = this._gapBaselineTs || 0;
+      const newest = insertedRows.reduce(
+        (max, n) => (n.ts > max ? n.ts : max),
+        0
+      );
+      if (baseline > 0 && newest > baseline) {
+        const gapSeconds = Math.round((newest - baseline) / 1000);
+        this.log.info(
+          { sessionId: this.id, gapSeconds, chunkSize: insertedRows.length },
+          "wa_history_gap_observed"
+        );
+        if (gapSeconds > 3600) {
+          this.io?.to("role:admin").emit("wa_alert", {
+            type: "history_gap",
+            sessionId: this.id,
+            gapSeconds,
+            chunkSize: insertedRows.length,
+            ts: Date.now(),
+          });
+          recordConnectionEvent(this.id, "history_gap", {
+            reason: `gap_seconds=${gapSeconds}`,
+            metadata: { gapSeconds, chunkSize: insertedRows.length },
+          }).catch(() => {});
+        }
+      }
+      this._gapBaselineTs = 0;
     }
   }
 
@@ -956,6 +1187,10 @@ class WhatsAppSession {
           // Persist the full participant roster to DB so the Group Info
           // drawer survives a backend restart.
           upsertGroupMetadata(this.id, g).catch(() => {});
+          // Refresh in-memory LID→PN caches from this roster snapshot so live
+          // ingest of the next group message can remap LID participants
+          // without waiting for Baileys to redeliver `key.participantPn`.
+          this._indexGroupMetaParticipants(g.id, g);
           scheduleAvatarFetch({ sock: this.sock, sessionId: this.id, jid: g.id, chatJid: g.id, io: this.io });
         })
     );
@@ -976,6 +1211,7 @@ class WhatsAppSession {
             meta = await this.sock.groupMetadata(g.id);
             this.groupCache.set(g.id, meta);
             await upsertGroupMetadata(this.id, meta).catch(() => {});
+            this._indexGroupMetaParticipants(g.id, meta);
           } catch {}
           // Tell every connected client to repaint the Group Info drawer.
           if (meta) {
@@ -1001,6 +1237,7 @@ class WhatsAppSession {
       const meta = await this.sock.groupMetadata(jid);
       this.groupCache.set(jid, meta);
       await upsertGroupMetadata(this.id, meta).catch(() => {});
+      this._indexGroupMetaParticipants(jid, meta);
       // Fan-out to clients so the member list repaints with the
       // promotion / demotion / add / remove that just landed.
       this.io?.to(this.room).emit("group_members_updated", {
@@ -1052,12 +1289,12 @@ class WhatsAppSession {
     if (isLidJid(chatId)) {
       const pn = jidToPnFromKey(key) || this.lidToPn.get(chatId) || null;
       if (pn) {
-        this.lidToPn.set(chatId, pn);
+        this._cacheLid(chatId, pn);
         chatId = pn;
       } else if (id) {
         const fallback = await getMessageChatIdById(this.id, id).catch(() => null);
         if (fallback) {
-          this.lidToPn.set(chatId, fallback);
+          this._cacheLid(chatId, fallback);
           chatId = fallback;
         }
       }
@@ -1177,6 +1414,36 @@ class WhatsAppSession {
   async _persistIncomingMessage(rawMessage, opts = {}) {
     const { source = "live", type, emit = true, bump = true, incUnread } = opts;
 
+    // ----- Reaction interception -----
+    // Reaction messages used to fall into SKIP_MESSAGE_KEYS and silently drop.
+    // Now we intercept them BEFORE _normalize so the emoji/retract is folded
+    // into the target message's `reactions` JSONB and the wa:<sessionId> room
+    // gets a message-update event. Reactions don't create their own message
+    // row.
+    const reactPayload = unwrapReaction(rawMessage);
+    if (reactPayload) {
+      try {
+        const next = await applyReaction(this.id, reactPayload.chatId, reactPayload.targetId, {
+          emoji: reactPayload.emoji,
+          sender: reactPayload.sender,
+          ts: reactPayload.ts,
+        });
+        if (next) {
+          this.emit("message-update", {
+            id: reactPayload.targetId,
+            chatId: reactPayload.chatId,
+            reactions: next,
+          });
+        }
+      } catch (e) {
+        this.log.debug(
+          { err: e?.message, msgId: reactPayload.targetId },
+          "reaction_apply_failed"
+        );
+      }
+      return null;
+    }
+
     // Latency budget for the perceived <500ms target:
     //   t0   wa_received_ts   — Baileys handler entry
     //   t1   socket_emit_ts   — bubble pushed to every connected client
@@ -1219,6 +1486,31 @@ class WhatsAppSession {
         "wa_message_skipped"
       );
       return null;
+    }
+
+    // -------- Portal attribution attach (single source of truth) --------
+    //
+    // Outgoing rows that originated from a portal send route arrive here
+    // via the Baileys echo. The send route already registered the
+    // resolved profile keyed by msgId in the pendingAttribution registry,
+    // so we overwrite the Baileys-derived senderName (which is the
+    // operator phone's own pushName, useless to operators) with the
+    // portal user's display name + role + id. Effect: attribution is
+    // baked into the row on the very first insert (no race with the
+    // post-hoc UPDATE), and the sanitised emit carries the name so
+    // connected clients render "Admin"/"<Name>" instantly.
+    //
+    // Skipped for incoming rows entirely; portal attribution only
+    // applies to fromMe.
+    if (norm.fromMe) {
+      const attribution = consumePendingAttribution(norm.id);
+      if (attribution) {
+        norm.senderId = attribution.userId || null;
+        norm.senderRole = attribution.role || null;
+        // Portal display name wins over the Baileys-derived pushName so
+        // ChatPanel's portalSenderLabel renders the operator, not "+phone".
+        norm.senderName = attribution.displayName || norm.senderName || null;
+      }
     }
 
     // -------- Optimistic emit (BEFORE any DB write) --------
@@ -1712,7 +2004,7 @@ class WhatsAppSession {
         );
         return null;
       }
-      this.lidToPn.set(chatId, pn);
+      this._cacheLid(chatId, pn);
       chatId = pn;
     }
     if (!isIngestibleChatJid(chatId)) {
@@ -1730,9 +2022,22 @@ class WhatsAppSession {
     // provided one so contactNames lookups and DB rows stay consistent.
     let sender = m.key.participant || m.key.remoteJid;
     if (isLidJid(sender)) {
-      const pPn = m.key.participantPn || m.key.senderPn || this.lidToPn.get(sender);
+      // Resolution chain:
+      //   1. live message fields (Baileys' authoritative source)
+      //   2. session-global lidToPn LRU (hot path)
+      //   3. per-chat durable map seeded from group_metadata at boot AND
+      //      refreshed on every group-meta event (correctness backstop —
+      //      survives reboot via the warmer, disambiguates LIDs that map to
+      //      different PNs across groups)
+      const pPn =
+        m.key.participantPn ||
+        m.key.senderPn ||
+        this.lidToPn.get(sender) ||
+        this._groupParticipantPn.get(chatId)?.get(sender) ||
+        null;
       if (pPn && pPn.endsWith("@s.whatsapp.net")) {
-        this.lidToPn.set(sender, pPn);
+        this._cacheLid(sender, pPn);
+        this._cacheGroupParticipantPn(chatId, sender, pPn);
         sender = pPn;
       }
     }
@@ -1824,6 +2129,11 @@ class WhatsAppSession {
       type = "audio";
       mimetype = inner.audioMessage.mimetype;
       hasMedia = true;
+      // Baileys exposes durationSeconds as a plain Number — surface for
+      // the scrubber UI. PTT vs background music is distinguishable by
+      // `inner.audioMessage.ptt` but we don't currently render either
+      // differently.
+      var _audioDuration = Number(inner.audioMessage.seconds || inner.audioMessage.duration || 0) || null;
     } else if (inner.stickerMessage) {
       type = "sticker";
       hasMedia = true;
@@ -1856,9 +2166,67 @@ class WhatsAppSession {
         || inner.albumMessage.expectedMessageCount
         || 0;
       text = expected ? `[album × ${expected}]` : "[album]";
+    } else if (inner.callLogMessage || inner.scheduledCallCreationMessage) {
+      // Missed / scheduled call rows from WhatsApp. Baileys exposes call
+      // type + isVideo on callLogMessage; we surface a short label so the
+      // bubble shows "Voice call" / "Video call" instead of the unhelpful
+      // unsupported placeholder.
+      const cl =
+        inner.callLogMessage || inner.scheduledCallCreationMessage;
+      const isVideo = !!cl?.isVideo;
+      const callType = cl?.callOutcome || cl?.callType || "";
+      const verb = isVideo ? "Video call" : "Voice call";
+      text =
+        callType && /missed|silenced|rejected/i.test(String(callType))
+          ? `[${verb} — missed]`
+          : `[${verb}]`;
+    } else if (inner.groupInviteMessage) {
+      // Tap-to-join link forwarded into a chat. Group subject is on the
+      // payload; falling back to a generic label when absent.
+      const subject = inner.groupInviteMessage.groupName || "group";
+      text = `[group invite] ${subject}`.trim();
+    } else if (inner.productMessage) {
+      // WhatsApp Business catalog product card.
+      const title = inner.productMessage.product?.title || "product";
+      text = `[product] ${title}`.trim();
+    } else if (inner.orderMessage) {
+      // WhatsApp Business order card.
+      const title = inner.orderMessage.orderTitle || "order";
+      const count = inner.orderMessage.itemCount;
+      text = count != null ? `[order] ${title} × ${count}` : `[order] ${title}`;
+    } else if (inner.paymentInfo || inner.sendPaymentMessage || inner.requestPaymentMessage) {
+      // Payment request / sent payment / receipt.
+      text = "[payment]";
+    } else if (inner.interactiveMessage || inner.interactiveResponseMessage) {
+      // Interactive button / list message + the customer's tap response.
+      const body =
+        inner.interactiveMessage?.body?.text ||
+        inner.interactiveResponseMessage?.body?.text ||
+        "";
+      text = body ? `[interactive] ${body}` : "[interactive]";
+    } else if (inner.eventMessage) {
+      // Calendar event share (WhatsApp Communities).
+      const name = inner.eventMessage.name || "event";
+      text = `[event] ${name}`.trim();
+    } else if (inner.pinInChatMessage) {
+      // Pin-message system event.
+      text = "[pinned a message]";
+    } else if (inner.keepInChatMessage) {
+      // Keep-once notice — fires when a member keeps a disappearing message.
+      text = "[kept a disappearing message]";
+    } else if (inner.newsletterAdminInviteMessage) {
+      const name = inner.newsletterAdminInviteMessage.newsletterName || "newsletter";
+      text = `[newsletter invite] ${name}`.trim();
+    } else if (inner.commentMessage) {
+      const body = inner.commentMessage?.message?.conversation || "";
+      text = body ? `[comment] ${body}` : "[comment]";
+    } else if (inner.botInvokeMessage || inner.encReactionMessage) {
+      // Bot invocation / encrypted reaction (rare admin/system events).
+      text = "[system message]";
     } else {
       // Unknown but non-skip type — log once for diagnostics, keep a generic
-      // placeholder so the row still anchors a chat bump.
+      // placeholder so the row still anchors a chat bump. New types showing
+      // up here are candidates to add explicit branches above.
       const unknown = keys.find((k) => !SKIP_MESSAGE_KEYS.has(k));
       if (unknown) this.log.debug({ kind: unknown }, "wa_unknown_message_kind");
       text = "[unsupported message type]";
@@ -1880,6 +2248,58 @@ class WhatsAppSession {
       "[DISPLAY_NAME_SELECTED]"
     );
 
+    // Quoted reply extraction — Baileys stores the original message proto
+    // inside contextInfo.quotedMessage. We persist a small snapshot so the
+    // bubble can render a "reply to:" header without joining at read time.
+    let quotedId = null;
+    let quotedChatId = null;
+    let quotedSender = null;
+    let quotedPreview = null;
+    let quotedType = null;
+    const ctx =
+      inner.extendedTextMessage?.contextInfo ||
+      inner.imageMessage?.contextInfo ||
+      inner.videoMessage?.contextInfo ||
+      inner.documentMessage?.contextInfo ||
+      inner.audioMessage?.contextInfo ||
+      inner.stickerMessage?.contextInfo ||
+      null;
+    if (ctx?.stanzaId && ctx?.quotedMessage) {
+      quotedId = ctx.stanzaId;
+      quotedChatId = chatId;
+      quotedSender = ctx.participant || null;
+      const q = ctx.quotedMessage;
+      if (q.conversation) {
+        quotedType = "text";
+        quotedPreview = q.conversation;
+      } else if (q.extendedTextMessage?.text) {
+        quotedType = "text";
+        quotedPreview = q.extendedTextMessage.text;
+      } else if (q.imageMessage) {
+        quotedType = "image";
+        quotedPreview = q.imageMessage.caption || "[image]";
+      } else if (q.videoMessage) {
+        quotedType = "video";
+        quotedPreview = q.videoMessage.caption || "[video]";
+      } else if (q.audioMessage) {
+        quotedType = "audio";
+        quotedPreview = "[voice message]";
+      } else if (q.documentMessage) {
+        quotedType = "document";
+        quotedPreview = q.documentMessage.fileName || "[document]";
+      } else if (q.stickerMessage) {
+        quotedType = "sticker";
+        quotedPreview = "[sticker]";
+      } else {
+        quotedType = "text";
+        quotedPreview = "";
+      }
+      // Truncate long quote previews so they don't bloat each row.
+      if (quotedPreview && quotedPreview.length > 200) {
+        quotedPreview = quotedPreview.slice(0, 200) + "…";
+      }
+    }
+
     return {
       id,
       chatId,
@@ -1897,6 +2317,12 @@ class WhatsAppSession {
       status,
       rawMessage: hasMedia ? inner : null,
       mediaDownloaded: false,
+      durationSeconds: typeof _audioDuration === "number" ? _audioDuration : null,
+      quotedId,
+      quotedChatId,
+      quotedSender,
+      quotedPreview,
+      quotedType,
     };
   }
 
@@ -1914,6 +2340,14 @@ class WhatsAppSession {
 class SessionManager {
   constructor() {
     this.sessions = new Map();
+    // In-flight `start(sessionId)` promises. The sync `sessions.has()` check
+    // alone is racy: two callers (watchdog reconnect + admin UI click) that
+    // arrive while the map is empty both pass the check, both construct a
+    // WhatsAppSession, and the second `sessions.set` overwrites the first
+    // — leaving an orphan Baileys socket attached with no owner. We resolve
+    // by remembering the in-flight Promise per sessionId so concurrent
+    // callers share one boot.
+    this._starting = new Map();
     this.io = null;
     this.onStatusChange = null;
   }
@@ -1935,26 +2369,39 @@ class SessionManager {
 
   /**
    * Bring a session online. Idempotent — if already running, this is a no-op.
+   * Concurrency-safe: a second call that arrives while the first is still
+   * awaiting `getSession()` / `sess.start()` shares the same in-flight
+   * Promise instead of constructing a parallel WhatsAppSession.
    * The session DB row must exist first (createSession in routes layer).
    */
   async start(sessionId) {
     if (this.sessions.has(sessionId)) return this.sessions.get(sessionId);
-    const row = await getSession(sessionId);
-    if (!row) throw new Error(`session not found: ${sessionId}`);
-    const sess = new WhatsAppSession({
-      id: sessionId,
-      ownerUserId: row.ownerUserId,
-      io: this.io,
-      onStatusChange: this.onStatusChange,
-    });
-    this.sessions.set(sessionId, sess);
+    const existing = this._starting.get(sessionId);
+    if (existing) return existing;
+    const p = (async () => {
+      const row = await getSession(sessionId);
+      if (!row) throw new Error(`session not found: ${sessionId}`);
+      const sess = new WhatsAppSession({
+        id: sessionId,
+        ownerUserId: row.ownerUserId,
+        io: this.io,
+        onStatusChange: this.onStatusChange,
+      });
+      this.sessions.set(sessionId, sess);
+      try {
+        await sess.start();
+        return sess;
+      } catch (e) {
+        this.sessions.delete(sessionId);
+        throw e;
+      }
+    })();
+    this._starting.set(sessionId, p);
     try {
-      await sess.start();
-    } catch (e) {
-      this.sessions.delete(sessionId);
-      throw e;
+      return await p;
+    } finally {
+      this._starting.delete(sessionId);
     }
-    return sess;
   }
 
   async stop(sessionId) {
@@ -1987,7 +2434,7 @@ class SessionManager {
    * caller can write attribution against the resulting messages row when
    * `messages.upsert` lands.
    */
-  async sendText(sessionId, chatId, text, senderProfile = null) {
+  async sendText(sessionId, chatId, text, senderProfile = null, quoted = null) {
     const sess = this.sessions.get(sessionId);
     if (!sess?.sock || !sess.connected) {
       throw Object.assign(new Error("session not connected"), { status: 503 });
@@ -2001,6 +2448,37 @@ class SessionManager {
     const id = generateMessageID();
     const ts = Date.now();
     const me = sess.sock.user?.id || null;
+    // Register attribution in case the eager insert below loses its race
+    // against the Baileys echo (rare but possible under DB contention).
+    // The echo path will then pick up the profile from the registry.
+    if (senderProfile?.userId) {
+      registerPendingAttribution(id, senderProfile);
+    }
+    // If the caller is replying to a specific message, denormalize the
+    // quoted snapshot onto the pending row so the bubble renders the
+    // "reply to:" header immediately (no wait for the Baileys echo).
+    let quotedSnapshot = null;
+    let quotedMessageProto = null;
+    if (quoted?.id && quoted?.chatId) {
+      const orig = await getMessageRaw(sessionId, quoted.chatId, quoted.id);
+      if (orig) {
+        quotedSnapshot = {
+          quotedId: orig.id,
+          quotedChatId: orig.chatId,
+          quotedSender: null,
+          quotedPreview:
+            orig.type === "text" ? null : `[${orig.type || "media"}]`,
+          quotedType: orig.type || "text",
+        };
+        // Build the minimum WAMessage proto Baileys needs to attach
+        // contextInfo on send. Falling back to a plain text echo when the
+        // raw envelope was already cleared by markMediaDownloaded.
+        quotedMessageProto = orig.rawMessage
+          ? orig.rawMessage
+          : { conversation: orig.preview || orig.text || "" };
+      }
+    }
+
     const pending = {
       id,
       chatId,
@@ -2024,6 +2502,7 @@ class SessionManager {
       senderRole: senderProfile?.role || null,
       senderName: senderProfile?.displayName || null,
       senderId: senderProfile?.userId || null,
+      ...(quotedSnapshot || {}),
     };
     await insertMessage(sessionId, pending);
     await bumpChatFromMessage(sessionId, pending, { incUnread: false });
@@ -2031,7 +2510,16 @@ class SessionManager {
     sess.emit("message", sess._sanitize(pending));
 
     try {
-      await sess.sock.sendMessage(chatId, { text }, { messageId: id });
+      const sendOpts = { messageId: id };
+      const messageBody = { text };
+      if (quotedMessageProto && quoted?.id) {
+        messageBody.contextInfo = {
+          stanzaId: quoted.id,
+          participant: quoted.sender || me,
+          quotedMessage: quotedMessageProto,
+        };
+      }
+      await sess.sock.sendMessage(chatId, messageBody, sendOpts);
       // sock.sendMessage resolves once the WA server has ACKed the message —
       // that's SERVER_ACK (=2 in Baileys' WAMessage.Status enum and what the
       // frontend StatusTick treats as the single-tick state). Writing 1
@@ -2051,14 +2539,34 @@ class SessionManager {
     return { id };
   }
 
-  /** Send a media payload (image or document). Throws if session is offline. */
-  async sendMedia(sessionId, chatId, payload) {
+  /**
+   * Send a media payload (image or document). Throws if session is offline.
+   *
+   * Generates the WAMessage id locally + registers portal attribution
+   * BEFORE handing off to Baileys. Order matters: the Baileys echo can
+   * land any time after `sock.sendMessage` starts uploading (network
+   * traffic for the upload + immediate XMPP receipt), so registration
+   * MUST happen synchronously before that await. Without this, a slow
+   * upload OR a backend restart mid-upload leaves the persisted row with
+   * NULL sender_name forever — visible to the user as a bubble that
+   * "loses its sender" after the first refetch.
+   *
+   * Caller passes the resolved portal profile so the registry entry is
+   * keyed on the same generated id we pin onto sock.sendMessage.
+   */
+  async sendMedia(sessionId, chatId, payload, senderProfile = null) {
     const sess = this.sessions.get(sessionId);
     if (!sess?.sock || !sess.connected) {
       throw Object.assign(new Error("session not connected"), { status: 503 });
     }
-    const result = await sess.sock.sendMessage(chatId, payload);
-    return { id: result?.key?.id || null };
+    const id = generateMessageID();
+    if (senderProfile?.userId) {
+      registerPendingAttribution(id, senderProfile);
+    }
+    const result = await sess.sock.sendMessage(chatId, payload, {
+      messageId: id,
+    });
+    return { id: result?.key?.id || id };
   }
 
   /** Mark messages as read on the WhatsApp side. */
@@ -2066,6 +2574,178 @@ class SessionManager {
     const sess = this.sessions.get(sessionId);
     if (!sess?.sock || !sess.connected) return;
     await sess.sock.readMessages(keys).catch(() => {});
+  }
+
+  // ----- Phase 3 helpers -----
+
+  /**
+   * Outbound reaction. Sends a Baileys `react` message AND immediately
+   * updates the local target row's `reactions` array. WhatsApp echoes the
+   * reaction back via messages.upsert → unwrapReaction → applyReaction,
+   * which is idempotent (filter-by-sender then append), so the local
+   * write doesn't race the echo.
+   *
+   * Pass emoji === "" to retract the agent's reaction.
+   */
+  async reactToMessage(sessionId, chatId, msgId, emoji, senderProfile = null) {
+    const sess = this.sessions.get(sessionId);
+    if (!sess?.sock || !sess.connected) {
+      throw Object.assign(new Error("session not connected"), { status: 503 });
+    }
+    const meJid = sess.sock.user?.id || null;
+    const origin = await getMessageRaw(sessionId, chatId, msgId);
+    if (!origin) {
+      throw Object.assign(new Error("target message not found"), { status: 404 });
+    }
+    const key = {
+      remoteJid: chatId,
+      id: msgId,
+      fromMe: !!origin.fromMe,
+      participant: origin.fromMe ? undefined : (origin.sender || undefined),
+    };
+    await sess.sock.sendMessage(chatId, {
+      react: { text: emoji || "", key },
+    });
+    // Local apply so the bubble updates instantly without waiting on
+    // the WhatsApp echo round-trip.
+    try {
+      const next = await applyReaction(sessionId, chatId, msgId, {
+        emoji: emoji || "",
+        sender: meJid,
+        ts: Date.now(),
+      });
+      if (next) {
+        sess.emit("message-update", { id: msgId, chatId, reactions: next });
+      }
+    } catch (e) {
+      sess.log.debug({ err: e?.message, msgId }, "react_local_apply_failed");
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Forward an existing message to one or more target chats. Re-renders
+   * the original payload via the cached rawMessage (media → re-upload
+   * via Baileys URL; text → plain conversation). Each target send is
+   * independent — partial failures don't roll back the others.
+   */
+  async forwardMessage(sessionId, sourceChatId, sourceMsgId, targetChatIds, senderProfile = null) {
+    const sess = this.sessions.get(sessionId);
+    if (!sess?.sock || !sess.connected) {
+      throw Object.assign(new Error("session not connected"), { status: 503 });
+    }
+    const origin = await getMessageRaw(sessionId, sourceChatId, sourceMsgId);
+    if (!origin) {
+      throw Object.assign(new Error("source message not found"), { status: 404 });
+    }
+    const results = [];
+    for (const target of targetChatIds) {
+      try {
+        let body = null;
+        if (origin.type === "text") {
+          body = { text: origin.text || "" };
+        } else if (origin.rawMessage) {
+          // Baileys supports forwarding by passing the original message
+          // wrapped in { forward: WAMessage }. We reconstruct a minimal
+          // WAMessage from the raw payload we still have on the row.
+          body = {
+            forward: {
+              key: { remoteJid: sourceChatId, fromMe: !!origin.fromMe, id: sourceMsgId },
+              message: origin.rawMessage,
+            },
+          };
+        } else {
+          // Media payload missing (cache evicted) — best-effort fallback
+          // sends the preview as text so the agent at least gets a hint.
+          body = { text: `[${origin.type}] ${origin.text || ""}`.trim() };
+        }
+        const r = await sess.sock.sendMessage(target, body);
+        results.push({ chatId: target, ok: true, id: r?.key?.id || null });
+        if (senderProfile?.userId && r?.key?.id) {
+          registerPendingAttribution(r.key.id, senderProfile);
+        }
+      } catch (e) {
+        results.push({ chatId: target, ok: false, error: e?.message });
+      }
+    }
+    return { forwarded: results.filter((r) => r.ok).length, results };
+  }
+
+  /**
+   * Delete a message for everyone (Baileys revoke). Writes the local row's
+   * deleted_for_everyone_at stamp and emits a message-update so the bubble
+   * renders "This message was deleted".
+   *
+   * NOTE: the row's text/preview is intentionally preserved so portal-local
+   * undo (undoDeleteForEveryone) can restore the original body. WhatsApp's
+   * revoke is permanent on the recipient phone — that part is irreversible
+   * by protocol — but the portal can still rewind its own view of the row.
+   */
+  async deleteMessageForEveryone(sessionId, chatId, msgId) {
+    const sess = this.sessions.get(sessionId);
+    if (!sess?.sock || !sess.connected) {
+      throw Object.assign(new Error("session not connected"), { status: 503 });
+    }
+    const origin = await getMessageRaw(sessionId, chatId, msgId);
+    if (!origin) {
+      throw Object.assign(new Error("target message not found"), { status: 404 });
+    }
+    const key = {
+      remoteJid: chatId,
+      id: msgId,
+      fromMe: !!origin.fromMe,
+      participant: origin.fromMe ? undefined : origin.sender || undefined,
+    };
+    await sess.sock.sendMessage(chatId, { delete: key });
+    const now = Date.now();
+    try {
+      await pool.query(
+        `UPDATE messages
+            SET deleted_for_everyone_at = $4
+          WHERE session_id = $1 AND chat_id = $2 AND id = $3`,
+        [sessionId, chatId, msgId, now]
+      );
+    } catch (e) {
+      sess.log.warn({ err: e?.message, msgId }, "delete_local_mark_failed");
+    }
+    sess.emit("message-update", {
+      id: msgId,
+      chatId,
+      deletedForEveryoneAt: now,
+    });
+    return { ok: true };
+  }
+
+  /**
+   * Undo a portal-local delete-for-everyone. Clears the
+   * deleted_for_everyone_at stamp so the bubble renders its original body
+   * again across all connected clients. The recipient phone is NOT
+   * un-revoked — WhatsApp's revoke is one-way at the protocol level — so
+   * this only rewinds the portal's view of the row.
+   */
+  async undoDeleteForEveryone(sessionId, chatId, msgId) {
+    const sess = this.sessions.get(sessionId);
+    const { rows } = await pool.query(
+      `UPDATE messages
+          SET deleted_for_everyone_at = NULL
+        WHERE session_id = $1 AND chat_id = $2 AND id = $3
+          AND deleted_for_everyone_at IS NOT NULL
+        RETURNING id`,
+      [sessionId, chatId, msgId]
+    );
+    if (!rows[0]) {
+      throw Object.assign(new Error("message not deleted or not found"), {
+        status: 404,
+      });
+    }
+    if (sess) {
+      sess.emit("message-update", {
+        id: msgId,
+        chatId,
+        deletedForEveryoneAt: null,
+      });
+    }
+    return { ok: true };
   }
 
   async fetchMessageHistory(sessionId, count, anchor, secondsTs) {

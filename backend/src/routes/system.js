@@ -20,6 +20,7 @@ import { logger } from "../util/logger.js";
 import { pool } from "../../db.js";
 import { sessionManager } from "../whatsapp/sessionManager.js";
 import { pendingMediaCount } from "../whatsapp/media.js";
+import { detectAllSessionHealth } from "../whatsapp/health-detector.js";
 
 const router = express.Router();
 
@@ -84,6 +85,15 @@ router.get(
     const db = await pingDb();
     const sock = socketSnapshot(req.app.get("io"));
     const messagesToday = await countMessagesToday();
+    // Per-session drift detector — surfaces the credsless / logged-out /
+    // stale-event-loop states the admin banner cares about. Inexpensive
+    // (one fs.existsSync per session + one DB read), safe under a 5s poll.
+    const sessionHealth = await detectAllSessionHealth(
+      wa.sessions.map((s) => s.id)
+    );
+    const drifted = Object.values(sessionHealth).filter(
+      (h) => h.drift !== "ok"
+    );
 
     res.json({
       ts: Date.now(),
@@ -99,6 +109,8 @@ router.get(
       pendingMedia: pendingMediaCount(),
       watchdog: wa.watchdogHealthy ? "healthy" : "stale",
       messagesToday,
+      sessionHealth,
+      drifted: drifted.length,
     });
   })
 );

@@ -242,7 +242,7 @@ router.post("/login", asyncRoute(async (req, res) => {
   });
 }));
 
-router.post("/logout", requireAuth(), asyncRoute(async (req, res) => {
+router.post("/logout", requireAuth(), requireCsrf(), asyncRoute(async (req, res) => {
   const ip = ipOf(req);
   const sid = parseCookies(req)[SESSION_COOKIE];
   try {
@@ -260,6 +260,17 @@ router.post("/logout", requireAuth(), asyncRoute(async (req, res) => {
     console.error("presence offline on logout fail:", e.message);
   }
   await revokeSession(sid);
+  // Forcibly close any open Socket.IO connections for this user so other
+  // tabs stop receiving wa:<sessionId> room broadcasts immediately. Without
+  // this, connectionStateRecovery would let the existing socket survive
+  // the cookie clear (and even re-attach after a brief network blip) until
+  // the next full handshake — leaking inbox events to a logged-out user.
+  try {
+    const io = req.app.get("io");
+    if (io) io.in(`user:${req.user.id}`).disconnectSockets(true);
+  } catch (e) {
+    console.error("logout disconnectSockets fail:", e.message);
+  }
   await audit({
     eventType: "logout",
     actorUserId: req.user.id,
@@ -396,6 +407,15 @@ router.post("/recover-password", asyncRoute(async (req, res) => {
     [u.id, hash]
   );
   await revokeAllForUser(u.id);
+  // Recovery-secret password reset — disconnect any open sockets the
+  // recovered admin had so an attacker who somehow held a recovered
+  // socket cannot keep reading after the rotation.
+  try {
+    const io = req.app.get("io");
+    if (io) io.in(`user:${u.id}`).disconnectSockets(true);
+  } catch (e) {
+    console.error("recover-password disconnectSockets fail:", e.message);
+  }
   await getPool().query(
     `DELETE FROM auth_login_attempts WHERE username_lc = $1`,
     [usernameLc]
@@ -444,6 +464,13 @@ router.post("/change-password", requireAuth(), requireCsrf(), asyncRoute(async (
     [req.user.id, hash]
   );
   await revokeAllForUser(req.user.id);
+  // Same rationale as /logout — kill any open sockets so other tabs reauth.
+  try {
+    const io = req.app.get("io");
+    if (io) io.in(`user:${req.user.id}`).disconnectSockets(true);
+  } catch (e) {
+    console.error("change-password disconnectSockets fail:", e.message);
+  }
   await audit({
     eventType: "user.password_changed",
     actorUserId: req.user.id,

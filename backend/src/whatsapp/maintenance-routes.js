@@ -25,13 +25,19 @@ import express from "express";
 
 import { requireAuth } from "../middleware/requireAuth.js";
 import { requireCsrf } from "../middleware/requireCsrf.js";
+import { requireRole } from "../middleware/requireRole.js";
 import { rateLimit } from "../middleware/rateLimit.js";
 import { asyncRoute } from "../util/httpError.js";
 import { logger } from "../util/logger.js";
 
 import { sessionManager } from "./sessionManager.js";
-import { getOrCreateCompanySession } from "./db.js";
+import {
+  getOrCreateCompanySession,
+  updateSessionStatus,
+} from "./db.js";
 import { backfillSessionAvatars } from "./avatars.js";
+import { detectSessionHealth } from "./health-detector.js";
+import { recordConnectionEvent } from "./events.js";
 
 const router = express.Router();
 
@@ -201,6 +207,101 @@ router.post(
       );
       throw e;
     }
+  })
+);
+
+// ---------------- POST /api/whatsapp/repair ----------------
+//
+// Admin-only one-click recovery for a WhatsApp session that has drifted into
+// an unrecoverable state during downtime (logged out from the phone, creds
+// missing on disk, half-open socket). Reads the live detector; if drift is
+// detected, wipes Baileys creds, resets the DB row to pending, and forces
+// a fresh QR scan flow. Idempotent — calling on a healthy session is a no-op
+// that returns the snapshot for the UI to render.
+
+router.post(
+  "/repair",
+  requireAuth(),
+  requireRole("admin"),
+  requireCsrf(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess) {
+      return res.status(503).json({ error: "company WhatsApp not paired" });
+    }
+    const health = await detectSessionHealth(sess.id);
+    if (!health) {
+      return res.status(404).json({ error: "session not found" });
+    }
+    if (health.drift === "ok") {
+      return res.json({ ok: true, drift: "ok", action: "noop", health });
+    }
+
+    // Action depends on drift type.
+    if (
+      health.drift === "credsless_connected" ||
+      health.drift === "logged_out_pending_repair"
+    ) {
+      // destroy() stops the live socket AND wipes auth dir + DB rows
+      // (chats/messages/contacts). Mirrors the existing loggedOut path in
+      // sessionManager.js so a manual repair lands at the same fresh-pair
+      // starting state. Idempotent; safe to call when not running.
+      try {
+        await sessionManager.destroy(sess.id);
+      } catch (e) {
+        logger.warn(
+          { err: e?.message, sessionId: sess.id },
+          "repair_destroy_failed"
+        );
+      }
+      await updateSessionStatus(sess.id, "pending").catch(() => {});
+      await recordConnectionEvent(sess.id, "manual_repair", {
+        reason: health.drift,
+        metadata: { actor: req.user.id, action: "wipe_and_repair" },
+      }).catch(() => {});
+      req.app.get("io")?.to("role:admin").emit("wa_alert", {
+        type: "manual_repair_kickoff",
+        sessionId: sess.id,
+        reason: health.drift,
+        ts: Date.now(),
+      });
+      logger.info(
+        { userId: req.user.id, sessionId: sess.id, drift: health.drift },
+        "wa_manual_repair_kickoff"
+      );
+      return res.json({
+        ok: true,
+        drift: health.drift,
+        action: "wipe_and_repair",
+        message: "Session wiped — admin should pair again from the QR pane.",
+      });
+    }
+
+    if (health.drift === "stale_event_loop") {
+      // Soft repair — force the existing watchdog reconnect path immediately
+      // instead of waiting up to WA_WATCHDOG_INTERVAL_MS for the next tick.
+      try {
+        const live = sessionManager.get(sess.id);
+        if (live?.sock?.end) {
+          live.sock.end(new Error("manual_repair_force_reconnect"));
+        }
+      } catch (e) {
+        logger.warn({ err: e?.message }, "repair_force_reconnect_failed");
+      }
+      await recordConnectionEvent(sess.id, "manual_repair", {
+        reason: health.drift,
+        metadata: { actor: req.user.id, action: "force_reconnect" },
+      }).catch(() => {});
+      return res.json({
+        ok: true,
+        drift: health.drift,
+        action: "force_reconnect",
+        message: "Forced reconnect — session should be back online in seconds.",
+      });
+    }
+
+    return res.json({ ok: true, drift: health.drift, action: "noop", health });
   })
 );
 

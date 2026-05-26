@@ -14,10 +14,31 @@
  * No hex — design tokens only (text-text-*, bg-bg-*, border-border-*).
  */
 
-import { useState } from "react";
-import { Bell, Volume2, Moon, MonitorSmartphone } from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  Bell,
+  Volume2,
+  Moon,
+  MonitorSmartphone,
+  Smartphone,
+  Trash2,
+  Info,
+  ChevronDown,
+  ChevronUp,
+} from "lucide-react";
 import { useNotifications } from "@/lib/hooks/useNotifications";
 import { useNotificationSound } from "@/lib/notification-context";
+import {
+  isPushSupported,
+  isStandalonePWA,
+  getPushPermission,
+  subscribeToPush,
+  unsubscribeFromPush,
+  listMyPushDevices,
+  sendTestPush,
+  type PushDevice,
+  type PushPermission,
+} from "@/lib/push";
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 
@@ -42,6 +63,11 @@ export default function NotificationSettings() {
   } = useNotifications();
   const sound = useNotificationSound();
   const [busy, setBusy] = useState(false);
+  // Local draft for the volume slider while the user is dragging. The provider
+  // re-renders on every socket `chats` / `chat:update` (unread total changes);
+  // without this, a controlled `value={settings.volume}` snaps the slider back
+  // mid-drag, making the high end of the range feel unreachable.
+  const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
 
   if (!settings) {
     return (
@@ -119,21 +145,35 @@ export default function NotificationSettings() {
             min={0}
             max={100}
             step={5}
-            value={settings.volume}
-            disabled={busy}
+            value={volumeDraft ?? settings.volume}
             onChange={(e) => {
               const v = Number(e.target.value);
+              setVolumeDraft(v);
               // Live preview without a network write on every drag tick; the
-              // commit happens on pointer release (onMouseUp/onTouchEnd).
+              // commit happens on pointer / key release.
               sound.setVolume(v / 100);
             }}
-            onMouseUp={(e) => patch({ volume: Number((e.target as HTMLInputElement).value) })}
-            onTouchEnd={(e) => patch({ volume: Number((e.target as HTMLInputElement).value) })}
+            onPointerUp={async (e) => {
+              const v = Number((e.target as HTMLInputElement).value);
+              try {
+                await patch({ volume: v });
+              } finally {
+                setVolumeDraft(null);
+              }
+            }}
+            onKeyUp={async (e) => {
+              const v = Number((e.target as HTMLInputElement).value);
+              try {
+                await patch({ volume: v });
+              } finally {
+                setVolumeDraft(null);
+              }
+            }}
             className="flex-1 accent-text-accent"
             aria-label="Notification volume"
           />
           <span className="text-xs tabular-nums text-text-tertiary w-9 text-right">
-            {settings.volume}%
+            {volumeDraft ?? settings.volume}%
           </span>
           <button
             type="button"
@@ -193,8 +233,284 @@ export default function NotificationSettings() {
           />
         </div>
       </Row>
+
+      {/* Mobile push (PWA + Web Push). Lives at the bottom because most users
+          will configure it once and forget. */}
+      <MobilePushSection />
     </div>
   );
+}
+
+function MobilePushSection() {
+  const [perm, setPerm] = useState<PushPermission>(getPushPermission());
+  const [devices, setDevices] = useState<PushDevice[]>([]);
+  const [enabled, setEnabled] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<string | null>(null);
+  const [iosOpen, setIosOpen] = useState(false);
+
+  const supported = isPushSupported();
+  const standalone = isStandalonePWA();
+  const ios =
+    typeof navigator !== "undefined" &&
+    /iPad|iPhone|iPod/.test(navigator.userAgent || "");
+
+  async function refreshDevices() {
+    const r = await listMyPushDevices();
+    setDevices(r.subscriptions);
+    setEnabled(r.enabled);
+  }
+
+  useEffect(() => {
+    refreshDevices();
+    // Keep the permission pill fresh — granting/revoking happens in browser
+    // UI, not via our buttons.
+    const id = window.setInterval(() => setPerm(getPushPermission()), 3000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  async function onEnable() {
+    setBusy(true);
+    setTestResult(null);
+    try {
+      const r = await subscribeToPush();
+      setPerm(getPushPermission());
+      if (!r.ok) {
+        setTestResult(
+          r.reason === "denied"
+            ? "Browser permission denied — re-enable in site settings."
+            : r.reason === "unsupported"
+              ? "This browser doesn't support push."
+              : r.reason === "no_vapid"
+                ? "Push is not configured on the server. Ask the admin to set VAPID keys."
+                : "Could not enable push."
+        );
+      } else {
+        setTestResult("Push enabled on this device.");
+      }
+      await refreshDevices();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onDisable() {
+    setBusy(true);
+    setTestResult(null);
+    try {
+      await unsubscribeFromPush();
+      setPerm(getPushPermission());
+      await refreshDevices();
+      setTestResult("Push disabled on this device.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onTest() {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const r = await sendTestPush();
+      setTestResult(
+        r.ok
+          ? `Sent — check your devices (${r.sent ?? 0} delivery attempts).`
+          : "Could not send test push."
+      );
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  const headerDesc = !supported
+    ? "This browser doesn't support mobile push."
+    : !enabled
+      ? "Mobile push is not configured on the server yet."
+      : "Get lock-screen notifications even when the browser is closed.";
+
+  return (
+    <>
+      <Row
+        icon={<Smartphone size={18} />}
+        title="Mobile push"
+        desc={headerDesc}
+      >
+        <PermissionPill perm={perm} />
+      </Row>
+
+      {/* Enable / disable */}
+      {supported && enabled && (
+        <div className="px-5 py-4 flex items-center gap-3 flex-wrap">
+          {perm !== "granted" ? (
+            <button
+              type="button"
+              disabled={busy || perm === "unsupported"}
+              onClick={onEnable}
+              className="text-sm px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
+            >
+              Enable push on this device
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onDisable}
+              className="text-sm px-3 py-1.5 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated disabled:opacity-50"
+            >
+              Disable on this device
+            </button>
+          )}
+          {perm === "granted" && (
+            <button
+              type="button"
+              disabled={testing}
+              onClick={onTest}
+              className="text-xs px-3 py-1.5 rounded-md border border-border-subtle text-text-accent hover:bg-bg-elevated disabled:opacity-50"
+            >
+              {testing ? "Sending…" : "Send test push"}
+            </button>
+          )}
+          {testResult && (
+            <span className="text-xs text-text-tertiary">{testResult}</span>
+          )}
+        </div>
+      )}
+
+      {/* iOS install nudge — only show on iOS when not already a PWA. */}
+      {supported && ios && !standalone && (
+        <div className="px-5 py-3 bg-bg-elevated/40 text-xs text-text-tertiary">
+          <button
+            type="button"
+            onClick={() => setIosOpen((v) => !v)}
+            className="flex items-center gap-1.5 text-text-accent hover:underline font-medium"
+          >
+            <Info size={12} />
+            iPhone setup — required for push to work
+            {iosOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+          </button>
+          {iosOpen && (
+            <ol className="mt-2 ml-5 list-decimal space-y-1 leading-relaxed">
+              <li>
+                Tap the <strong>Share</strong> icon in Safari&apos;s toolbar.
+              </li>
+              <li>
+                Scroll down and tap <strong>Add to Home Screen</strong>.
+              </li>
+              <li>
+                Open the new <strong>4XBO</strong> icon from your home screen
+                (not Safari).
+              </li>
+              <li>
+                Sign in inside the installed app, then return here and tap{" "}
+                <strong>Enable push on this device</strong>.
+              </li>
+              <li>
+                Apple requires iOS 16.4 or newer for web push.
+              </li>
+            </ol>
+          )}
+        </div>
+      )}
+
+      {/* Registered devices */}
+      {supported && enabled && devices.length > 0 && (
+        <div className="px-5 py-4">
+          <div className="text-xs font-semibold text-text-tertiary uppercase tracking-wide mb-2">
+            Your push devices
+          </div>
+          <ul className="space-y-1.5">
+            {devices.map((d) => (
+              <li
+                key={d.id}
+                className="flex items-center justify-between gap-3 text-sm bg-bg-base border border-border-subtle rounded-md px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-text-primary truncate">
+                    {prettyDeviceName(d.userAgent)}
+                  </div>
+                  <div className="text-xs text-text-tertiary">
+                    {d.endpointHost} · added {fmtAgo(d.createdAt)}
+                    {d.lastPushAt
+                      ? ` · last push ${fmtAgo(d.lastPushAt)}`
+                      : ""}
+                  </div>
+                </div>
+                {/* Devices can be unregistered from the device itself (the
+                    "Disable on this device" button). A full per-device revoke
+                    from any device would need a separate per-id endpoint —
+                    intentionally omitted for v1 to avoid letting a stolen
+                    session blanket-revoke every device. */}
+                {d.failCount > 0 && (
+                  <span
+                    className="text-xs text-status-warning"
+                    title={`Push has failed ${d.failCount} times — endpoint may be stale.`}
+                  >
+                    <Trash2 size={12} />
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
+
+function PermissionPill({ perm }: { perm: PushPermission }) {
+  const map: Record<PushPermission, { label: string; cls: string }> = {
+    granted: {
+      label: "Allowed",
+      cls: "bg-status-online/20 text-status-online border-status-online/40",
+    },
+    denied: {
+      label: "Blocked",
+      cls: "bg-status-error/20 text-status-error border-status-error/40",
+    },
+    default: {
+      label: "Not asked",
+      cls: "bg-bg-elevated text-text-tertiary border-border-subtle",
+    },
+    unsupported: {
+      label: "Unsupported",
+      cls: "bg-bg-elevated text-text-tertiary border-border-subtle",
+    },
+  };
+  const m = map[perm] || map.default;
+  return (
+    <span
+      className={
+        "inline-flex items-center text-xs px-2 py-0.5 rounded-full border font-medium " +
+        m.cls
+      }
+    >
+      {m.label}
+    </span>
+  );
+}
+
+function prettyDeviceName(ua: string | null): string {
+  if (!ua) return "Unknown device";
+  // Tiny heuristic — no UA-parser dep. Good enough to disambiguate phones
+  // from laptops in a list of 1-5 devices.
+  if (/iPhone|iPad|iPod/.test(ua)) return "iPhone / iPad";
+  if (/Android/.test(ua)) return "Android";
+  if (/Macintosh|Mac OS X/.test(ua)) return "Mac";
+  if (/Windows/.test(ua)) return "Windows PC";
+  if (/Linux/.test(ua)) return "Linux";
+  return "Browser";
+}
+
+function fmtAgo(ts: number): string {
+  const ms = Date.now() - ts;
+  if (ms < 60_000) return "just now";
+  const m = Math.floor(ms / 60_000);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  return `${d}d ago`;
 }
 
 function Row({

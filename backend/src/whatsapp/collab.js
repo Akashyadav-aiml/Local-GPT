@@ -36,6 +36,80 @@ const ACTIVITY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 const SKIP_DB = process.env.SKIP_DB === "1";
 
+// ---------------------------------------------------------------------------
+// Pending portal-sender attribution registry.
+//
+// Why: `_persistIncomingMessage` ingests every outbound WhatsApp echo
+// (Baileys → messages.upsert) and writes the row via insertMessage with
+// `ON CONFLICT DO NOTHING`. Without a way to know that this outgoing row
+// originated from a specific portal user, the row lands with NULL
+// sender_role / sender_name / replied_by_user_id. The historical fix was
+// a post-hoc UPDATE (attributeOutgoingMessage) racing the echo with one
+// 1.5s retry — slow networks, server-side delays, or a backend restart
+// mid-flight all caused permanent attribution loss.
+//
+// This registry breaks the race: the send route registers the resolved
+// profile keyed by the generated WAMessage id BEFORE the Baileys upload
+// finishes. Persistence pipeline consumes the entry at insert time so
+// attribution is baked into the row on the very first INSERT, not patched
+// in afterwards.
+//
+// Process-local Map + 5-min TTL bounds growth. A missed entry (entry GC'd
+// before the echo lands) still falls back to attributeOutgoingMessage's
+// belt-and-braces UPDATE plus the boot-time backfill, so attribution is
+// recoverable in every reasonable failure mode.
+// ---------------------------------------------------------------------------
+const PENDING_ATTRIBUTION_TTL_MS = 5 * 60_000;
+const PENDING_ATTRIBUTION_MAX = 5000;
+const pendingAttribution = new Map(); // msgId -> { profile, expiresAt }
+
+function evictExpiredAttribution(now = Date.now()) {
+  if (pendingAttribution.size < PENDING_ATTRIBUTION_MAX) return;
+  for (const [id, entry] of pendingAttribution) {
+    if (entry.expiresAt <= now) pendingAttribution.delete(id);
+  }
+  if (pendingAttribution.size >= PENDING_ATTRIBUTION_MAX) {
+    // Hard cap reached even after expiry sweep — drop oldest (insertion
+    // order). Caller fallback paths still recover attribution via the
+    // post-hoc UPDATE and boot backfill.
+    const oldest = pendingAttribution.keys().next().value;
+    if (oldest !== undefined) pendingAttribution.delete(oldest);
+  }
+}
+
+/**
+ * Register a portal user's attribution for an outgoing WAMessage id.
+ * Call from the send route the moment Baileys hands back the id.
+ * Idempotent — re-registering the same id refreshes the TTL.
+ */
+export function registerPendingAttribution(msgId, profile) {
+  if (!msgId || !profile?.userId) return;
+  evictExpiredAttribution();
+  pendingAttribution.set(msgId, {
+    profile: {
+      userId: profile.userId,
+      role: profile.role || null,
+      displayName: profile.displayName || null,
+    },
+    expiresAt: Date.now() + PENDING_ATTRIBUTION_TTL_MS,
+  });
+}
+
+/**
+ * Look up + remove the pending attribution for a WAMessage id.
+ * Returns the profile or null. Called from `_persistIncomingMessage`
+ * exactly once per id so a duplicate echo doesn't re-pay the lookup
+ * (the row already has attribution after the first insert).
+ */
+export function consumePendingAttribution(msgId) {
+  if (!msgId) return null;
+  const entry = pendingAttribution.get(msgId);
+  if (!entry) return null;
+  pendingAttribution.delete(msgId);
+  if (entry.expiresAt < Date.now()) return null;
+  return entry.profile;
+}
+
 export async function initCollabSchema() {
   if (SKIP_DB) return;
   await pool.query(`
@@ -79,6 +153,27 @@ export async function initCollabSchema() {
     CREATE INDEX IF NOT EXISTS idx_notes_chat_created
       ON internal_notes (session_id, chat_id, created_at DESC);
 
+    -- Per-user-per-chat preferences. Lets each agent independently mute /
+    -- pin / archive a chat without affecting how other agents see the
+    -- shared inbox. The push fan-out reads muted_until per user to
+    -- suppress the lock-screen alert (in-app sound still fires unless
+    -- the user also flipped notification_settings).
+    CREATE TABLE IF NOT EXISTS chat_user_prefs (
+      session_id   TEXT    NOT NULL,
+      chat_id      TEXT    NOT NULL,
+      user_id      INTEGER NOT NULL,
+      muted_until  BIGINT,
+      pinned_at    BIGINT,
+      archived_at  BIGINT,
+      updated_at   BIGINT  NOT NULL,
+      PRIMARY KEY (session_id, chat_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_user_prefs_user
+      ON chat_user_prefs (user_id);
+    CREATE INDEX IF NOT EXISTS idx_chat_user_prefs_muted
+      ON chat_user_prefs (session_id, chat_id, muted_until)
+      WHERE muted_until IS NOT NULL;
+
     -- Attribution column on the existing messages table. The send route
     -- writes this for outgoing messages so we can report which agent sent
     -- which reply. Nullable — pre-existing rows and inbound messages have
@@ -113,8 +208,88 @@ export async function initCollabSchema() {
           ADD CONSTRAINT internal_notes_session_fk
           FOREIGN KEY (session_id) REFERENCES whatsapp_sessions(id) ON DELETE CASCADE;
       END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chat_user_prefs_session_fk'
+      ) THEN
+        ALTER TABLE chat_user_prefs
+          ADD CONSTRAINT chat_user_prefs_session_fk
+          FOREIGN KEY (session_id) REFERENCES whatsapp_sessions(id) ON DELETE CASCADE;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chat_user_prefs_user_fk'
+      ) THEN
+        ALTER TABLE chat_user_prefs
+          ADD CONSTRAINT chat_user_prefs_user_fk
+          FOREIGN KEY (user_id) REFERENCES auth_users(id) ON DELETE CASCADE;
+      END IF;
     END $$;
   `);
+}
+
+// ---------- chat_user_prefs accessors ----------
+
+export async function getChatUserPrefs(sessionId, chatId, userId) {
+  if (SKIP_DB || !sessionId || !chatId || !userId) return null;
+  const { rows } = await pool.query(
+    `SELECT muted_until, pinned_at, archived_at, updated_at
+       FROM chat_user_prefs
+      WHERE session_id = $1 AND chat_id = $2 AND user_id = $3`,
+    [sessionId, chatId, userId]
+  );
+  if (!rows[0]) return null;
+  const r = rows[0];
+  return {
+    mutedUntil: r.muted_until ? Number(r.muted_until) : null,
+    pinnedAt: r.pinned_at ? Number(r.pinned_at) : null,
+    archivedAt: r.archived_at ? Number(r.archived_at) : null,
+    updatedAt: Number(r.updated_at),
+  };
+}
+
+export async function setChatUserPrefs(sessionId, chatId, userId, patch) {
+  if (SKIP_DB || !sessionId || !chatId || !userId) return null;
+  const now = Date.now();
+  // Upsert pattern — INSERT defaults; UPDATE on conflict only the fields
+  // the caller provided. Sending `null` in `patch.mutedUntil` clears the
+  // mute (intentional — same shape as the notification_settings PATCH).
+  const fields = ["muted_until", "pinned_at", "archived_at"];
+  const apiToCol = {
+    mutedUntil: "muted_until",
+    pinnedAt: "pinned_at",
+    archivedAt: "archived_at",
+  };
+  const setClauses = [];
+  const insertVals = { muted_until: null, pinned_at: null, archived_at: null };
+  for (const [api, col] of Object.entries(apiToCol)) {
+    if (!(api in (patch || {}))) continue;
+    const raw = patch[api];
+    const val =
+      raw === null
+        ? null
+        : Number.isFinite(Number(raw)) && Number(raw) > 0
+          ? Number(raw)
+          : null;
+    insertVals[col] = val;
+    setClauses.push(`${col} = EXCLUDED.${col}`);
+  }
+  setClauses.push("updated_at = EXCLUDED.updated_at");
+  await pool.query(
+    `INSERT INTO chat_user_prefs
+       (session_id, chat_id, user_id, muted_until, pinned_at, archived_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (session_id, chat_id, user_id) DO UPDATE SET
+       ${setClauses.join(", ")}`,
+    [
+      sessionId,
+      chatId,
+      userId,
+      insertVals.muted_until,
+      insertVals.pinned_at,
+      insertVals.archived_at,
+      now,
+    ]
+  );
+  return getChatUserPrefs(sessionId, chatId, userId);
 }
 
 /**
@@ -234,13 +409,19 @@ export async function listActiveLocks(sessionId, now = Date.now()) {
  * record stays in the DB. Returns rows that were actually released so
  * the caller can emit LOCK_RELEASED for each.
  */
+// 5s grace beyond expires_at so the sweep cannot race a heartbeat that
+// just refreshed the lock — without it, a heartbeat at T+89.9s and a
+// sweep tick at T+90.1s can fight over a lock the holder still believes
+// is theirs.
+const LOCK_SWEEP_GRACE_MS = 5_000;
+
 export async function sweepExpiredLocks(now = Date.now()) {
   if (SKIP_DB) return [];
   const { rows } = await pool.query(
     `DELETE FROM conversation_locks
       WHERE expires_at <= $1
       RETURNING session_id, chat_id, user_id`,
-    [now]
+    [now - LOCK_SWEEP_GRACE_MS]
   );
   return rows;
 }
@@ -329,6 +510,14 @@ export async function attributeOutgoingMessage(sessionId, chatId, msgId, profile
   const role = typeof profile === "object" ? profile?.role || null : null;
   const displayName =
     typeof profile === "object" ? profile?.displayName || null : null;
+  // Mirror into the pending-attribution registry so the persistence pipeline
+  // can resolve attribution at INSERT time if the Baileys echo hasn't landed
+  // yet. Guards against the historical race window where the UPDATE below
+  // ran before the row existed and the row was therefore born without
+  // attribution. Safe to register multiple times (TTL refresh).
+  if (userId) {
+    registerPendingAttribution(msgId, { userId, role, displayName });
+  }
   const attempt = async () =>
     pool.query(
       `UPDATE messages

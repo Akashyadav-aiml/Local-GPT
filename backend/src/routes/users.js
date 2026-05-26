@@ -11,6 +11,20 @@ const router = express.Router();
 router.use(requireAuth());
 router.use(requireRole("admin"));
 
+// Close every Socket.IO connection a target user has open so revoked
+// sessions cannot keep receiving wa:<sessionId> broadcasts (a recovered
+// socket would otherwise bypass cookie re-check until the next full
+// handshake). Best-effort — failing to disconnect must not block the
+// admin operation that triggered the revoke.
+function disconnectUserSockets(req, userId) {
+  try {
+    const io = req.app.get("io");
+    if (io) io.in(`user:${userId}`).disconnectSockets(true);
+  } catch (e) {
+    console.error("admin disconnectSockets fail:", e.message);
+  }
+}
+
 router.get("/", async (_req, res) => {
   const { rows } = await getPool().query(
     `SELECT id, username, role, enabled, must_change_password,
@@ -49,6 +63,7 @@ router.patch("/:id", requireCsrf(), async (req, res) => {
   }
   await p.query(`UPDATE auth_users SET role = $2 WHERE id = $1`, [id, role]);
   await revokeAllForUser(id);
+  disconnectUserSockets(req, id);
   await audit({
     eventType: "user.role_changed",
     actorUserId: req.user.id,
@@ -83,6 +98,7 @@ router.post("/:id/disable", requireCsrf(), async (req, res) => {
     [id, Date.now()]
   );
   await revokeAllForUser(id);
+  disconnectUserSockets(req, id);
   await audit({
     eventType: "user.disabled",
     actorUserId: req.user.id,
@@ -118,6 +134,7 @@ router.post("/:id/reset-password", requireCsrf(), async (req, res) => {
     [id, hash]
   );
   await revokeAllForUser(id);
+  disconnectUserSockets(req, id);
   await p.query(
     `DELETE FROM auth_login_attempts WHERE username_lc = LOWER($1)`,
     [u.username]

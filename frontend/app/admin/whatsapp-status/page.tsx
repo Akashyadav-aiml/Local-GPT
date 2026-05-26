@@ -30,6 +30,22 @@ import { getJSON, postJSON } from "@/lib/api";
 import { getSocket } from "@/lib/socket";
 import { useCompanySession } from "@/lib/company-session";
 
+type SessionDrift =
+  | "ok"
+  | "credsless_connected"
+  | "logged_out_pending_repair"
+  | "stale_event_loop";
+
+type SessionHealth = {
+  sessionId: string;
+  credsOnDisk: boolean;
+  dbStatus: string;
+  baileysConnected: boolean;
+  msSinceLastEvent: number | null;
+  msSinceLastMessage: number | null;
+  drift: SessionDrift;
+};
+
 type Health = {
   ts: number;
   whatsapp: "connected" | "disconnected";
@@ -43,6 +59,8 @@ type Health = {
   pendingMedia: number;
   watchdog: "healthy" | "stale";
   messagesToday: number;
+  sessionHealth?: Record<string, SessionHealth>;
+  drifted?: number;
 };
 
 type ConnectionEvent = {
@@ -62,7 +80,9 @@ type ConnectionEvent = {
 
 type Alert =
   | { type: "disconnect"; sessionId: string; duration: number; connected: boolean; ts: number }
-  | { type: "logout"; sessionId: string; reason: string | null; ts: number };
+  | { type: "logout"; sessionId: string; reason: string | null; ts: number }
+  | { type: "history_gap"; sessionId: string; gapSeconds: number; chunkSize: number; ts: number }
+  | { type: "manual_repair_kickoff"; sessionId: string; reason: string | null; ts: number };
 
 const POLL_HEALTH_MS = 3_000;
 const POLL_EVENTS_MS = 10_000;
@@ -148,27 +168,22 @@ export default function WhatsAppStatusPage() {
   const isAdmin = user?.role === "admin";
 
   // Polls
+  const fetchHealth = useCallback(async () => {
+    try {
+      const h = await getJSON<Health>("/api/system/health");
+      setHealth(h);
+      setErr(null);
+    } catch (e: any) {
+      setErr(e?.body?.error || e?.message || "health poll failed");
+    }
+  }, []);
+
   useEffect(() => {
     if (!isAdmin) return;
-    let alive = true;
-    async function pollHealth() {
-      try {
-        const h = await getJSON<Health>("/api/system/health");
-        if (alive) {
-          setHealth(h);
-          setErr(null);
-        }
-      } catch (e: any) {
-        if (alive) setErr(e?.body?.error || e?.message || "health poll failed");
-      }
-    }
-    pollHealth();
-    const t = setInterval(pollHealth, POLL_HEALTH_MS);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [isAdmin]);
+    fetchHealth();
+    const t = setInterval(fetchHealth, POLL_HEALTH_MS);
+    return () => clearInterval(t);
+  }, [isAdmin, fetchHealth]);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -274,11 +289,17 @@ export default function WhatsAppStatusPage() {
             "mb-4 rounded-lg border p-3 flex items-start gap-3",
             alert.type === "logout"
               ? "border-status-offline/40 bg-status-offline/10 text-status-offline"
-              : "border-text-accent/40 bg-text-accent/10 text-text-accent"
+              : alert.type === "history_gap"
+                ? "border-status-warning/40 bg-status-warning/10 text-status-warning"
+                : alert.type === "manual_repair_kickoff"
+                  ? "border-text-accent/40 bg-text-accent/10 text-text-accent"
+                  : "border-text-accent/40 bg-text-accent/10 text-text-accent"
           )}
         >
           {alert.type === "logout" ? (
             <LogOut size={18} className="mt-0.5 shrink-0" />
+          ) : alert.type === "history_gap" ? (
+            <ShieldAlert size={18} className="mt-0.5 shrink-0" />
           ) : (
             <AlertTriangle size={18} className="mt-0.5 shrink-0" />
           )}
@@ -286,12 +307,26 @@ export default function WhatsAppStatusPage() {
             <div className="font-semibold">
               {alert.type === "logout"
                 ? "WhatsApp logged out"
-                : "WhatsApp disconnected"}
+                : alert.type === "history_gap"
+                  ? "History gap detected"
+                  : alert.type === "manual_repair_kickoff"
+                    ? "Manual repair started"
+                    : "WhatsApp disconnected"}
             </div>
             <div className="opacity-90">
               {alert.type === "logout"
                 ? `Reason: ${alert.reason || "unknown"}. QR rescan required.`
-                : `Duration: ${fmtDuration(alert.duration)}. Messages during this period may require sync verification.`}
+                : alert.type === "history_gap"
+                  ? `WhatsApp redelivered messages from ${fmtDuration(
+                      alert.gapSeconds * 1000
+                    )} ago — the backend was likely offline during that window. Check for missing chats with /api/whatsapp/recover.`
+                  : alert.type === "manual_repair_kickoff"
+                    ? `An admin started a manual repair (${
+                        alert.reason || "drift"
+                      }). Pair from the QR pane below.`
+                    : `Duration: ${fmtDuration(
+                        (alert as any).duration
+                      )}. Messages during this period may require sync verification.`}
             </div>
           </div>
           <button
@@ -303,6 +338,9 @@ export default function WhatsAppStatusPage() {
           </button>
         </div>
       )}
+
+      <DriftBanner health={health} onRepaired={fetchHealth} />
+
 
       {/* Status block */}
       <section className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
@@ -497,6 +535,115 @@ export default function WhatsAppStatusPage() {
           </table>
         </div>
       </section>
+    </div>
+  );
+}
+
+// ---------- Drift banner ----------
+// Surfaces session-level drift detected server-side by health-detector.js:
+// the auto-resume started Baileys but the connection state is misleading
+// (creds missing on disk, phone logged the portal out during downtime,
+// half-open socket). One-click "Re-pair now" calls /api/whatsapp/repair
+// which wipes creds + resets the row to pending, then prompts the admin
+// to scan the QR again.
+function DriftBanner({
+  health,
+  onRepaired,
+}: {
+  health: Health | null;
+  onRepaired: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+
+  const drifted = useMemo<SessionHealth[]>(() => {
+    if (!health?.sessionHealth) return [];
+    return Object.values(health.sessionHealth).filter((h) => h.drift !== "ok");
+  }, [health]);
+
+  if (!drifted.length) return null;
+  // Most deployments only have the single company session. If two ever
+  // drifted simultaneously we still render one banner with the count.
+  const primary = drifted[0];
+  const isWipe =
+    primary.drift === "credsless_connected" ||
+    primary.drift === "logged_out_pending_repair";
+
+  const title =
+    primary.drift === "credsless_connected"
+      ? "WhatsApp credentials missing on disk"
+      : primary.drift === "logged_out_pending_repair"
+        ? "Phone unlinked the portal during downtime"
+        : "WhatsApp event loop is stale";
+
+  const detail =
+    primary.drift === "credsless_connected"
+      ? "The database says the session is connected, but the auth folder is empty on the server. Re-pair the company WhatsApp to restore inbound messages."
+      : primary.drift === "logged_out_pending_repair"
+        ? "Auth credentials are on disk but the row is pending — usually because WhatsApp was unlinked from the phone while the backend was offline. Re-pair to resume."
+        : "No Baileys events for the last few minutes while the connection still claims to be open. Force a reconnect now if the inbox feels stuck.";
+
+  async function repair() {
+    setBusy(true);
+    setError(null);
+    try {
+      await postJSON("/api/whatsapp/repair", {});
+      setConfirming(false);
+      onRepaired();
+    } catch (e: any) {
+      setError(e?.body?.error || e?.message || "repair failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mb-4 rounded-lg border border-status-warning/40 bg-status-warning/10 p-3 flex items-start gap-3">
+      <ShieldAlert size={18} className="mt-0.5 shrink-0 text-status-warning" />
+      <div className="flex-1 min-w-0 text-[13px] text-text-primary">
+        <div className="font-semibold">
+          {title}
+          {drifted.length > 1 && ` (and ${drifted.length - 1} other)`}
+        </div>
+        <div className="opacity-90 mt-0.5">{detail}</div>
+        {confirming ? (
+          <div className="mt-2 flex items-center gap-2 flex-wrap">
+            <span className="text-text-tertiary text-xs">
+              {isWipe
+                ? "This wipes the saved WhatsApp auth so you'll need to scan the QR again. Continue?"
+                : "Force an immediate reconnect?"}
+            </span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={repair}
+              className="text-xs px-3 py-1 rounded-md bg-status-warning text-bg-base font-medium hover:opacity-90 disabled:opacity-50"
+            >
+              {busy ? "Working…" : isWipe ? "Yes, wipe & repair" : "Reconnect now"}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirming(false)}
+              className="text-xs px-3 py-1 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated disabled:opacity-50"
+            >
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setConfirming(true)}
+            className="mt-2 text-xs px-3 py-1 rounded-md bg-status-warning text-bg-base font-medium hover:opacity-90"
+          >
+            {isWipe ? "Re-pair now" : "Force reconnect"}
+          </button>
+        )}
+        {error && (
+          <div className="mt-1 text-xs text-status-error">{error}</div>
+        )}
+      </div>
     </div>
   );
 }

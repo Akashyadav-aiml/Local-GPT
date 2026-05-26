@@ -22,6 +22,7 @@ import { asyncRoute } from "../util/httpError.js";
 import { logger } from "../util/logger.js";
 
 import { getCompanySession } from "./db.js";
+import { pool } from "../../db.js";
 import {
   acquireLock,
   refreshLock,
@@ -237,6 +238,97 @@ router.delete(
       });
     }
     res.json({ ok: true });
+  })
+);
+
+// ---------- activity feeds ----------
+//
+// Per-chat: powers the Activity tab in ContactInfoPanel.
+// Global: powers the admin Activity page collab filter.
+//
+// Activity kinds in use today (kept open — JSONB payload + indexed kind):
+//   lock_acquired / lock_released / lock_override_send
+//   note_added / note_deleted
+//   message.text.sent / message.media.sent  (mirrored from hr_activity_log
+//     by the send routes for convenience, but the canonical source for those
+//     two kinds remains hr_activity_log — see backend/src/hr/activity.js).
+
+function activityRowToApi(r) {
+  return {
+    id: Number(r.id),
+    sessionId: r.session_id,
+    chatId: r.chat_id || null,
+    userId: r.user_id,
+    userName: r.user_name || null,
+    role: r.role || null,
+    kind: r.kind,
+    payload: r.payload || null,
+    createdAt: Number(r.created_at),
+  };
+}
+
+router.get(
+  "/activity/:chatId",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const { chatId } = req.params;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+    const { rows } = await pool.query(
+      `SELECT a.id, a.session_id, a.chat_id, a.user_id, a.kind, a.payload,
+              a.created_at, u.role,
+              COALESCE(e.name, u.username) AS user_name
+         FROM agent_activity a
+         LEFT JOIN auth_users   u ON u.id = a.user_id
+         LEFT JOIN hr_employees e ON e.user_id = a.user_id
+        WHERE a.session_id = $1 AND a.chat_id = $2
+        ORDER BY a.created_at DESC
+        LIMIT $3`,
+      [req.companySession.id, chatId, limit]
+    );
+    res.json(rows.map(activityRowToApi));
+  })
+);
+
+router.get(
+  "/activity",
+  requireAuth(),
+  requireRole("admin"),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
+    const since = req.query.since != null ? Number(req.query.since) : null;
+    const kindsParam = String(req.query.kinds || "").trim();
+    const kinds = kindsParam
+      ? kindsParam.split(",").map((k) => k.trim()).filter(Boolean)
+      : null;
+
+    const where = ["a.session_id = $1"];
+    const params = [req.companySession.id];
+    let p = 2;
+    if (Number.isFinite(since)) {
+      where.push(`a.created_at >= $${p++}`);
+      params.push(since);
+    }
+    if (kinds && kinds.length) {
+      where.push(`a.kind = ANY($${p++}::text[])`);
+      params.push(kinds);
+    }
+    params.push(limit);
+
+    const { rows } = await pool.query(
+      `SELECT a.id, a.session_id, a.chat_id, a.user_id, a.kind, a.payload,
+              a.created_at, u.role,
+              COALESCE(e.name, u.username) AS user_name
+         FROM agent_activity a
+         LEFT JOIN auth_users   u ON u.id = a.user_id
+         LEFT JOIN hr_employees e ON e.user_id = a.user_id
+        WHERE ${where.join(" AND ")}
+        ORDER BY a.created_at DESC
+        LIMIT $${p}`,
+      params
+    );
+    res.json(rows.map(activityRowToApi));
   })
 );
 

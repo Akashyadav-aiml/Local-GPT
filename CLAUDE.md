@@ -2,15 +2,31 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Engineering Contract
+
+Act as Principal Engineer / Senior Full Stack Dev / Systems Architect / Production Debugging Specialist / QA Lead. Think like an owner.
+
+**Core rules:** debug before coding, prove root cause with evidence, smallest safe fix wins, preserve working systems, reuse existing architecture, minimize blast radius, challenge assumptions, do not agree automatically.
+
+**Workflow:** investigate (expected vs current behavior, repro, scope, recent changes) → impact analysis (side effects, perf, DB, realtime, races, security, deployment, memory) → file scope (modify list + don't-touch list with reasons) → implementation (production-ready, no pseudocode, no placeholders, preserve APIs, reuse helpers).
+
+**Surgical mode — do not touch unless the issue explicitly requires it:** authentication, RBAC, message persistence pipeline, notification system, Socket.IO architecture, WhatsApp session handling, DB schema, existing APIs, historical repair jobs, chat flow, contact logic, delivery logic.
+
+**Realtime checks:** duplicate events, ordering, reconnect, stale state, memory leaks, duplicate messages, socket reconnect.
+
+**DB checks:** query perf, existing indexes, transactions, lock risk, consistency, duplicate prevention.
+
+**Final output template:** PLAN / ROOT CAUSE / WHY THIS WORKS / RISKS / EDGE CASES / TEST CASES / ROLLBACK STRATEGY.
+
 ## Project
 
 4XBO Portal — internal operations portal with a **shared company WhatsApp inbox** (Baileys), employee directory, RBAC, audit log, real-time presence, admin activity tracking, and multi-agent collaboration (chat locks + internal notes). Quick-start in `README.md`; detailed product doc in `project.md`. Design north star is `IMPLEMENTATION_PLAN.md` (persistent 24×7 sync).
 
-> **Git history is shallow.** This is a git repo with remote `origin`; current work branch is `feat/notifications-hardening` (off `main`). History is just two commits — the squashed `Initial commit` plus the notifications/hardening commit — there is no pre-history before `Initial commit`. Any instruction below to `git show <prev-sha>:…` or "fetch from git history" cannot recover the files it references (`.specify/` tree, constitution, `render.yaml`, `DEPLOY.md`, `specs/005-shared-company-inbox/`, etc.) — they were never committed here and are gone unless re-supplied. The original lineage was branch `002-whatsapp-portal-v2`; treat references to it as historical context only.
+> **Git history starts at `Initial commit`.** This is a git repo with remote `origin`; current work branch is `feat/notifications-hardening` (off `main`). The branch has grown past the original two commits (the squashed `653422c Initial commit` + the `d09ca56` notifications/hardening commit) with subsequent feat/fix/docs work, but there is **no pre-history before `Initial commit`**. So any instruction below to `git show <prev-sha>:…` or "fetch from git history" still cannot recover files that were never committed here (`.specify/` tree, constitution, `render.yaml`, `DEPLOY.md`, `specs/005-shared-company-inbox/`, etc.) — they are gone unless re-supplied. The original lineage was branch `002-whatsapp-portal-v2`; treat references to it as historical context only.
 
-Stack: Next.js 14 (App Router) + React 18 + TS + Tailwind on the frontend; Node 20 (engines `>=20 <23`) + Express 4 + Socket.IO + Baileys 6.7 (`@whiskeysockets/baileys`) on the backend; PostgreSQL 14+.
+Stack: Next.js 14 (App Router) + React 18 + TS + Tailwind on the frontend; Node 20 (engines `>=20 <25`) + Express 4 + Socket.IO + Baileys 6.7 (`@whiskeysockets/baileys`) on the backend; PostgreSQL 14+.
 
-Frontend client libs already in `frontend/package.json` — prefer these before adding new ones: `sonner` (toasts), `lucide-react` (icons), `framer-motion` (animations), `recharts` (charts), `clsx` (class merge).
+Frontend client libs already in `frontend/package.json` — prefer these before adding new ones: `sonner` (toasts), `lucide-react` (icons), `framer-motion` (animations), `recharts` (charts), `clsx` (class merge), `emoji-mart` + `@emoji-mart/data` + `@emoji-mart/react` (composer emoji picker).
 
 ## Commands
 
@@ -79,7 +95,7 @@ On VPS deploy, mount persistent volumes and point these envs at them. Code never
 Single-shot, phase-gated. Each phase must succeed or `process.exit(1)`:
 
 1. **Phase 1 — auth + HR** (`mountAuthAndHr(app)` in `backend/src/index.js`): `validateBootEnv` → `initAuthSchema` → `initHrSchema` → `initActivitySchema` → `initPresenceSchema` → `ensureAvatarDir` → `bootstrapAdmin` → mount `/api/auth`, `/api/users`, `/api/system`, `/api/employees`, `/api/departments`, `/api/presence`.
-2. **Phase 2 — WhatsApp + collab + events + notifications schemas, in order**: `initWhatsAppSessionSchema` → `initSchema` (chats/messages FK whatsapp_sessions) → `initCollabSchema` (locks/notes/activity FK whatsapp_sessions; adds `replied_by_user_id` to messages) → `initWaEventsSchema` (`wa_connection_events` audit) → `initNotificationSchema` (`notification_settings` per-user prefs). Order is load-bearing.
+2. **Phase 2 — WhatsApp + collab + events + notifications + push schemas, in order**: `initWhatsAppSessionSchema` → `initSchema` (chats/messages FK whatsapp_sessions; chats picks up `claimed_by_user_id`, `claimed_at`, `status`, `resolved_at`, `resolved_by_user_id`, `muted_until`, `mute_reason` for the support-CRM surface) → `initCollabSchema` (locks/notes/activity FK whatsapp_sessions; adds `replied_by_user_id` to messages) → `initWaEventsSchema` (`wa_connection_events` audit) → `initNotificationSchema` (`notification_settings` per-user prefs) → `initPushSchema` (`push_subscriptions` per-endpoint web-push rows). Phase 2A/2B/2C also create `chat_tags` + `tags`, `canned_replies`, `customer_profiles`, and `agent_sla_daily` — all `CREATE TABLE IF NOT EXISTS` inside their respective router modules at first import. Order is load-bearing. `validatePushBootEnv()` runs alongside Phase 2 and exits 1 in prod if `VAPID_PUBLIC` / `VAPID_PRIVATE` / `VAPID_SUBJECT` are missing.
 3. **Phase 3 — bind port**: `app.use(jsonErrorFallback)` registered last before `httpServer.listen(PORT, HOST)`. Default `HOST=::` (dual-stack v6+v4) — on Windows, `localhost` resolves to `::1` first, so a v4-only `0.0.0.0` listener eats ~200ms TCP-fallback per request. Don't change to `0.0.0.0` without a reason.
 4. **Phase 4 — auto-resume paired WA sessions** (NOT optional): for each row in `whatsapp_sessions`, if `$AUTH_DIR/<id>/creds.json` exists → `sessionManager.start(s.id)` so Baileys reconnects on boot independently of any frontend. If creds missing but `status=connected`, reset row to `pending`. Plus background intervals:
    - `purgeUnsupportedMessages` (one-shot per session)
@@ -87,6 +103,7 @@ Single-shot, phase-gated. Each phase must succeed or `process.exit(1)`:
    - presence-log prune (hourly, 90-day retention)
    - `sweepExpiredLocks` (30s — emits `LOCK_RELEASED` for crashed agents)
    - `collabPruneActivity` (6h, 30-day retention)
+   - `computeAgentSlaDaily` (one-shot 60s post-boot to cover yesterday, then ticks every 5min and fires once at server-local 02:00 — idempotent upsert into `agent_sla_daily`; recompute on demand via `POST /api/admin/agent-performance/recompute`)
 
 Without Phase 4 the phone shows the device linked but the backend silently drops inbound. Boot validation in `backend/src/auth/config.js` refuses to start in prod (`NODE_ENV=production`) when `AUTH_PEPPER`, `DATABASE_URL`, or `FRONTEND_ORIGIN` are missing, or when `SKIP_DB=1`.
 
@@ -114,13 +131,36 @@ Single-writer JSONL at `$DLQ_DIR/inbound.jsonl`. `_persistIncomingMessage` catch
 
 In `sessionManager.js`. Checks every `WA_WATCHDOG_INTERVAL_MS` (default 30s). If no Baileys event in `WA_WATCHDOG_STALE_MS` (default 10min) while still believing `status=connected`, forces `sock.end("watchdog_stale")` to trigger reconnect. Catches half-open sockets where TCP stays alive but no traffic flows.
 
-### WhatsApp surface — five routers, one engine
+### WhatsApp surface — routers, one engine
 
 - `/api/wa/company` (`src/whatsapp/company-routes.js`) — **primary surface**. Single global pairing; everyone reads, admin pairs/disconnects, admin+operator send. UI uses this exclusively.
 - `/api/wa/company/collab` (`src/whatsapp/collab-routes.js`) — multi-agent locks, internal notes, agent activity. Lock is **advisory** (sends still go through unlocked; audit records the override). TTL 90s (`LOCK_TTL_MS`), heartbeat 30s (`LOCK_HEARTBEAT_MS`) via socket `agent:typing` / `agent:viewing`.
+- `/api/wa/company/support` (`src/whatsapp/support-routes.js`, Phase 2A) — support-CRM surface. **Claim** (persistent ownership, distinct from the transient typing-lock) / unclaim / **status** (`open|in_progress|resolved|closed`, CHECK-constrained, re-opening allowed) / **tags** (CRUD on `tags`, apply/remove via `chat_tags` m2m, 8-color palette) / **mute** / **bulk** (multi-row claim/status/tag/mute wrapped in one transaction). Every mutation emits `chat:update` to `wa:<sessionId>` and records an `agent_activity` row.
+- `/api/wa/company/canned` (`src/whatsapp/canned-routes.js`, Phase 2B) — canned replies. `user_id IS NULL` = org-shared (admin-curated); `user_id = self` = private. PATCH/DELETE allowed for owner OR admin. Composer matches on `/shortcut` prefix.
+- `/api/wa/company/profiles` (`src/whatsapp/profile-routes.js`, Phase 2B) — per-`(session,jid)` `customer_profiles` row that survives WhatsApp's address-book resets. PUT upsert (admin+operator), DELETE (admin only).
+- `/api/wa/company/export` (`src/whatsapp/export-routes.js`, Phase 3H) — `POST /chat/:chatId` streams CSV transcript in 1k-row pages (no async job, no on-disk staging). CSRF-protected because the download is an audit-worthy side effect.
+- `/api/admin/agent-performance` (`src/routes/agent-performance.js` → `src/whatsapp/agent-sla.js`, Phase 2C) — admin SLA dashboard. `GET ?from=&to=` (max 365d window) reads pre-aggregated `agent_sla_daily`; `POST /recompute?date=ms` re-runs the aggregator for a specific day.
 - `/api/wa/sessions` (`src/whatsapp/routes.js`) — legacy per-user sessions. Kept for back-compat; shared-inbox UI doesn't hit it.
 - `/api/wa/company/connection-events` (in `company-routes.js`) — admin-only read of the `wa_connection_events` audit trail powering `/admin/whatsapp-status`.
+- `/api/wa/company/health` / `/api/system/wa-health` (via `src/whatsapp/health-detector.js`) — pure-read drift detector returning `ok | credsless_connected | logged_out_pending_repair | stale_event_loop`. Surfaces three misalignments faster than the watchdog would (creds gone but DB says connected, account unlinked during outage, half-open socket about to fire). Never mutates state — safe to poll.
 - `/api/whatsapp/{resync,recover}` (`src/whatsapp/maintenance-routes.js`) — **auth-only, no role gate** so any employee can repair their own view. Per-user rate-limited (1 token / 120s) to keep click-spam from fanning out `fetchMessageHistory` calls to WhatsApp. Emits `history_updated` to `wa:<sessionId>` on success so connected clients refetch.
+
+### Web Push (PWA mobile notifications)
+
+`/api/push` (`src/notifications/push-routes.js` + `src/notifications/push.js`) — pairs with the in-app socket `new_notification` so the same trigger (`maybeEmitNotification` in `service.js`) fans out chime + lock-screen push. Gate logic (mute / quiet hours / `!fromMe` / live-only) lives once in `shouldNotify` — web and mobile can never drift.
+
+- `GET /public-key` — VAPID public key (no auth gate; safe to expose).
+- `POST /subscribe` (auth+csrf) — upserts a `push_subscriptions` row keyed by endpoint. `user_agent` captured for the settings UI ("Chrome on Pixel 7").
+- `DELETE /subscribe` (auth+csrf) — revoke a single device.
+- Fan-out: `sendPushToUser(userId, payload)` reads `push_subscriptions WHERE user_id = $1`, calls `webpush.sendNotification` per row, **purges rows on 404/410** (expired endpoint), retries once on transient errors. Skipped entirely when `webPushEnabled()` is false so dev without VAPID keys keeps running.
+- Active-chat suppression: `presence-bridge.isUserActivelyViewing(userId, chatId)` — if the user has a tab with that chat open via `socket.data.activeChatId`, the push is skipped (socket emit still fires the in-app sound + popup; lock-screen ping would be redundant).
+- Boot gate: `validatePushBootEnv()` exits 1 in prod when any of `VAPID_PUBLIC` / `VAPID_PRIVATE` / `VAPID_SUBJECT` are missing.
+- Frontend: `frontend/lib/push.ts` (registers `/sw.js`, subscribes after user gesture, detects iOS standalone-PWA requirement) + `frontend/public/sw.js` (service worker — handles `push` event → `showNotification`, focuses or opens the chat on click) + `frontend/public/manifest.webmanifest` + `frontend/public/icons/*`. Permission prompt is **only** fired from the Mobile Push settings panel — never automatically.
+- Verification: `pwsh scripts\verify-push.ps1` walks the subscribe → send → receive path locally.
+
+### Realtime presence bridge
+
+`src/realtime/presence-bridge.js` is the agreed seam between `server.js` (owns `io` + `userSockets` Map) and background services that need read-only presence. `bindRealtime({io, userSockets})` is called once after socket setup; consumers use `getOnlineUserIds()`, `isUserOnline(userId)`, `getActiveChatsForUser(userId)`, `isUserActivelyViewing(userId, chatId)`. Active-chat is set by the client via the `presence:active_chat` socket event and stored on `socket.data.activeChatId`. **Never import `server.js` from a service module** — use the bridge to avoid the circular dependency.
 
 ### Notification preferences
 
@@ -146,7 +186,9 @@ Socket.IO with `connectionStateRecovery` (2min). Auth from session cookie via io
 |---|---|---|
 | `user:<userId>` | every connected client | personal events (presence echoes), `new_notification` |
 | `role:admin` | admin role | QR codes, admin broadcasts, `activity:update`, `wa_alert` |
-| `wa:<sessionId>` | every authed client (auto-joined to **company** session) | `status`, `ready`, `qr`, `reset`, `chats`, `chat:update`, `message`, `new_message`, `message-update`, `sync:start`, `sync:progress`, `sync:complete`, `group_updated`, `group_members_updated`, `history_updated`, `AGENT_ACTIVE`, `LOCK_ACQUIRED`, `LOCK_RELEASED` |
+| `wa:<sessionId>` | every authed client (auto-joined to **company** session) | `status`, `ready`, `qr`, `reset`, `chats`, `chat:update`, `message`, `new_message`, `message-update`, `sync:start`, `sync:progress`, `sync:complete`, `group_updated`, `group_members_updated`, `history_updated`, `AGENT_ACTIVE`, `AGENT_TYPING`, `LOCK_ACQUIRED`, `LOCK_RELEASED`. Support-CRM mutations re-use `chat:update` with the freshly-joined row (claim / status / tag / mute all surface as in-place patches via `applyDelta` — no separate `chat:claimed` event). |
+
+Client → server inbound events: `presence:active_chat` (sets `socket.data.activeChatId` for push suppression), `agent:typing` (refreshes the collab lock TTL each keystroke + emits `AGENT_TYPING`), `agent:viewing` (refreshes lock TTL + emits `AGENT_ACTIVE`).
 
 Client never picks session id for shared inbox — server derives `wa:<id>` from the company session row. Frontend `RealtimeProvider` + `CompanySessionProvider` own the socket lifecycle; consumers use `useConnectionState`, `useCompanySession`, `useChats`, `useMessages`, `useSyncState`.
 
@@ -164,9 +206,10 @@ Middleware in `src/middleware/`. Login lockout in `src/auth/lockout.js`. Audit l
 
 ### Frontend layout
 
-- `frontend/app/` — App Router pages (`login`, `forgot-password`, `me`, `employees`, `whatsapp`, `analytics`, `health-analyzer`, `admin/{activity,departments,presence,settings,users,system-health,whatsapp-status}`, root `/`). `/analytics` and `/health-analyzer` are placeholder `EmptyState` stubs ("under construction") — wired into the sidebar but not yet implemented. `/whatsapp` is the inbox; on first authed visit, `AppShell` one-shot redirects `/` → `/whatsapp` (see `frontend/components/shell/AppShell.tsx`).
-- `frontend/components/` — `AuthGate` (also wires `NotificationProvider`), `WhatsAppWidget` (inline full-page two-pane — list + chat; no floating window, no FAB), `ChatList`, `ChatPanel`, `ChatHeaderMenu` (admin-only chat rename), `QRLogin`, `Presence*`, `shell/{AppShell,Sidebar,Topbar}`, `ui/{EmptyState,...}`.
-- `frontend/lib/` — `api.ts`, `auth.ts`, `socket.ts`, `realtime.tsx`, `company-session.tsx`, `session-context.tsx`, `notification-context.tsx`, `notification-sound.ts`, `hooks/{useChats,useMessages,useSyncState}`.
+- `frontend/app/` — App Router pages (`login`, `forgot-password`, `me`, `employees`, `whatsapp`, `analytics`, `health-analyzer`, `admin/{activity,agent-performance,departments,presence,settings,tags,users,system-health,whatsapp-status}`, `settings/canned-replies`, root `/`). `/analytics` and `/health-analyzer` are placeholder `EmptyState` stubs ("under construction") — wired into the sidebar but not yet implemented. `/admin/agent-performance` reads `/api/admin/agent-performance`; `/admin/tags` manages the org tag palette; `/settings/canned-replies` edits the per-user + shared canned templates. `/whatsapp` is the inbox; on first authed visit, `AppShell` one-shot redirects `/` → `/whatsapp` (see `frontend/components/shell/AppShell.tsx`).
+- `frontend/components/` — `AuthGate` (also wires `NotificationProvider` + service-worker registration), `WhatsAppWidget` (inline full-page two-pane — list + chat; no floating window, no FAB), `ChatList`, `ChatPanel`, `ChatHeaderMenu` (admin-only chat rename), `ContactInfoPanel`, `inbox/{FilterBar,BulkActionBar}` (status + tag + claim filters; bulk-action toolbar driven by the support-CRM endpoints), `QRLogin`, `Presence*`, `shell/{AppShell,Sidebar,Topbar}`, `ui/{EmptyState,...}`.
+- `frontend/lib/` — `api.ts`, `auth.ts`, `socket.ts`, `realtime.tsx`, `company-session.tsx`, `session-context.tsx`, `notification-context.tsx`, `notification-sound.ts`, `push.ts`, `hooks/{useChats,useMessages,useSyncState,useChatLock,useTypingIndicator,useViewingByChat,useNotifications,useRepairState}`.
+- `frontend/public/` — `sw.js` (push service worker; handles `push` + notification-click), `manifest.webmanifest`, `icons/icon.svg` (placeholder; production needs PNG sizes per `frontend/public/icons/README.md`).
 - `frontend/next.config.js` — rewrites `/api/*`, `/media/*`, `/socket.io/*` to `BACKEND_URL` so cookies stay first-party. **Two** `/socket.io/` rewrites: a literal `/socket.io/` (Next 14 collapses the trailing slash on `:path*` matching empty, breaking the polling handshake) plus `/socket.io/:path+`. `skipTrailingSlashRedirect: true` is load-bearing — don't toggle.
 
 ## Conventions (load-bearing)
@@ -182,6 +225,10 @@ Middleware in `src/middleware/`. Login lockout in `src/auth/lockout.js`. Audit l
 - **Inbox filter:** drop `@lid` and `@bot` JIDs at every ingest point (`chats.upsert`, `messaging-history.set`, `_normalize`, `_applySavedContacts`). LID → name mappings still land in `contacts` for in-group display.
 - **Locks are advisory:** never block a send because the lock is held by another user. Record the override in `agent_activity` and proceed.
 - **Notifications:** backend always emits `new_notification`; the frontend `NotificationProvider` is the only place that consults user prefs. Don't add server-side gating — it breaks the "all my devices chime consistently" UX.
+- **Web Push gate lives once:** the only divergence between socket alert and push is **active-chat suppression** in `presence-bridge.isUserActivelyViewing`. Don't re-implement mute / quiet-hours / `!fromMe` in `push.js` — they're already enforced upstream in `shouldNotify`.
+- **Claim vs lock:** the support-CRM `claim` is persistent ownership; the collab `lock` is transient (90s TTL, refreshed by typing/viewing). They live in different tables and serve different purposes — don't conflate. A user can hold a claim on a chat another agent is currently typing in.
+- **Presence-bridge for service modules:** background modules that need `io` / `userSockets` import from `src/realtime/presence-bridge.js`, not `server.js`. Adding a `require("../../server")` from a service creates a circular import that crashes boot.
+- **Tag colors are CHECK-constrained:** the set is `gray|red|orange|yellow|green|blue|purple|pink` (in `support-routes.js`). Extending it means updating the constant **and** the DB CHECK constraint, or the bulk-tag insert will throw.
 
 ## Observability log keys
 
@@ -227,7 +274,7 @@ pwsh scripts\verify-24x7.ps1 -SessionId <id> -BackendLog backend.log
 
 Walks: snapshot DB → prompt to close browser → prompt to send N msgs from another phone → re-snapshot → assert delta > 0, ts advanced, zero duplicates, optional log correlation. Read-only against the running DB. Safe to repeat.
 
-`scripts/dlq-recovery-test.mjs` exercises the DB-down → DLQ → recover → replay path. `scripts/verify-production.sh` is the staging/prod smoke harness.
+`scripts/dlq-recovery-test.mjs` exercises the DB-down → DLQ → recover → replay path. `scripts/verify-production.sh` is the staging/prod smoke harness. `scripts/verify-push.ps1` walks the VAPID-key → subscribe → fan-out → receive path for the Web Push surface.
 
 ### Notification verification
 
@@ -291,6 +338,8 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - `SOCKET_CORS_ORIGIN` — overrides `FRONTEND_ORIGIN` for socket.io CORS; comma-separated list allowed.
 - `BACKUP_DIR`, `BACKUP_RETENTION_DAYS` (14) — used by `scripts/backup.sh`.
 - `SKIP_DB=1` — in-memory chat-only dev mode; auth still needs Postgres; prod boot refuses.
+- `VAPID_PUBLIC`, `VAPID_PRIVATE`, `VAPID_SUBJECT` — Web Push keys. Generate once with `npx web-push generate-vapid-keys`. **Long-lived** — rotating invalidates every existing browser subscription (each agent re-enables push). Treat as `AUTH_PEPPER`-level secret. Prod boot refuses without all three; dev runs with push as a no-op.
+- `WA_LONG_DISCONNECT_MS` (900_000) — threshold the admin banner / `wa_alert` socket emit fires at.
 
 ## Gotchas
 
@@ -313,16 +362,30 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - `backend/src/whatsapp/collab-routes.js` + `collab.js` — locks, notes, agent activity
 - `backend/src/whatsapp/maintenance-routes.js` — `/api/whatsapp/{resync,recover}` for non-admin self-service
 - `backend/src/whatsapp/events.js` — `wa_connection_events` schema + recorder (`recordConnectionEvent`, `endOpenConnectionEvent`)
+- `backend/src/whatsapp/health-detector.js` — pure-read drift detector (`detectSessionHealth`, `detectAllSessionHealth`) used by admin health endpoints
+- `backend/src/whatsapp/support-routes.js` — Phase 2A support-CRM (claim/status/tags/bulk/mute)
+- `backend/src/whatsapp/canned-routes.js` — Phase 2B canned replies (per-user + org-shared)
+- `backend/src/whatsapp/profile-routes.js` — Phase 2B `customer_profiles` per-`(session,jid)` CRM record
+- `backend/src/whatsapp/export-routes.js` — Phase 3H streaming CSV transcript export
+- `backend/src/whatsapp/agent-sla.js` — Phase 2C nightly SLA aggregator (`computeAgentSlaDaily`, `getAgentSla`) → `agent_sla_daily`
+- `backend/src/routes/agent-performance.js` — `/api/admin/agent-performance` + on-demand `/recompute`
+- `backend/src/realtime/presence-bridge.js` — `bindRealtime` + `getOnlineUserIds` / `isUserOnline` / `getActiveChatsForUser` / `isUserActivelyViewing` (the seam between `server.js` and background services)
 - `backend/src/whatsapp/db.js` — `whatsapp_sessions`, `wa_sync_logs`, `contacts`
 - `backend/src/routes/system.js` — `/api/system/{health,realtime,stats}` admin observability
 - `backend/src/notifications/{db,routes}.js` — per-user notification preferences
+- `backend/src/notifications/push.js` + `push-routes.js` — Web Push (VAPID, `push_subscriptions`, `sendPushToUser`, 410/404 cleanup)
 - `backend/scripts/media-cleanup.js` — standalone uploads sweep; realpath-gates writes under `uploads/`, allow-lists extensions, nulls matching `messages.media_url` rows. Safe to cron next to live backend; no Baileys/Socket.IO/Express deps.
 - `backend/db.js` — `chats`, `messages`, helpers (`getAllChats`, `getMessages`, `getMessageRaw`, `markMediaDownloaded`, `safeText`, `purgeUnsupportedMessages`)
 - `backend/src/auth/config.js` — env validation, cookie name, prod gates
 - `frontend/lib/realtime.tsx` + `frontend/lib/company-session.tsx` + `frontend/lib/notification-context.tsx` — socket, session, notification contexts
+- `frontend/lib/push.ts` + `frontend/public/sw.js` + `frontend/public/manifest.webmanifest` — Web Push client + service worker + PWA manifest
+- `frontend/lib/hooks/{useChatLock,useTypingIndicator,useViewingByChat}.ts` — collab-lock heartbeat + typing-indicator fan-in + per-chat viewing-state hooks
 - `frontend/app/whatsapp/page.tsx` — `/whatsapp` route host for the inline `WhatsAppWidget`
 - `frontend/next.config.js` — backend proxy rewrites + security headers
 - `ecosystem.config.cjs` — PM2 prod runner
 - `scripts/backup.sh` — full snapshot (DB + AUTH_DIR + MEDIA_DIR + DLQ_DIR)
+- `scripts/verify-push.ps1` — Web Push smoke harness (subscribe → send → receive)
 - `docs/deploy.md`, `docs/backup-restore.md` — deployment + recovery runbooks
+- `docs/runbook.md` — one-page operator playbook (first-time setup, daily ops, incident triage, VAPID key handling)
+- `docs/PROJECT_OVERVIEW.md` — product/architecture writeup (companion to `project.md` + `README.md`); `docs/notification-testing.md` — manual notification acceptance pass
 - `IMPLEMENTATION_PLAN.md` — north star for current 002 branch work

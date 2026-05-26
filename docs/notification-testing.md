@@ -212,5 +212,107 @@ silent.
 | 5 PM2 restart | ☐ | |
 | 6 WhatsApp reconnect | ☐ | |
 | 7 Mute + quiet hours | ☐ | |
+| 8 Mobile push (closed browser) | ☐ | |
+| 9 Mobile push active-chat suppression | ☐ | |
+| 10 iOS installed-PWA push | ☐ | |
+
+---
+
+## Mobile push (Phase 1A) — additional acceptance pass
+
+Code under test:
+- Backend: `backend/src/notifications/push.js` + `push-routes.js`; push
+  fan-out inside `maybeEmitNotification`.
+- Frontend: `frontend/public/sw.js`, `frontend/lib/push.ts`,
+  Mobile Push section in `frontend/components/NotificationSettings.tsx`.
+
+### Pre-flight (one-time)
+
+1. Backend `.env`: set `VAPID_PUBLIC`, `VAPID_PRIVATE`, `VAPID_SUBJECT`.
+   - Generate once: `npx web-push generate-vapid-keys`.
+   - `VAPID_SUBJECT` is a `mailto:` or `https://` URL push services can
+     reach (e.g. `mailto:ops@your-domain.example`).
+2. `npm --prefix backend install` (picks up `web-push` dep).
+3. Restart backend. Expect `boot_push_schema_ready` in logs.
+4. Frontend served over **HTTPS** (or `localhost`) — service workers refuse
+   non-secure contexts. The Next dev server on `localhost:3000` is fine.
+
+### 8. Mobile push on a closed browser
+
+**Setup:**
+- Device A (mobile phone or laptop): sign in, open `/settings/notifications`,
+  scroll to **Mobile push** section, tap **Enable push on this device**.
+  Permission pill should flip to **Allowed**.
+- Tap **Send test push** — a notification should appear within a few seconds.
+- Device A: close the browser entirely (not just background — fully close
+  the app on iPhone; quit on desktop).
+- Device B (separate customer phone): send a WhatsApp message to the paired
+  company number.
+
+**Expect on Device A:**
+- [ ] Lock-screen / OS-tray push appears within 5 seconds.
+- [ ] Tapping the push opens (or focuses) `/whatsapp?chat=...` on the right chat.
+- [ ] Backend log: `[PUSH_SENT] {userId, chatId, sent: ≥1}`.
+- [ ] Browser DevTools (after reopening): `push_subscriptions` row's
+  `last_push_at` advanced.
+
+### 9. Active-chat suppression (push vs in-app)
+
+**Setup:**
+- Device A: keep the browser open AND keep chat X visible (don't switch tabs).
+- Device B: send to chat X.
+
+**Expect on Device A:**
+- [ ] In-app sound + popup as before.
+- [ ] **NO** lock-screen push (the backend skipped this user because their
+  socket reported active chat = X).
+- [ ] Backend log: `[PUSH_SKIPPED] {userId, chatId, reason: "active_chat"}`.
+
+**Then on Device A:**
+- Switch to a different chat OR background the browser.
+- Device B: send a NEW message to chat X.
+
+**Expect:**
+- [ ] Push lands (no longer suppressed).
+
+### 10. iOS installed-PWA push
+
+iOS Safari refuses Web Push subscriptions OUTSIDE the installed PWA context
+(Apple requirement, iOS 16.4+).
+
+**Setup:**
+- On iPhone Safari: load the portal, sign in.
+- Tap the **Share** icon → **Add to Home Screen** → confirm.
+- Open the new **4XBO** icon from the Home Screen (not Safari).
+- Sign in inside the installed app.
+- Open **Settings → Notifications**, tap **Enable push on this device**,
+  accept the iOS permission prompt.
+- Fully background the app.
+- Send a WhatsApp message from another phone.
+
+**Expect:**
+- [ ] Lock-screen push appears (looks identical to native WhatsApp).
+- [ ] Tapping the push opens the PWA on the right chat.
+
+If push fails to subscribe even inside the PWA, check `iOS Settings → Safari
+→ Advanced → Experimental WebKit Features → Notifications` is enabled, and
+that iOS version is ≥ 16.4.
+
+### Push log signals (greppable)
+
+| Key | Level | Meaning |
+|---|---|---|
+| `[PUSH_SENT]` | INFO | one or more subscriptions accepted the push |
+| `[PUSH_SKIPPED]` | DEBUG | gate fired — see `reason` (`active_chat`, `global_muted`, `chat_muted`, `quiet_hours`) |
+| `[PUSH_SEND_FAILED]` | WARN | push service returned 4xx/5xx; `fail_count` incremented |
+| `[PUSH_SUB_PURGED]` | INFO | endpoint dropped on 410/404 (browser revoked) or `fail_count >= 5` |
+| `push_subscribed` | INFO | new browser subscription registered |
+| `push_unsubscribed` | INFO | user revoked subscription on a device |
+
+### Verify-push automation
+
+Pair this manual pass with `pwsh scripts/verify-push.ps1` — that script
+asserts the DB-side invariants (subscription rows, last_push_at advancing,
+no stuck fail_count >= 5) so the human only owns the physical send step.
 
 Tester: ______________  Date: ____________  Build/commit: ____________

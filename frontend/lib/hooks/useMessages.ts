@@ -8,7 +8,18 @@ import {
 } from "@/lib/realtime";
 import type { Message } from "@/lib/types";
 
-type Update = { id: string; chatId: string; status: number };
+type Update = {
+  id: string;
+  chatId: string;
+  // Backend emits any subset of these on a single message-update event
+  // (delivery-status change, delete-for-everyone revoke, delete-for-me
+  // toggle). Each field is patched only when present so a delete event
+  // doesn't wipe a previously-set status, and a status event doesn't
+  // wipe a previously-set deleted flag.
+  status?: number;
+  deletedForEveryoneAt?: number | null;
+  deletedForUserIds?: number[];
+};
 
 // Stable order = (ts ASC, id ASC). The id tiebreak matters when multiple
 // users hit send within the same Baileys batch — without it, the same set
@@ -83,11 +94,29 @@ function mergeIncoming(cur: Message[], m: Message): Message[] {
 // until the next emit. Instead, union by id with server-row preference
 // (server is canonical for any row it knows about; current state keeps
 // optimistic local-* rows + post-snapshot echoes), then sort by (ts, id).
+//
+// Sender-field preservation: when the server returns a row with NULL
+// senderName/Role/Id but our local state already has them (set during
+// optimistic add, before the backend attribution backfill ran), keep the
+// local values. A REST refetch must never visually erase an attribution
+// the client knows about — the only durable source of truth is the DB,
+// but during the few-second window where the backend is healing a NULL
+// row, we should not regress the bubble label.
 function mergeBatch(cur: Message[], serverRows: Message[]): Message[] {
   const byId = new Map<string, Message>();
-  for (const m of serverRows) byId.set(m.id, m);
-  for (const m of cur) {
-    if (!byId.has(m.id)) byId.set(m.id, m);
+  for (const m of cur) byId.set(m.id, m);
+  for (const s of serverRows) {
+    const local = byId.get(s.id);
+    if (!local) {
+      byId.set(s.id, s);
+      continue;
+    }
+    byId.set(s.id, {
+      ...s,
+      senderName: s.senderName ?? local.senderName,
+      senderRole: s.senderRole ?? local.senderRole,
+      senderId: s.senderId ?? local.senderId,
+    });
   }
   const out = Array.from(byId.values());
   out.sort(compareMessages);
@@ -249,7 +278,18 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
     (u) => {
       if (!u || u.chatId !== chatIdRef.current) return;
       setMessages((cur) =>
-        cur.map((m) => (m.id === u.id ? { ...m, status: u.status } : m))
+        cur.map((m) => {
+          if (m.id !== u.id) return m;
+          const patched: Message = { ...m };
+          if (u.status !== undefined) patched.status = u.status;
+          if (u.deletedForEveryoneAt !== undefined) {
+            patched.deletedForEveryoneAt = u.deletedForEveryoneAt;
+          }
+          if (u.deletedForUserIds !== undefined) {
+            patched.deletedForUserIds = u.deletedForUserIds;
+          }
+          return patched;
+        })
       );
     },
     []

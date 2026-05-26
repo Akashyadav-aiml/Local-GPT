@@ -28,12 +28,42 @@ import {
   FileText,
   Search,
   Users,
+  StickyNote,
+  Trash2,
+  Activity as ActivityIcon,
+  Lock,
+  Unlock,
+  MessageSquare,
+  Eye,
 } from "lucide-react";
 
-import { getJSON, putJSON, mediaUrl } from "@/lib/api";
+import { getJSON, postJSON, putJSON, mediaUrl } from "@/lib/api";
 import { useSocketEvent } from "@/lib/realtime";
 import { senderDisplayLabel, chatInitials } from "@/lib/sender";
+import { useAuth } from "./AuthGate";
 import Avatar from "./Avatar";
+
+type InternalNote = {
+  id: number;
+  chatId: string;
+  userId: number;
+  userName: string | null;
+  body: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
+type ActivityRow = {
+  id: number;
+  sessionId: string;
+  chatId: string | null;
+  userId: number;
+  userName: string | null;
+  role: string | null;
+  kind: string;
+  payload: any;
+  createdAt: number;
+};
 
 type ContactMeta = {
   jid: string;
@@ -262,6 +292,13 @@ export default function ContactInfoPanel({
         info.contact.pushName
       ).phone
     : null;
+  // Groups are collaborative chats, not customer tickets — the whole
+  // support workflow (claim/status/mute/notes/activity) is hidden for them.
+  // JID suffix is the sync source of truth so we don't flash the workflow
+  // on first paint before `info` resolves; `info.isGroup` is the
+  // backend-authoritative confirmation once it's in.
+  const isGroup =
+    info?.isGroup ?? (chatId ? chatId.endsWith("@g.us") : false);
   return (
     <AnimatePresence>
       {open && chatId && (
@@ -528,6 +565,21 @@ export default function ContactInfoPanel({
                 )}
               </section>
 
+              {/* ---- 3.3 Support workflow (Phase 2A) ---- */}
+              {!isGroup && <SupportWorkflow chatId={chatId} />}
+
+              {/* ---- 3.4 Customer profile (Phase 2B) ---- */}
+              {!info?.isGroup && <CustomerProfileSection chatId={chatId} />}
+
+              {/* ---- 3.5 Per-chat mute (Phase 1D.6) ---- */}
+              {!isGroup && <PerChatMute chatId={chatId} />}
+
+              {/* ---- 4. Internal notes ---- */}
+              {!isGroup && <CollabNotes chatId={chatId} />}
+
+              {/* ---- 5. Activity feed ---- */}
+              {!isGroup && <CollabActivity chatId={chatId} />}
+
               {loading && (
                 <div className="px-4 py-2 text-[12px] text-wa-text-muted">
                   Loading…
@@ -539,6 +591,918 @@ export default function ContactInfoPanel({
       )}
     </AnimatePresence>
   );
+}
+
+// ---------- Internal notes ----------
+// Operator+admin notes attached to a chat, visible to other agents only —
+// never sent to WhatsApp. Live-updated via NOTE_ADDED / NOTE_DELETED socket
+// events broadcast by collab-routes.js. Backend stack: requireAuth +
+// requireRole("admin","operator") + requireCsrf.
+
+function CollabNotes({ chatId }: { chatId: string | null }) {
+  const { user } = useAuth();
+  const [notes, setNotes] = useState<InternalNote[]>([]);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const canWrite = user?.role === "admin" || user?.role === "operator";
+
+  // Load on chat change.
+  useEffect(() => {
+    setNotes([]);
+    if (!chatId) return;
+    let alive = true;
+    getJSON<InternalNote[]>(
+      `/api/wa/company/collab/notes/${encodeURIComponent(chatId)}`
+    )
+      .then((rows) => {
+        if (alive) setNotes(rows);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [chatId]);
+
+  useSocketEvent<InternalNote>("NOTE_ADDED", (n) => {
+    if (!n || n.chatId !== chatId) return;
+    setNotes((cur) => (cur.some((x) => x.id === n.id) ? cur : [n, ...cur]));
+  });
+  useSocketEvent<{ chatId: string; noteId: number }>("NOTE_DELETED", (p) => {
+    if (!p || p.chatId !== chatId) return;
+    setNotes((cur) => cur.filter((n) => n.id !== p.noteId));
+  });
+
+  async function submit() {
+    if (!chatId || !draft.trim() || busy) return;
+    setBusy(true);
+    try {
+      const created = await postJSON<InternalNote>(
+        `/api/wa/company/collab/notes/${encodeURIComponent(chatId)}`,
+        { body: draft.trim() }
+      );
+      // Optimistic insert — the NOTE_ADDED socket echo dedup is already
+      // guarded by id check.
+      setNotes((cur) =>
+        cur.some((x) => x.id === created.id) ? cur : [created, ...cur]
+      );
+      setDraft("");
+    } catch {
+      // swallow; the user can retry
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove(id: number) {
+    if (!chatId) return;
+    try {
+      await fetch(
+        `/api/wa/company/collab/notes/${encodeURIComponent(chatId)}/${id}`,
+        {
+          method: "DELETE",
+          credentials: "include",
+          headers: {
+            "X-CSRF-Token":
+              (typeof document !== "undefined" &&
+                document.cookie
+                  .split("; ")
+                  .find((c) => c.startsWith("portal_csrf="))
+                  ?.slice(12)) ||
+              "",
+          },
+        }
+      );
+      setNotes((cur) => cur.filter((n) => n.id !== id));
+    } catch {}
+  }
+
+  return (
+    <section className="px-4 py-4 border-b border-wa-divider">
+      <div className="flex items-center gap-2 mb-2">
+        <StickyNote size={14} className="text-text-accent" />
+        <div className="text-[13px] font-semibold text-wa-text">
+          Internal notes
+        </div>
+        <span className="text-[11px] text-wa-text-muted ml-auto">
+          {notes.length} {notes.length === 1 ? "note" : "notes"}
+        </span>
+      </div>
+      {canWrite && (
+        <div className="flex gap-2 mb-3">
+          <textarea
+            value={draft}
+            onChange={(e) => setDraft(e.target.value.slice(0, 4000))}
+            rows={2}
+            placeholder="Leave a note for the next agent…"
+            className="flex-1 text-[13px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 resize-y outline-none focus:border-text-accent"
+          />
+          <button
+            type="button"
+            disabled={busy || !draft.trim()}
+            onClick={submit}
+            className="self-start text-xs px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
+          >
+            Save
+          </button>
+        </div>
+      )}
+      {notes.length === 0 ? (
+        <div className="text-[12px] text-wa-text-muted py-2">
+          No notes yet. Notes are visible to the support team only — never
+          sent to WhatsApp.
+        </div>
+      ) : (
+        <ul className="space-y-2">
+          {notes.map((n) => {
+            const mine = user?.id === n.userId;
+            const canDelete = mine || user?.role === "admin";
+            return (
+              <li
+                key={n.id}
+                className="rounded-md bg-bg-base border border-border-subtle px-3 py-2"
+              >
+                <div className="flex items-baseline justify-between gap-2 mb-1">
+                  <span className="text-[12px] font-semibold text-text-primary">
+                    {n.userName || `User ${n.userId}`}
+                  </span>
+                  <span className="text-[11px] text-wa-text-muted shrink-0">
+                    {fmtRelativeShort(n.createdAt)}
+                  </span>
+                </div>
+                <div className="text-[13px] text-text-primary whitespace-pre-wrap break-words">
+                  {n.body}
+                </div>
+                {canDelete && (
+                  <button
+                    type="button"
+                    onClick={() => remove(n.id)}
+                    title="Delete note"
+                    className="mt-1 text-[11px] text-wa-text-muted hover:text-status-error inline-flex items-center gap-1"
+                  >
+                    <Trash2 size={11} /> delete
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+// ---------- Activity feed (chat-scoped) ----------
+// Chronological collab activity for the chat (lock acquired/released, notes
+// added/deleted, message sent, lock overrides). Backed by
+// /api/wa/company/collab/activity/:chatId. Live appended via the existing
+// LOCK_ACQUIRED / LOCK_RELEASED / NOTE_ADDED socket events; message sends
+// fall out of the same activity_log on next refresh (every 30s).
+
+function CollabActivity({ chatId }: { chatId: string | null }) {
+  const [rows, setRows] = useState<ActivityRow[]>([]);
+  const [expanded, setExpanded] = useState(false);
+
+  const reload = useCallback(() => {
+    if (!chatId) return;
+    getJSON<ActivityRow[]>(
+      `/api/wa/company/collab/activity/${encodeURIComponent(chatId)}?limit=30`
+    )
+      .then(setRows)
+      .catch(() => {});
+  }, [chatId]);
+
+  useEffect(() => {
+    setRows([]);
+    reload();
+  }, [reload]);
+
+  // Refresh every 30s while panel open. Cheap (30 row query, indexed).
+  useEffect(() => {
+    if (!chatId) return;
+    const t = setInterval(reload, 30_000);
+    return () => clearInterval(t);
+  }, [chatId, reload]);
+
+  // Trigger a refresh on any collab socket event for this chat — gives an
+  // instant update without waiting for the 30s tick.
+  useSocketEvent<any>("LOCK_ACQUIRED", (p) => {
+    if (p?.chatId === chatId) reload();
+  });
+  useSocketEvent<any>("LOCK_RELEASED", (p) => {
+    if (p?.chatId === chatId) reload();
+  });
+  useSocketEvent<any>("NOTE_ADDED", (p) => {
+    if (p?.chatId === chatId) reload();
+  });
+  useSocketEvent<any>("NOTE_DELETED", (p) => {
+    if (p?.chatId === chatId) reload();
+  });
+
+  const shown = expanded ? rows : rows.slice(0, 8);
+
+  return (
+    <section className="px-4 py-4 border-b border-wa-divider">
+      <div className="flex items-center gap-2 mb-2">
+        <ActivityIcon size={14} className="text-text-accent" />
+        <div className="text-[13px] font-semibold text-wa-text">Activity</div>
+        <span className="text-[11px] text-wa-text-muted ml-auto">
+          {rows.length} {rows.length === 1 ? "event" : "events"}
+        </span>
+      </div>
+      {rows.length === 0 ? (
+        <div className="text-[12px] text-wa-text-muted py-2">
+          No agent activity recorded yet.
+        </div>
+      ) : (
+        <ul className="space-y-2">
+          {shown.map((r) => (
+            <li
+              key={r.id}
+              className="flex items-start gap-2 text-[12.5px] text-text-primary"
+            >
+              <ActivityKindIcon kind={r.kind} />
+              <div className="flex-1 min-w-0">
+                <div>
+                  <span className="font-semibold">
+                    {r.userName || `User ${r.userId}`}
+                  </span>{" "}
+                  <span className="text-wa-text-muted">
+                    {humanizeActivityKind(r.kind)}
+                  </span>
+                </div>
+                <div className="text-[11px] text-wa-text-muted">
+                  {fmtRelativeShort(r.createdAt)}
+                </div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {rows.length > 8 && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="mt-2 text-[12px] text-text-accent hover:underline font-medium"
+        >
+          {expanded ? "Show less" : `Show all ${rows.length}`}
+        </button>
+      )}
+    </section>
+  );
+}
+
+function ActivityKindIcon({ kind }: { kind: string }) {
+  const cls = "shrink-0 mt-0.5 text-text-accent";
+  if (kind === "lock_acquired") return <Lock size={12} className={cls} />;
+  if (kind === "lock_released") return <Unlock size={12} className={cls} />;
+  if (kind === "lock_override_send")
+    return <Lock size={12} className={cls + " text-status-warning"} />;
+  if (kind === "note_added" || kind === "note_deleted")
+    return <StickyNote size={12} className={cls} />;
+  if (kind === "agent_viewing" || kind === "presence_active_chat")
+    return <Eye size={12} className={cls} />;
+  return <MessageSquare size={12} className={cls} />;
+}
+
+function humanizeActivityKind(kind: string): string {
+  switch (kind) {
+    case "lock_acquired":
+      return "started handling this chat";
+    case "lock_released":
+      return "released the chat";
+    case "lock_override_send":
+      return "replied while another agent held the chat";
+    case "note_added":
+      return "added an internal note";
+    case "note_deleted":
+      return "deleted an internal note";
+    case "message.text.sent":
+      return "sent a text reply";
+    case "message.media.sent":
+      return "sent a media reply";
+    case "agent_viewing":
+      return "viewed the chat";
+    default:
+      return kind.replace(/[._]/g, " ");
+  }
+}
+
+// ---------- Support workflow (Phase 2A) ----------
+// Status (open / in_progress / resolved / closed), claim/release, tag
+// apply. Mutations call /api/wa/company/support/* which fan out
+// chat:update so every connected client repaints in place.
+
+type Chat2A = {
+  id: string;
+  status?: string;
+  claimedByUserId?: number | null;
+  claimedByName?: string | null;
+  tags?: Array<{ id: number; name: string; color: string }>;
+};
+
+type SupportTagOption = { id: number; name: string; color: string };
+
+const SUPPORT_TAG_COLOR_MAP: Record<string, string> = {
+  gray: "bg-bg-elevated text-text-tertiary border-border-subtle",
+  red: "bg-status-error/15 text-status-error border-status-error/40",
+  orange: "bg-status-warning/15 text-status-warning border-status-warning/40",
+  yellow: "bg-yellow-500/15 text-yellow-500 border-yellow-500/40",
+  green: "bg-status-online/15 text-status-online border-status-online/40",
+  blue: "bg-text-accent/15 text-text-accent border-text-accent/40",
+  purple: "bg-purple-500/15 text-purple-500 border-purple-500/40",
+  pink: "bg-pink-500/15 text-pink-500 border-pink-500/40",
+};
+
+function SupportWorkflow({ chatId }: { chatId: string | null }) {
+  const { user } = useAuth();
+  const [chat, setChat] = useState<Chat2A | null>(null);
+  const [tagOptions, setTagOptions] = useState<SupportTagOption[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const canAct = user?.role === "admin" || user?.role === "operator";
+
+  const reload = useCallback(() => {
+    if (!chatId) return;
+    // The full chat row carries status/claim/tags via getChatById's join.
+    // Reuse /api/wa/company/chats (cheap) and find ours rather than
+    // calling getChatById per chat (no public route for that today).
+    getJSON<Chat2A[]>("/api/wa/company/chats")
+      .then((rows) => {
+        setChat(rows.find((c) => c.id === chatId) || null);
+      })
+      .catch(() => setChat(null));
+  }, [chatId]);
+
+  useEffect(() => {
+    setChat(null);
+    reload();
+    getJSON<SupportTagOption[]>("/api/wa/company/support/tags")
+      .then(setTagOptions)
+      .catch(() => setTagOptions([]));
+  }, [reload, chatId]);
+
+  // Live update when chat:update fires for this chat.
+  useSocketEvent<Chat2A>("chat:update", (c) => {
+    if (c && c.id === chatId) setChat((cur) => ({ ...(cur || {}), ...c }));
+  });
+
+  async function setStatus(status: string) {
+    if (!chatId) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await fetch(
+        `/api/wa/company/support/chats/${encodeURIComponent(chatId)}/status`,
+        {
+          method: "PATCH",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token":
+              (typeof document !== "undefined" &&
+                document.cookie
+                  .split("; ")
+                  .find((c) => c.startsWith("portal_csrf="))
+                  ?.slice(12)) ||
+              "",
+          },
+          body: JSON.stringify({ status }),
+        }
+      );
+      reload();
+    } catch (e: any) {
+      setErr(e?.message || "failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleClaim() {
+    if (!chatId) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const mine = chat?.claimedByUserId === user?.id;
+      const csrf =
+        (typeof document !== "undefined" &&
+          document.cookie
+            .split("; ")
+            .find((c) => c.startsWith("portal_csrf="))
+            ?.slice(12)) ||
+        "";
+      if (mine) {
+        await fetch(
+          `/api/wa/company/support/chats/${encodeURIComponent(chatId)}/claim`,
+          { method: "DELETE", credentials: "include", headers: { "X-CSRF-Token": csrf } }
+        );
+      } else {
+        await fetch(
+          `/api/wa/company/support/chats/${encodeURIComponent(chatId)}/claim`,
+          { method: "POST", credentials: "include", headers: { "X-CSRF-Token": csrf, "Content-Type": "application/json" }, body: "{}" }
+        );
+      }
+      reload();
+    } catch (e: any) {
+      setErr(e?.message || "failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleTag(tagId: number, applied: boolean) {
+    if (!chatId) return;
+    setBusy(true);
+    try {
+      const csrf =
+        (typeof document !== "undefined" &&
+          document.cookie
+            .split("; ")
+            .find((c) => c.startsWith("portal_csrf="))
+            ?.slice(12)) ||
+        "";
+      await fetch(
+        `/api/wa/company/support/chats/${encodeURIComponent(chatId)}/tags/${tagId}`,
+        {
+          method: applied ? "DELETE" : "POST",
+          credentials: "include",
+          headers: { "X-CSRF-Token": csrf, "Content-Type": "application/json" },
+          body: "{}",
+        }
+      );
+      reload();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!canAct) return null;
+
+  const status = (chat?.status || "open") as
+    | "open"
+    | "in_progress"
+    | "resolved"
+    | "closed";
+  const claimed = !!chat?.claimedByUserId;
+  const mine = chat?.claimedByUserId === user?.id;
+  const appliedTagIds = new Set((chat?.tags || []).map((t) => t.id));
+
+  return (
+    <section className="px-4 py-3 border-b border-wa-divider">
+      <div className="flex items-center gap-2 mb-2">
+        <ActivityIcon size={14} className="text-text-accent" />
+        <div className="text-[13px] font-semibold text-wa-text">
+          Support workflow
+        </div>
+      </div>
+      {/* Claim row */}
+      <div className="mb-2">
+        <div className="text-[11.5px] text-wa-text-muted mb-1">
+          {claimed
+            ? mine
+              ? "You own this chat"
+              : `Owned by ${chat?.claimedByName || `User ${chat?.claimedByUserId}`}`
+            : "Unassigned"}
+        </div>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={toggleClaim}
+          className="text-xs px-2.5 py-1 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated disabled:opacity-50"
+        >
+          {mine ? "Release" : claimed ? "Take over" : "Claim"}
+        </button>
+      </div>
+      {/* Status row */}
+      <div className="mb-2">
+        <div className="text-[11.5px] text-wa-text-muted mb-1">Status</div>
+        <div className="flex gap-1.5 flex-wrap">
+          {(
+            ["open", "in_progress", "resolved", "closed"] as const
+          ).map((s) => (
+            <button
+              key={s}
+              type="button"
+              disabled={busy}
+              onClick={() => setStatus(s)}
+              className={clsxLite(
+                "text-xs px-2.5 py-1 rounded-md border font-medium",
+                status === s
+                  ? "bg-text-accent text-bg-base border-text-accent"
+                  : "border-border-subtle text-text-primary hover:bg-bg-elevated",
+                busy && "opacity-50"
+              )}
+            >
+              {s.replace("_", " ")}
+            </button>
+          ))}
+        </div>
+      </div>
+      {/* Tag row */}
+      {tagOptions.length > 0 && (
+        <div>
+          <div className="text-[11.5px] text-wa-text-muted mb-1">Tags</div>
+          <div className="flex gap-1.5 flex-wrap">
+            {tagOptions.map((t) => {
+              const applied = appliedTagIds.has(t.id);
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => toggleTag(t.id, applied)}
+                  className={clsxLite(
+                    "text-xs px-2 py-0.5 rounded-full border font-medium",
+                    applied
+                      ? SUPPORT_TAG_COLOR_MAP[t.color] || SUPPORT_TAG_COLOR_MAP.gray
+                      : "border-border-subtle text-text-tertiary hover:text-text-primary",
+                    busy && "opacity-50"
+                  )}
+                >
+                  {applied ? "✓ " : ""}
+                  {t.name}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {err && <div className="text-xs text-status-error mt-1">{err}</div>}
+    </section>
+  );
+}
+
+// ---------- Customer profile (Phase 2B) ----------
+// Per-(session,jid) CRM record. Backed by /api/wa/company/profiles/:jid.
+// Distinct from `contacts` (WhatsApp-supplied) — this is editable agent
+// notes about the customer (company, email, free-form custom fields).
+
+type CustomerProfile = {
+  jid?: string;
+  displayName?: string | null;
+  company?: string | null;
+  email?: string | null;
+  customFields?: Record<string, string>;
+  firstSeenAt?: number | null;
+  updatedAt?: number | null;
+};
+
+function CustomerProfileSection({ chatId }: { chatId: string | null }) {
+  const { user } = useAuth();
+  const [profile, setProfile] = useState<CustomerProfile | null>(null);
+  const [edit, setEdit] = useState(false);
+  const [draft, setDraft] = useState<CustomerProfile>({});
+  const [busy, setBusy] = useState(false);
+  const canWrite = user?.role === "admin" || user?.role === "operator";
+
+  useEffect(() => {
+    if (!chatId) return;
+    setEdit(false);
+    setProfile(null);
+    getJSON<CustomerProfile>(
+      `/api/wa/company/profiles/${encodeURIComponent(chatId)}`
+    )
+      .then((p) => {
+        setProfile(p || {});
+        setDraft(p || {});
+      })
+      .catch(() => {
+        setProfile({});
+        setDraft({});
+      });
+  }, [chatId]);
+
+  async function save() {
+    if (!chatId) return;
+    setBusy(true);
+    try {
+      const r = await putJSON<CustomerProfile>(
+        `/api/wa/company/profiles/${encodeURIComponent(chatId)}`,
+        {
+          displayName: draft.displayName || null,
+          company: draft.company || null,
+          email: draft.email || null,
+          customFields: draft.customFields || {},
+        }
+      );
+      setProfile(r);
+      setDraft(r);
+      setEdit(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const customFields = profile?.customFields || {};
+  const hasAny =
+    !!profile?.displayName ||
+    !!profile?.company ||
+    !!profile?.email ||
+    Object.keys(customFields).length > 0;
+
+  return (
+    <section className="px-4 py-4 border-b border-wa-divider">
+      <div className="flex items-center gap-2 mb-2">
+        <Users size={14} className="text-text-accent" />
+        <div className="text-[13px] font-semibold text-wa-text">
+          Customer profile
+        </div>
+        {canWrite && (
+          <button
+            type="button"
+            onClick={() => setEdit((v) => !v)}
+            className="ml-auto text-[11.5px] text-text-accent hover:underline font-medium"
+          >
+            {edit ? "Cancel" : hasAny ? "Edit" : "Add"}
+          </button>
+        )}
+      </div>
+      {edit ? (
+        <div className="space-y-2">
+          <input
+            value={draft.displayName || ""}
+            onChange={(e) => setDraft({ ...draft, displayName: e.target.value })}
+            placeholder="Display name (e.g. Rahul / ACME Co)"
+            className="w-full text-[13px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-2 py-1.5 outline-none focus:border-text-accent"
+          />
+          <input
+            value={draft.company || ""}
+            onChange={(e) => setDraft({ ...draft, company: e.target.value })}
+            placeholder="Company"
+            className="w-full text-[13px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-2 py-1.5 outline-none focus:border-text-accent"
+          />
+          <input
+            value={draft.email || ""}
+            onChange={(e) => setDraft({ ...draft, email: e.target.value })}
+            placeholder="Email"
+            className="w-full text-[13px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-2 py-1.5 outline-none focus:border-text-accent"
+          />
+          <button
+            type="button"
+            disabled={busy}
+            onClick={save}
+            className="text-xs px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
+          >
+            {busy ? "Saving…" : "Save"}
+          </button>
+        </div>
+      ) : hasAny ? (
+        <dl className="text-[12.5px] grid grid-cols-[80px_1fr] gap-y-1 text-text-primary">
+          {profile?.displayName && (
+            <>
+              <dt className="text-text-tertiary">Name</dt>
+              <dd className="truncate">{profile.displayName}</dd>
+            </>
+          )}
+          {profile?.company && (
+            <>
+              <dt className="text-text-tertiary">Company</dt>
+              <dd className="truncate">{profile.company}</dd>
+            </>
+          )}
+          {profile?.email && (
+            <>
+              <dt className="text-text-tertiary">Email</dt>
+              <dd className="truncate">{profile.email}</dd>
+            </>
+          )}
+          {profile?.firstSeenAt && (
+            <>
+              <dt className="text-text-tertiary">First seen</dt>
+              <dd className="truncate">
+                {new Date(profile.firstSeenAt).toLocaleDateString()}
+              </dd>
+            </>
+          )}
+        </dl>
+      ) : (
+        <div className="text-[12px] text-wa-text-muted">
+          No profile yet. Click {canWrite ? "Add" : "—"} to record details
+          that survive WhatsApp resets.
+        </div>
+      )}
+    </section>
+  );
+}
+
+// ---------- Per-chat mute ----------
+// Server-side suppression of mobile push for this chat for THIS user. The
+// in-app sound still fires unless the global notification_settings flip
+// it off — chat-level mute is meant as a "stop waking me on the lock
+// screen for this customer" knob, not a full silence.
+
+function PerChatMute({ chatId }: { chatId: string | null }) {
+  const [prefs, setPrefs] = useState<{
+    mutedUntil: number | null;
+    pinnedAt: number | null;
+    archivedAt: number | null;
+  } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const reload = useCallback(() => {
+    if (!chatId) return;
+    getJSON<{
+      mutedUntil: number | null;
+      pinnedAt: number | null;
+      archivedAt: number | null;
+    }>(`/api/wa/company/chats/${encodeURIComponent(chatId)}/prefs`)
+      .then((p) => setPrefs(p))
+      .catch(() => setPrefs(null));
+  }, [chatId]);
+
+  useEffect(() => {
+    setPrefs(null);
+    reload();
+  }, [reload]);
+
+  const muted =
+    !!prefs?.mutedUntil && Date.now() < (prefs.mutedUntil || 0);
+  const pinned = !!prefs?.pinnedAt;
+  const archived = !!prefs?.archivedAt;
+
+  async function patchPrefs(patch: Record<string, number | null>) {
+    if (!chatId) return;
+    setBusy(true);
+    try {
+      const next = await putJSON<{
+        mutedUntil: number | null;
+        pinnedAt: number | null;
+        archivedAt: number | null;
+      }>(`/api/wa/company/chats/${encodeURIComponent(chatId)}/prefs`, patch);
+      setPrefs(next);
+    } finally {
+      setBusy(false);
+    }
+  }
+  function setMute(ms: number | null) {
+    return patchPrefs({ mutedUntil: ms == null ? null : Date.now() + ms });
+  }
+
+  return (
+    <section className="px-4 py-3 border-b border-wa-divider">
+      <div className="flex items-center gap-2 mb-1.5">
+        <Eye size={14} className="text-text-accent" />
+        <div className="text-[13px] font-semibold text-wa-text">
+          This chat (just for me)
+        </div>
+      </div>
+      <div className="flex gap-1.5 mb-2">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() =>
+            patchPrefs({ pinnedAt: pinned ? null : Date.now() })
+          }
+          className={clsxLite(
+            "text-xs px-2.5 py-1 rounded-md border font-medium",
+            pinned
+              ? "bg-text-accent text-bg-base border-text-accent"
+              : "border-border-subtle text-text-primary hover:bg-bg-elevated",
+            busy && "opacity-50"
+          )}
+        >
+          {pinned ? "Unpin" : "Pin"}
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() =>
+            patchPrefs({ archivedAt: archived ? null : Date.now() })
+          }
+          className={clsxLite(
+            "text-xs px-2.5 py-1 rounded-md border font-medium",
+            archived
+              ? "bg-text-tertiary text-bg-base border-text-tertiary"
+              : "border-border-subtle text-text-primary hover:bg-bg-elevated",
+            busy && "opacity-50"
+          )}
+        >
+          {archived ? "Unarchive" : "Archive"}
+        </button>
+        {chatId && <ExportChatButton chatId={chatId} />}
+      </div>
+      <div className="text-[11.5px] text-wa-text-muted mb-2">
+        {muted
+          ? `Muted until ${new Date(prefs!.mutedUntil!).toLocaleString()}. Lock-screen push from this chat is silent. In-app sound still respects your global preferences.`
+          : "When muted, no push notifications fire for this chat on any of your devices. In-app sound (when the tab is open) is unaffected."}
+      </div>
+      {muted ? (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => setMute(null)}
+          className="text-xs px-3 py-1.5 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated disabled:opacity-50"
+        >
+          Unmute
+        </button>
+      ) : (
+        <div className="flex flex-wrap gap-1.5">
+          {[
+            { label: "1 hour", ms: 60 * 60_000 },
+            { label: "8 hours", ms: 8 * 60 * 60_000 },
+            { label: "1 week", ms: 7 * 24 * 60 * 60_000 },
+            { label: "Always", ms: 100 * 365 * 24 * 60 * 60_000 },
+          ].map((opt) => (
+            <button
+              key={opt.label}
+              type="button"
+              disabled={busy}
+              onClick={() => setMute(opt.ms)}
+              className="text-xs px-2.5 py-1 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated disabled:opacity-50"
+            >
+              Mute {opt.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function clsxLite(...args: Array<string | false | null | undefined>) {
+  return args.filter(Boolean).join(" ");
+}
+
+// Phase 3H — POST /api/wa/company/export/chat/:chatId returns a CSV
+// transcript. We POST via a hidden form so the browser handles the file
+// download natively (no JS blob shuffle needed). CSRF token is on the
+// form too because the export endpoint is CSRF-protected like other writes.
+function ExportChatButton({ chatId }: { chatId: string }) {
+  const formRef = useRef<HTMLFormElement>(null);
+  return (
+    <form
+      ref={formRef}
+      method="POST"
+      action={`/api/wa/company/export/chat/${encodeURIComponent(chatId)}`}
+      target="_blank"
+      className="inline"
+    >
+      <input
+        type="hidden"
+        name="_csrf"
+        value={
+          (typeof document !== "undefined" &&
+            document.cookie
+              .split("; ")
+              .find((c) => c.startsWith("portal_csrf="))
+              ?.slice(12)) ||
+          ""
+        }
+      />
+      {/* Header-name fallback for backends that only read CSRF from the
+          X-CSRF-Token header — the form submission cannot set a custom
+          header, so we use fetch+blob below as the actual download path. */}
+      <button
+        type="button"
+        onClick={async () => {
+          try {
+            const csrf =
+              (typeof document !== "undefined" &&
+                document.cookie
+                  .split("; ")
+                  .find((c) => c.startsWith("portal_csrf="))
+                  ?.slice(12)) ||
+              "";
+            const r = await fetch(
+              `/api/wa/company/export/chat/${encodeURIComponent(chatId)}`,
+              {
+                method: "POST",
+                credentials: "include",
+                headers: { "X-CSRF-Token": csrf },
+              }
+            );
+            if (!r.ok) throw new Error(`export failed (${r.status})`);
+            const blob = await r.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `chat-${chatId.replace(/[^A-Za-z0-9._-]/g, "_")}-${Date.now()}.csv`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+          } catch (e: any) {
+            alert(e?.message || "export failed");
+          }
+        }}
+        className="text-xs px-2.5 py-1 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated"
+        title="Download chat as CSV"
+      >
+        Export CSV
+      </button>
+    </form>
+  );
+}
+
+function fmtRelativeShort(ts: number): string {
+  const ms = Date.now() - ts;
+  if (ms < 60_000) return "just now";
+  const m = Math.floor(ms / 60_000);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 7) return `${d}d ago`;
+  return new Date(ts).toLocaleDateString();
 }
 
 /**

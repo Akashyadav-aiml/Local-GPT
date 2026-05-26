@@ -1,9 +1,10 @@
 "use client";
 import clsx from "clsx";
-import { Check, CheckCheck, Clock } from "lucide-react";
-import type { Chat } from "@/lib/types";
+import { Check, CheckCheck, Clock, Eye, Lock, CircleDot } from "lucide-react";
+import type { Chat, ChatStatus } from "@/lib/types";
 import { formatMessageTime } from "@/lib/datetime";
 import { prettyChatName, chatInitials } from "@/lib/sender";
+import { useViewingByChat } from "@/lib/hooks/useViewingByChat";
 import Avatar from "./Avatar";
 
 function PreviewTick({ status }: { status?: number }) {
@@ -17,29 +18,18 @@ function PreviewTick({ status }: { status?: number }) {
 function prettyName(name: string) {
   if (!name) return "";
   if (!name.includes("@")) return name;
-  // Anything with an @ slipped past the backend display_name COALESCE —
-  // route through the shared sanitizer so we don't leak raw group IDs
-  // (e.g. 120363*@g.us) or unknown JIDs to the chat-list row.
   return prettyChatName(name);
 }
 
 function initials(name: string) {
-  // Delegate to the shared helper so the chat-list, chat-header, and
-  // any future avatar fallback agree on the rule. `prettyName` first
-  // strips a long JID down to a readable label; `chatInitials` then
-  // picks 2 chars (initials for names, last 2 digits for phones).
   return chatInitials(prettyName(name));
 }
 
 function formatTime(ts: number) {
-  // Legacy rows stored seconds; new rows store ms. Normalize to ms.
   const ms = ts * (ts < 1e12 ? 1000 : 1);
   const d = new Date(ms);
   const now = new Date();
-  if (d.toDateString() === now.toDateString()) {
-    // Same-day → 12-hour "9:21 AM" via shared helper.
-    return formatMessageTime(ms);
-  }
+  if (d.toDateString() === now.toDateString()) return formatMessageTime(ms);
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
   if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
@@ -48,15 +38,41 @@ function formatTime(ts: number) {
   return d.toLocaleDateString([], { day: "2-digit", month: "2-digit", year: "2-digit" });
 }
 
+// Tailwind palette mirrors backend support-routes.js TAG_COLORS.
+const TAG_COLOR_MAP: Record<string, string> = {
+  gray: "bg-bg-elevated text-text-tertiary border-border-subtle",
+  red: "bg-status-error/15 text-status-error border-status-error/40",
+  orange: "bg-status-warning/15 text-status-warning border-status-warning/40",
+  yellow: "bg-yellow-500/15 text-yellow-500 border-yellow-500/40",
+  green: "bg-status-online/15 text-status-online border-status-online/40",
+  blue: "bg-text-accent/15 text-text-accent border-text-accent/40",
+  purple: "bg-purple-500/15 text-purple-500 border-purple-500/40",
+  pink: "bg-pink-500/15 text-pink-500 border-pink-500/40",
+};
+
+const STATUS_DOT: Record<ChatStatus, string> = {
+  open: "bg-text-accent",
+  in_progress: "bg-status-warning",
+  resolved: "bg-status-online",
+  closed: "bg-text-tertiary",
+};
+
 export default function ChatList({
   chats,
   activeId,
   onSelect,
+  selectMode = false,
+  selectedIds,
+  onToggleSelect,
 }: {
   chats: Chat[];
   activeId: string | null;
   onSelect: (id: string) => void;
+  selectMode?: boolean;
+  selectedIds?: Set<string>;
+  onToggleSelect?: (id: string) => void;
 }) {
+  const { viewersFor } = useViewingByChat();
   return (
     <div className="flex-1 overflow-y-auto bg-wa-panel">
       {chats.length === 0 && (
@@ -65,21 +81,36 @@ export default function ChatList({
       <ul role="list">
         {chats.map((c) => {
           const active = activeId === c.id;
+          const viewers = viewersFor(c.id);
+          const selected = !!selectedIds?.has(c.id);
+          const status = (c.status || "open") as ChatStatus;
           return (
             <li key={c.id}>
               <button
-                onClick={() => onSelect(c.id)}
+                onClick={() => {
+                  if (selectMode) onToggleSelect?.(c.id);
+                  else onSelect(c.id);
+                }}
                 className={clsx(
-                  // min-h-[68px] gives the row a comfortable 44px+ tap
-                  // target including the avatar + meta line. py-2.5 stays
-                  // for desktop density; the min-h is the load-bearing
-                  // rule for touch.
                   "w-full text-left pl-4 pr-3 py-2.5 min-h-[68px] flex items-center gap-3 transition-colors active:bg-wa-hover",
                   "hover:bg-wa-hover",
-                  active ? "bg-wa-header" : "bg-transparent"
+                  active && !selectMode ? "bg-wa-header" : "bg-transparent",
+                  selectMode && selected && "bg-text-accent/10"
                 )}
                 aria-current={active ? "true" : undefined}
               >
+                {selectMode && (
+                  <span
+                    className={clsx(
+                      "w-5 h-5 rounded-full border-2 inline-flex items-center justify-center shrink-0 transition-colors",
+                      selected
+                        ? "bg-text-accent border-text-accent"
+                        : "border-border-subtle"
+                    )}
+                  >
+                    {selected && <Check size={12} className="text-bg-base" />}
+                  </span>
+                )}
                 <Avatar
                   src={c.avatarUrl}
                   alt={c.name || c.id}
@@ -89,8 +120,19 @@ export default function ChatList({
                 />
                 <div className="flex-1 min-w-0 border-b border-wa-divider py-2 -my-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-[15px] truncate text-wa-text">
-                      {prettyName(c.name || c.id)}
+                    <span className="font-medium text-[15px] truncate text-wa-text flex items-center gap-1.5">
+                      {/* Status dot only when not "open" so we don't pollute
+                          every row's identity line. */}
+                      {status !== "open" && (
+                        <span
+                          className={clsx(
+                            "w-2 h-2 rounded-full shrink-0",
+                            STATUS_DOT[status]
+                          )}
+                          title={`Status: ${status.replace("_", " ")}`}
+                        />
+                      )}
+                      <span className="truncate">{prettyName(c.name || c.id)}</span>
                     </span>
                     {c.lastTs ? (
                       <span
@@ -108,12 +150,53 @@ export default function ChatList({
                       {c.lastFromMe && <PreviewTick status={c.lastStatus} />}
                       <span className="truncate">{c.lastMessage || ""}</span>
                     </div>
-                    {c.unread ? (
-                      <span className="ml-2 bg-status-online text-wa-text text-[11px] font-semibold rounded-full px-1.5 py-0.5 min-w-[20px] h-5 inline-flex items-center justify-center shrink-0">
-                        {c.unread > 99 ? "99+" : c.unread}
-                      </span>
-                    ) : null}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {viewers.length > 0 && (
+                        <span
+                          className="inline-flex items-center gap-0.5 text-[10.5px] text-text-accent font-medium"
+                          title={`Being viewed by ${viewers
+                            .map((v) => v.userName || `User ${v.userId}`)
+                            .join(", ")}`}
+                        >
+                          <Eye size={11} className="opacity-80" />
+                          {viewers.length}
+                        </span>
+                      )}
+                      {c.unread ? (
+                        <span className="ml-1 bg-status-online text-wa-text text-[11px] font-semibold rounded-full px-1.5 py-0.5 min-w-[20px] h-5 inline-flex items-center justify-center">
+                          {c.unread > 99 ? "99+" : c.unread}
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
+                  {/* Claim + tags row. Rendered only when present so default
+                      rows look identical to before. */}
+                  {(c.claimedByUserId || (c.tags && c.tags.length > 0)) && (
+                    <div className="mt-1 flex items-center gap-1 flex-wrap">
+                      {c.claimedByUserId && (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] px-1.5 py-0.5 rounded-full border border-status-warning/40 bg-status-warning/10 text-status-warning font-medium">
+                          <Lock size={9} />
+                          {c.claimedByName || `User ${c.claimedByUserId}`}
+                        </span>
+                      )}
+                      {c.tags?.slice(0, 2).map((t) => (
+                        <span
+                          key={t.id}
+                          className={clsx(
+                            "inline-flex items-center text-[10.5px] px-1.5 py-0.5 rounded-full border font-medium",
+                            TAG_COLOR_MAP[t.color] || TAG_COLOR_MAP.gray
+                          )}
+                        >
+                          {t.name}
+                        </span>
+                      ))}
+                      {(c.tags?.length || 0) > 2 && (
+                        <span className="text-[10.5px] text-wa-text-muted">
+                          +{(c.tags?.length || 0) - 2}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </button>
             </li>
@@ -123,3 +206,5 @@ export default function ChatList({
     </div>
   );
 }
+
+export { TAG_COLOR_MAP, STATUS_DOT };
