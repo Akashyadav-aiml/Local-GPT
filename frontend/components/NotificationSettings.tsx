@@ -21,6 +21,7 @@ import {
   Moon,
   MonitorSmartphone,
   Smartphone,
+  Mic,
   Trash2,
   Info,
   ChevronDown,
@@ -28,6 +29,7 @@ import {
 } from "lucide-react";
 import { useNotifications } from "@/lib/hooks/useNotifications";
 import { useNotificationSound } from "@/lib/notification-context";
+import { notificationDesktop } from "@/lib/notification-desktop";
 import {
   isPushSupported,
   isStandalonePWA,
@@ -87,16 +89,28 @@ export default function NotificationSettings() {
   }
 
   async function onToggleDesktop(next: boolean) {
+    // If the user is enabling, prompt the browser for permission. Don't
+    // auto-disable on failure — persist the user's intent so the help strip
+    // below can surface WHY popups can't fire (insecure context, blocked
+    // permission, unsupported browser) and the user can act on it. The
+    // notification fire-path is already gated on permission === "granted",
+    // so persisting `desktopEnabled:true` without permission is safe.
     if (next && desktopPermission !== "granted") {
-      const res = await requestDesktopPermission();
-      // Don't flip the pref on if the browser refused — the popup can't fire.
-      if (res !== "granted") {
-        await patch({ desktopEnabled: false });
-        return;
-      }
+      await requestDesktopPermission();
     }
     await patch({ desktopEnabled: next });
   }
+
+  // Plain-HTTP origins (non-localhost) are not a secure context — Chrome,
+  // Firefox, and Safari all refuse `Notification.requestPermission()` and
+  // Service Worker registration from them. Permission silently resolves to
+  // "denied" without prompting. Detect this so the help strip can tell the
+  // user the real fix (HTTPS) rather than "re-enable in site settings".
+  const isInsecure =
+    typeof window !== "undefined" &&
+    !window.isSecureContext &&
+    window.location.hostname !== "localhost" &&
+    window.location.hostname !== "127.0.0.1";
 
   return (
     <div className="bg-bg-surface rounded-lg border border-border-subtle divide-y divide-border-subtle">
@@ -110,7 +124,17 @@ export default function NotificationSettings() {
       </Row>
       {settings.desktopEnabled && desktopPermission !== "granted" && (
         <div className="px-5 py-3 text-xs text-text-tertiary bg-bg-elevated/40">
-          {desktopPermission === "denied" ? (
+          {isInsecure ? (
+            <span>
+              This portal is loaded over plain HTTP. Browser notifications,
+              Web Push and the PWA install prompt all require HTTPS — ask the
+              administrator to enable TLS for this site (or visit it via
+              <code className="mx-1 px-1 rounded bg-bg-elevated text-text-primary">
+                http://localhost:3000
+              </code>
+              from the server itself).
+            </span>
+          ) : desktopPermission === "denied" ? (
             <span>
               Browser permission is blocked. Re-enable notifications for this
               site in your browser&apos;s site settings, then reload.
@@ -126,6 +150,32 @@ export default function NotificationSettings() {
               Allow browser notifications
             </button>
           )}
+        </div>
+      )}
+      {settings.desktopEnabled && desktopPermission === "granted" && (
+        <div className="px-5 py-3 text-xs bg-bg-elevated/40 flex items-center gap-2 flex-wrap">
+          <span className="text-text-tertiary">
+            Confirm popups appear on this device:
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (settings.soundEnabled) sound.play();
+              notificationDesktop.show({
+                title: "Test Message",
+                body: "Notification system working",
+                tag: "__notif_test__",
+                onClick: () => {
+                  try {
+                    window.focus();
+                  } catch {}
+                },
+              });
+            }}
+            className="text-text-accent hover:underline font-medium"
+          >
+            Send Test Notification
+          </button>
         </div>
       )}
 
@@ -237,7 +287,223 @@ export default function NotificationSettings() {
       {/* Mobile push (PWA + Web Push). Lives at the bottom because most users
           will configure it once and forget. */}
       <MobilePushSection />
+
+      {/* Microphone permission for voice-note recording. Browsers only show
+          the permission prompt in response to a real user gesture, so we
+          surface a dedicated button here that fires getUserMedia just to
+          trigger the prompt — the stream is stopped immediately. */}
+      <MicrophoneSection />
     </div>
+  );
+}
+
+type MicPermission = "granted" | "denied" | "prompt" | "unsupported" | "unknown";
+
+async function readMicPermission(): Promise<MicPermission> {
+  if (typeof navigator === "undefined" || !navigator.mediaDevices) return "unsupported";
+  // Permissions API not in every browser (Safari < 16 etc.); fall through to
+  // "unknown" so the button still works as a manual probe.
+  const permApi: any = (navigator as any).permissions;
+  if (!permApi?.query) return "unknown";
+  try {
+    const s = await permApi.query({ name: "microphone" as PermissionName });
+    return (s.state as MicPermission) || "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function MicrophoneSection() {
+  const [perm, setPerm] = useState<MicPermission>("unknown");
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const supported =
+    typeof navigator !== "undefined" &&
+    !!navigator.mediaDevices &&
+    typeof navigator.mediaDevices.getUserMedia === "function";
+
+  useEffect(() => {
+    let alive = true;
+    readMicPermission().then((p) => alive && setPerm(p));
+    // Re-check periodically — user might grant via browser UI without
+    // pressing our button.
+    const id = window.setInterval(() => {
+      readMicPermission().then((p) => alive && setPerm(p));
+    }, 3000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  async function onEnable() {
+    if (!supported) {
+      setMsg("This browser does not support microphone capture.");
+      return;
+    }
+    setBusy(true);
+    setMsg(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Immediately release the device — we only wanted to trigger the
+      // permission prompt. Keeping the stream open lights the mic LED for
+      // no reason.
+      stream.getTracks().forEach((t) => t.stop());
+      setPerm("granted");
+      setMsg("Microphone enabled. You can now record voice notes from any chat.");
+    } catch (e: any) {
+      const name = e?.name || "";
+      if (name === "NotAllowedError") {
+        setPerm("denied");
+        setMsg(
+          "Browser blocked the microphone. Click the lock icon in the address bar, " +
+            "open Site settings, set Microphone to Allow, then reload.",
+        );
+      } else if (name === "NotFoundError" || name === "OverconstrainedError") {
+        setMsg("No microphone detected on this device.");
+      } else if (name === "NotReadableError") {
+        setMsg("Microphone is in use by another app. Close it and try again.");
+      } else if (name === "SecurityError") {
+        setMsg("Voice recording needs a secure context (HTTPS or localhost).");
+      } else {
+        setMsg(e?.message || "Could not open the microphone.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const headerDesc = !supported
+    ? "This browser does not support microphone capture."
+    : perm === "granted"
+      ? "Microphone is enabled. Voice notes will record without prompting again."
+      : perm === "denied"
+        ? "Microphone is blocked by the browser. Unblock it in the address-bar lock icon, then reload."
+        : "Allow microphone access so you can record voice notes from any chat.";
+
+  return (
+    <>
+      <Row icon={<Mic size={18} />} title="Microphone" desc={headerDesc}>
+        <MicPermissionPill perm={perm} />
+      </Row>
+      {supported && perm !== "granted" && perm !== "denied" && (
+        <div className="px-5 py-4 flex items-center gap-3 flex-wrap">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onEnable}
+            className="text-sm px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
+          >
+            {busy ? "Requesting…" : "Enable microphone"}
+          </button>
+          {msg && <span className="text-xs text-text-tertiary">{msg}</span>}
+        </div>
+      )}
+      {supported && perm === "denied" && <MicResetInstructions onTryAgain={onEnable} busy={busy} />}
+      {supported && perm === "granted" && msg && (
+        <div className="px-5 py-2">
+          <span className="text-xs text-text-tertiary">{msg}</span>
+        </div>
+      )}
+    </>
+  );
+}
+
+/**
+ * Step-by-step unblock guidance shown when the browser has hard-denied
+ * microphone access. Web standard forbids JavaScript from re-triggering
+ * the permission prompt once a user has clicked Deny — only manual
+ * reset via the browser's address-bar lock icon (or chrome://settings
+ * for Chromium-family browsers) restores the "prompt" state.
+ *
+ * Copy-button gets the user to the right settings page in one click;
+ * the "I unblocked it — Try again" button re-fires getUserMedia so
+ * the pill flips to Allowed without a page reload.
+ */
+function MicResetInstructions({ onTryAgain, busy }: { onTryAgain: () => void; busy: boolean }) {
+  const [copied, setCopied] = useState<string | null>(null);
+  // Chromium settings page that lands directly on the per-site permissions
+  // for localhost:3000. Pasting this in a new tab is faster than walking
+  // through the lock-icon menu manually.
+  const origin =
+    typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+  const chromeUrl = `chrome://settings/content/siteDetails?site=${encodeURIComponent(origin)}`;
+  async function copy(text: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(label);
+      setTimeout(() => setCopied(null), 2000);
+    } catch {
+      setCopied(`Copy failed — select the URL manually`);
+    }
+  }
+  return (
+    <div className="px-5 py-4 space-y-3">
+      <div className="text-xs text-text-tertiary leading-relaxed">
+        The browser has blocked microphone access for this site. JavaScript
+        cannot re-prompt once you have clicked Deny — you have to reset the
+        permission manually. Two ways:
+      </div>
+      <div className="text-xs text-text-primary space-y-2">
+        <div>
+          <div className="font-semibold mb-1">Option 1 — Address bar (fastest)</div>
+          <ol className="ml-5 list-decimal space-y-0.5 text-text-tertiary leading-relaxed">
+            <li>Click the 🔒 or ⓘ icon left of the URL at the top of the browser.</li>
+            <li>Open <strong>Site settings</strong>.</li>
+            <li>Set <strong>Microphone</strong> from Block → <strong>Allow</strong>.</li>
+            <li>Reload this page (Ctrl+Shift+R).</li>
+          </ol>
+        </div>
+        <div>
+          <div className="font-semibold mb-1 mt-3">Option 2 — Settings page (Chrome/Edge/Brave)</div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <code className="text-[11px] bg-bg-elevated border border-border-subtle px-2 py-1 rounded select-all">
+              {chromeUrl}
+            </code>
+            <button
+              type="button"
+              onClick={() => copy(chromeUrl, "URL copied")}
+              className="text-[11px] px-2 py-1 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated"
+            >
+              Copy URL
+            </button>
+            {copied && <span className="text-[11px] text-status-online">{copied}</span>}
+          </div>
+          <div className="text-text-tertiary mt-1 leading-relaxed">
+            Paste in a new tab, find <strong>Microphone</strong>, change it to <strong>Allow</strong>, then come back here.
+          </div>
+        </div>
+      </div>
+      <div className="pt-2">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onTryAgain}
+          className="text-sm px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
+        >
+          {busy ? "Checking…" : "I unblocked it — Try again"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function MicPermissionPill({ perm }: { perm: MicPermission }) {
+  const map: Record<MicPermission, { label: string; cls: string }> = {
+    granted: { label: "Allowed", cls: "bg-status-online/15 text-status-online border-status-online/40" },
+    denied: { label: "Blocked", cls: "bg-status-error/15 text-status-error border-status-error/40" },
+    prompt: { label: "Not granted", cls: "bg-bg-elevated text-text-tertiary border-border-subtle" },
+    unsupported: { label: "Unsupported", cls: "bg-bg-elevated text-text-tertiary border-border-subtle" },
+    unknown: { label: "Unknown", cls: "bg-bg-elevated text-text-tertiary border-border-subtle" },
+  };
+  const { label, cls } = map[perm];
+  return (
+    <span
+      className={`inline-flex items-center text-[10.5px] px-2 py-0.5 rounded-full border font-medium ${cls}`}
+    >
+      {label}
+    </span>
   );
 }
 

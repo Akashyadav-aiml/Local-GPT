@@ -54,6 +54,15 @@ function permissionsFor(role) {
 
 const router = express.Router();
 
+// Cookie Max-Age (seconds, per RFC 6265 / cookie pkg). Tracks SESSION_ABS_MS
+// so the browser does not discard the cookie before the backend would accept
+// it. Default 30 days; override with SESSION_COOKIE_MAX_AGE_SECONDS.
+const COOKIE_MAX_AGE_SECONDS = Math.max(
+  60,
+  Number(process.env.SESSION_COOKIE_MAX_AGE_SECONDS) ||
+    Math.floor((Number(process.env.SESSION_ABS_MS) || 30 * 24 * 60 * 60 * 1000) / 1000)
+);
+
 function setSessionCookies(res, sid, csrf) {
   const secure = COOKIE_SECURE;
   res.append(
@@ -61,7 +70,7 @@ function setSessionCookies(res, sid, csrf) {
     cookie.serialize(SESSION_COOKIE, sid, {
       ...SESSION_COOKIE_BASE,
       secure,
-      maxAge: 12 * 60 * 60,
+      maxAge: COOKIE_MAX_AGE_SECONDS,
     })
   );
   res.append(
@@ -71,7 +80,7 @@ function setSessionCookies(res, sid, csrf) {
       secure,
       sameSite: COOKIE_SAMESITE,
       path: "/",
-      maxAge: 12 * 60 * 60,
+      maxAge: COOKIE_MAX_AGE_SECONDS,
     })
   );
 }

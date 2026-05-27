@@ -197,6 +197,127 @@ export function chatInitials(label: string | null | undefined): string {
 }
 
 /**
+ * Pure-string pass that rewrites WhatsApp mention tokens ("@<digits>")
+ * into a display form. When the optional `mentions` array is supplied
+ * (server-resolved contact rows keyed by digit string), the resolved
+ * contact name wins; otherwise the function falls back to a formatted
+ * phone. Backward-compatible: old callers that pass only `text` get the
+ * phone-only behavior unchanged.
+ *
+ * Per-token priority:
+ *   1. mentions[digits].name             → "@<Name>"
+ *   2. formatPhoneNumber(digits)         → "@+CC NN NN NNNN"
+ *   3. 8+ digits, not 120363* namespace  → "@+<digits>"
+ *   4. otherwise                         → "@<digits>" verbatim
+ */
+export function renderMentionedText(
+  text: string | null | undefined,
+  mentions?: Array<{ digits: string; name: string | null }>,
+): string {
+  if (!text) return "";
+  return text.replace(/@(\d{8,15})\b/g, (raw, digits) => {
+    if (digits.startsWith("120363")) return raw;
+    const resolved = mentions?.find((x) => x.digits === digits);
+    if (resolved?.name) return `@${resolved.name}`;
+    const formatted = formatPhoneNumber(digits);
+    if (formatted) return `@${formatted}`;
+    return `@+${digits}`;
+  });
+}
+
+/**
+ * Splits a "@<digits> rest..." body into its mention digits + remainder.
+ * Returns mentionDigits=null when no leading mention OR when the digits
+ * fall in WA's reserved 120363* namespace (groups/communities/etc).
+ * Pure string op — no contact lookup, no JSX. Caller decides how to
+ * render the extracted mention (typically as a sender-label header line).
+ */
+export function splitLeadingMention(text: string | null | undefined): {
+  mentionDigits: string | null;
+  remainder: string;
+} {
+  if (!text) return { mentionDigits: null, remainder: "" };
+  const m = text.match(/^@(\d{8,15})\b\s*/);
+  if (!m) return { mentionDigits: null, remainder: text };
+  const digits = m[1];
+  if (digits.startsWith("120363")) return { mentionDigits: null, remainder: text };
+  return { mentionDigits: digits, remainder: text.slice(m[0].length) };
+}
+
+const MEDIA_ICONS: Record<string, [string, string]> = {
+  image: ["📷", "Photo"],
+  video: ["🎥", "Video"],
+  document: ["📄", "Document"],
+  // Voice notes and inbound audio attachments both surface as 🎙 — the
+  // portal only sends voice notes today and inbound non-voice audio is
+  // rare; keeping a single icon keeps chat-list rows visually consistent.
+  audio: ["🎙", "Voice message"],
+  sticker: ["", "Sticker"],
+  voice: ["🎙", "Voice message"],
+};
+
+/**
+ * Replace the backend's "[image]"/"[video]"/etc. placeholder marker with
+ * a WhatsApp-style emoji preview. Caption present → "📷 caption text";
+ * caption absent → "📷 Photo". Pure string op; passes non-marker text
+ * through unchanged so plain text bodies are untouched.
+ *
+ * Backend writes the bracketed marker form in sessionManager._normalize +
+ * bumpChatFromMessage; the frontend transforms at render time so no
+ * persistence change is required.
+ *
+ * Also handles the inbound-voice quoted-preview literal "[voice message]"
+ * (with a space inside the brackets) sessionManager writes for replies to
+ * a voice note.
+ */
+export function prettifyMediaMarker(text: string): string {
+  if (!text) return text;
+  // Special-case the literal "[voice message]" form that sessionManager
+  // writes for quoted-preview of inbound voice notes — bracketed text
+  // with an internal space so the generic regex below would skip it.
+  if (/^\[voice message\]\s*([\s\S]*)$/i.test(text)) {
+    const rest = text.replace(/^\[voice message\]\s*/i, "").trim();
+    return rest ? `🎙 ${rest}` : "🎙 Voice message";
+  }
+  const m = text.match(/^\[(image|video|document|audio|sticker|voice)\]\s*([\s\S]*)$/);
+  if (!m) return text;
+  const [, type, rest] = m;
+  const [icon, label] = MEDIA_ICONS[type] || ["", type];
+  const body = rest.trim() || label;
+  return icon ? `${icon} ${body}` : body;
+}
+
+/**
+ * Single source of truth for "Sender: <text>" / "You: <text>" preview
+ * rendering. Used by the chat-list rows, the chat-panel header subtitle,
+ * and any future surface that needs the same WhatsApp one-liner shape.
+ * Reuses renderMentionedText so "@<digits>" tokens resolve to "@<Name>"
+ * when the caller supplies a mentions[] array, then runs the result
+ * through prettifyMediaMarker so "[image]"/"[video]" markers surface as
+ * the WhatsApp emoji form.
+ *
+ *   group + known sender → "<Sender>: <text>"
+ *   own outbound         → "You: <text>"
+ *   else                 → "<text>"
+ *
+ * Empty input → empty string. Pure function. No state, no fetch.
+ */
+export function formatMessagePreview(opts: {
+  lastMessage?: string | null;
+  lastMentions?: Array<{ digits: string; name: string | null }>;
+  lastFromMe?: boolean;
+  isGroup?: boolean;
+  lastSenderName?: string | null;
+}): string {
+  const withMentions = renderMentionedText(opts.lastMessage || "", opts.lastMentions);
+  const body = prettifyMediaMarker(withMentions);
+  if (!body) return "";
+  if (opts.lastFromMe) return `You: ${body}`;
+  if (opts.isGroup && opts.lastSenderName) return `${opts.lastSenderName}: ${body}`;
+  return body;
+}
+
+/**
  * Soft fallback for chat row names supplied by older backend rows where
  * the display_name COALESCE landed on the raw JID. Strips the domain and
  * formats the local part as a phone if it qualifies; otherwise returns

@@ -18,15 +18,18 @@ import {
   Music,
   Play,
   Mic,
-  Square,
   Forward,
+  CornerUpRight,
   Trash2,
+  Ban,
   SmilePlus,
   MapPin,
   Contact,
+  RefreshCw,
 } from "lucide-react";
 import type { Chat, Message } from "@/lib/types";
 import { getJSON, postJSON, postForm, mediaUrl, lazyMediaUrl } from "@/lib/api";
+import { notify } from "@/lib/notify";
 import { useMessages } from "@/lib/hooks/useMessages";
 import {
   formatTypingLabel,
@@ -37,7 +40,7 @@ import {
   formatMessageTime,
   isValidTs,
 } from "@/lib/datetime";
-import { senderDisplayLabel, senderSingleLine, chatInitials } from "@/lib/sender";
+import { senderDisplayLabel, senderSingleLine, chatInitials, renderMentionedText, formatPhoneNumber, prettifyMediaMarker } from "@/lib/sender";
 import { useChatLock } from "@/lib/hooks/useChatLock";
 import Avatar from "./Avatar";
 import { useAuth } from "./AuthGate";
@@ -121,6 +124,36 @@ export default function ChatPanel({
   // Reply state — `replyTo` is the message being replied to. Set via the
   // bubble "Reply" button (long-press / hover). Cleared on send or X-click.
   const [replyTo, setReplyTo] = useState<Message | null>(null);
+  // Avatar reload — admin-only header button. Reuses POST /api/whatsapp/resync
+  // with refreshAvatars+forceAvatarCheck so the backend re-runs the existing
+  // backfillSessionAvatars batch and emits `avatar:updated` per JID. Live
+  // updates flow through the existing listeners in useChats / ContactInfoPanel
+  // so the chat list and active chat refresh in place — no polling, no reload.
+  const [avatarReloading, setAvatarReloading] = useState(false);
+  const reloadAvatars = useCallback(async () => {
+    if (avatarReloading) return;
+    setAvatarReloading(true);
+    try {
+      await notify.promise(
+        postJSON<{ ok: boolean; avatarsChecked?: number; avatarsScheduled?: number }>(
+          "/api/whatsapp/resync",
+          { refreshAvatars: true, forceAvatarCheck: true }
+        ),
+        {
+          loading: "Refreshing profile photos…",
+          success: "Profile photos updated",
+          error: "Failed to refresh avatars",
+        }
+      );
+    } catch {
+      // notify.promise already surfaced the error toast.
+    } finally {
+      // 2.5s lockout matches the existing Topbar resync button — backend
+      // rate-limit (1 token/120s) is the real throttle; this just blocks
+      // UI double-clicks.
+      setTimeout(() => setAvatarReloading(false), 2500);
+    }
+  }, [avatarReloading]);
   // Emoji picker visibility — toggled by the smile icon. Lazy-loaded on
   // open so the emoji-mart bundle doesn't ship on first paint.
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -151,13 +184,42 @@ export default function ChatPanel({
     chunks: BlobPart[];
     startedAt: number;
     tick: number;
+    cancelled: boolean;
   } | null>(null);
+  function cancelRecording() {
+    const cur = recRef.current;
+    if (!cur) return;
+    cur.cancelled = true;
+    try {
+      cur.recorder.stop();
+    } catch {}
+  }
   async function toggleRecording() {
     if (recState === "uploading") return;
     if (recState === "recording") {
       try {
         recRef.current?.recorder.stop();
       } catch {}
+      return;
+    }
+    // Pre-flight: getUserMedia requires a secure context. localhost AND
+    // 127.0.0.1 are treated as secure by every modern browser, but if the
+    // app is ever served via plain http on a LAN IP / nip.io / etc., the
+    // API is undefined and the call below would throw a misleading
+    // "Cannot read properties of undefined".
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== "function"
+    ) {
+      alert(
+        "Voice recording needs a secure context (HTTPS or localhost). " +
+          "Open this page via http://localhost:3000 or serve over HTTPS.",
+      );
+      return;
+    }
+    if (typeof MediaRecorder === "undefined") {
+      alert("This browser does not support MediaRecorder. Try Chrome, Edge, or Firefox.");
       return;
     }
     try {
@@ -178,6 +240,12 @@ export default function ChatPanel({
         } catch {}
         if (cur?.tick) {
           window.clearInterval(cur.tick);
+        }
+        // User hit cancel → discard the buffer, do not upload.
+        if (cur?.cancelled) {
+          setRecState("idle");
+          setRecElapsedSec(0);
+          return;
         }
         const blob = new Blob(chunks, { type: mime });
         if (blob.size < 1024) {
@@ -210,12 +278,33 @@ export default function ChatPanel({
         chunks,
         startedAt: Date.now(),
         tick,
+        cancelled: false,
       };
       recorder.start(250);
       setRecState("recording");
       setRecElapsedSec(0);
     } catch (e: any) {
-      alert("microphone access denied: " + (e?.message || ""));
+      // getUserMedia surfaces distinct DOMException names per failure mode.
+      // Map each to actionable guidance instead of a generic "denied" string
+      // that hides whether the user blocked the prompt, has no mic, or is
+      // running an OS that revoked browser mic permission.
+      const name = e?.name || "";
+      const msg = e?.message || "";
+      let hint = "";
+      if (name === "NotAllowedError" || /permission/i.test(msg)) {
+        hint =
+          "Microphone blocked. Click the lock/info icon in the address bar, " +
+          "open Site settings, set Microphone to Allow, then reload.";
+      } else if (name === "NotFoundError" || name === "OverconstrainedError") {
+        hint = "No microphone detected. Plug one in or pick a different input device.";
+      } else if (name === "NotReadableError") {
+        hint = "Microphone is in use by another app. Close it and try again.";
+      } else if (name === "SecurityError") {
+        hint = "Recording needs a secure context (HTTPS or localhost).";
+      } else {
+        hint = msg || "Unknown error opening the microphone.";
+      }
+      alert(hint);
     }
   }
   // Auto-stop on tab hide so a forgotten recording doesn't keep the mic on.
@@ -623,6 +712,19 @@ export default function ChatPanel({
             >
               <Search size={18} />
             </button>
+            {user?.role === "admin" && (
+              <button
+                type="button"
+                onClick={reloadAvatars}
+                disabled={avatarReloading}
+                aria-busy={avatarReloading}
+                title="Reload Avatars"
+                aria-label="Reload Avatars"
+                className="min-w-11 min-h-11 inline-flex items-center justify-center rounded-full text-wa-text-muted hover:bg-wa-hover hover:text-wa-text transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                <RefreshCw size={18} className={clsx(avatarReloading && "animate-spin")} />
+              </button>
+            )}
             <ChatHeaderMenu chat={chat} />
           </div>
         </div>
@@ -660,6 +762,17 @@ export default function ChatPanel({
               // "This message was deleted" placeholders.
               if (Array.isArray(m.deletedForUserIds) && user?.id != null) {
                 if (m.deletedForUserIds.includes(user.id)) return false;
+              }
+              // Album parent stub. Baileys persists "[album × N]" as a text
+              // row alongside the N child media rows that arrive separately.
+              // The children render as real image/video bubbles on their own,
+              // so the parent stub adds nothing visible — drop it from the
+              // panel. Match the exact strings sessionManager._normalize
+              // writes (see backend/src/whatsapp/sessionManager.js).
+              if (m.type === "text" && m.text) {
+                if (m.text === "[album]" || /^\[album × \d+\]$/.test(m.text)) {
+                  return false;
+                }
               }
               return true;
             })
@@ -884,36 +997,68 @@ export default function ChatPanel({
             if (f) sendFile(f);
           }}
         />
-        <textarea
-          ref={taRef}
-          value={text}
-          onChange={(e) => {
-            const next = e.target.value;
-            setText(next);
-            // Emit typing only when there's actual content. Clearing the
-            // box (or never typing more than whitespace) sends false so
-            // other agents don't see a phantom typing indicator.
-            notifyTyping(next.trim().length > 0);
-          }}
-          onBlur={() => notifyTyping(false)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              sendText();
-            }
-          }}
-          rows={1}
-          placeholder="Type a message"
-          aria-label="message"
-          // globals.css forces 16px on small viewports so iOS doesn't
-          // auto-zoom; the `md:text-[15px]` override restores the compact
-          // desktop density. min-h-11 keeps the resting height aligned
-          // with the icon-button row.
-          className="flex-1 resize-none bg-wa-panel rounded-lg px-3 sm:px-4 py-2 text-base md:text-[15px] leading-5 outline-none text-wa-text placeholder:text-wa-text-muted border border-wa-divider focus:border-wa-out min-h-11 max-h-[120px]"
-        />
+        {recState === "recording" || recState === "uploading" ? (
+          // WhatsApp-style recording strip — replaces text input + send while
+          // capturing audio. Pulsing red dot + MM:SS timer + cancel (discard)
+          // + send (stop & upload). Text input intentionally hidden so the
+          // user can't type-then-send while a recording is in flight.
+          <div className="flex-1 flex items-center gap-2 sm:gap-3 bg-wa-panel rounded-lg px-3 py-2 min-h-11 border border-wa-divider">
+            <span
+              className={clsx(
+                "w-2.5 h-2.5 rounded-full bg-status-error shrink-0",
+                recState === "recording" && "animate-pulse"
+              )}
+              aria-hidden
+            />
+            <span className="text-[14px] tabular-nums text-wa-text font-medium">
+              {recState === "uploading"
+                ? "Uploading…"
+                : `${String(Math.floor(recElapsedSec / 60)).padStart(2, "0")}:${String(recElapsedSec % 60).padStart(2, "0")}`}
+            </span>
+            <span className="flex-1" />
+            <button
+              type="button"
+              onClick={cancelRecording}
+              disabled={recState === "uploading"}
+              className="w-11 h-11 shrink-0 rounded-full text-status-error hover:bg-status-error/15 inline-flex items-center justify-center disabled:opacity-40"
+              title="Discard recording"
+              aria-label="discard recording"
+            >
+              <Trash2 size={20} />
+            </button>
+          </div>
+        ) : (
+          <textarea
+            ref={taRef}
+            value={text}
+            onChange={(e) => {
+              const next = e.target.value;
+              setText(next);
+              // Emit typing only when there's actual content. Clearing the
+              // box (or never typing more than whitespace) sends false so
+              // other agents don't see a phantom typing indicator.
+              notifyTyping(next.trim().length > 0);
+            }}
+            onBlur={() => notifyTyping(false)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                sendText();
+              }
+            }}
+            rows={1}
+            placeholder="Type a message"
+            aria-label="message"
+            // globals.css forces 16px on small viewports so iOS doesn't
+            // auto-zoom; the `md:text-[15px]` override restores the compact
+            // desktop density. min-h-11 keeps the resting height aligned
+            // with the icon-button row.
+            className="flex-1 resize-none bg-wa-panel rounded-lg px-3 sm:px-4 py-2 text-base md:text-[15px] leading-5 outline-none text-wa-text placeholder:text-wa-text-muted border border-wa-divider focus:border-wa-out min-h-11 max-h-[120px]"
+          />
+        )}
         {/* Phase 3A — mic button replaces send when no text. Click toggles
-            recording; second click stops and uploads. */}
-        {text.trim().length === 0 ? (
+            recording; while recording, click sends (stop & upload). */}
+        {(recState === "recording" || recState === "uploading" || text.trim().length === 0) ? (
           <button
             onClick={toggleRecording}
             disabled={recState === "uploading"}
@@ -933,10 +1078,10 @@ export default function ChatPanel({
             aria-label="voice message"
             type="button"
           >
-            {recState === "recording" ? <Square size={20} /> : <Mic size={22} />}
+            {recState === "recording" ? <Send size={18} /> : recState === "uploading" ? <Mic size={22} /> : <Mic size={22} />}
           </button>
         ) : null}
-        {text.trim().length > 0 && (
+        {recState === "idle" && text.trim().length > 0 && (
         <button
           onClick={sendText}
           disabled={sending || !text.trim()}
@@ -1507,7 +1652,7 @@ function Bubble({
           )}
           <div className="text-[13px] italic text-wa-text-muted flex items-center gap-2 flex-wrap">
             <span>
-              <Trash2 size={11} className="inline mr-1 -mt-0.5" />
+              <Ban size={12} className="inline mr-1 -mt-0.5" />
               This message was deleted
             </span>
             {onUndoDelete && (me || isAdmin) && (
@@ -1578,6 +1723,12 @@ function Bubble({
               : "rounded-bubble rounded-tl-sm bubble-tail-l"
         )}
       >
+        {m.isForwarded && (
+          <div className="mb-1 flex items-center gap-1 text-[11.5px] italic text-wa-text-muted">
+            <CornerUpRight size={11} className="opacity-80" />
+            <span>Forwarded</span>
+          </div>
+        )}
         {m.quoted && <QuotedBlock quoted={m.quoted} me={me} />}
         {isTouch && touchActionsOpen && (
           <div
@@ -1732,7 +1883,11 @@ function Bubble({
           </div>
         )}
         <MediaSlot sessionId={sessionId} m={m} me={me} />
-        {m.text && <div className={clsx("pr-14", isMedia && "px-1.5 pb-0.5")}>{m.text}</div>}
+        {m.text && (
+          <div className={clsx("pr-14", isMedia && "px-1.5 pb-0.5")}>
+            <MessageBodyText text={m.text} mentions={m.mentions} />
+          </div>
+        )}
         <div className="float-right -mb-1 ml-2 mt-0.5 flex items-center gap-1 text-[11px] text-wa-text-muted leading-none">
           <span>{time}</span>
           <StatusTick status={m.status} me={me} />
@@ -1746,6 +1901,55 @@ function Bubble({
   );
 }
 
+/**
+ * Renders a message body inline with mention tokens replaced by their
+ * resolved display form, matching WhatsApp/Telegram styling:
+ *   "@<Name> body text"  with the "@<Name>" portion highlighted.
+ *
+ * Resolution priority per "@<digits>" token:
+ *   1. backend-resolved contact name from `m.mentions[]` → "@<Name>"
+ *   2. formatPhoneNumber(digits)                          → "@+CC NN NNNNN"
+ *   3. 8+ digits, not WA-internal 120363* namespace       → "@+<digits>"
+ *   4. otherwise (e.g. WA group/community id)             → "@<digits>" verbatim
+ *
+ * Pure render — does NOT mutate the message, does NOT fan-out to any
+ * hook/context. The contacts map is shipped to us by the server (db.js
+ * getMessages SQL + sessionManager socket emit) on `message.mentions`.
+ */
+function MessageBodyText({
+  text,
+  mentions,
+}: {
+  text: string;
+  mentions?: Message["mentions"];
+}) {
+  if (!text) return null;
+  const nodes: React.ReactNode[] = [];
+  const re = /@(\d{8,15})\b/g;
+  let last = 0;
+  let key = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) nodes.push(text.slice(last, m.index));
+    const digits = m[1];
+    if (digits.startsWith("120363")) {
+      nodes.push(m[0]);
+    } else {
+      const resolved = mentions?.find((x) => x.digits === digits);
+      const display =
+        resolved?.name || formatPhoneNumber(digits) || `+${digits}`;
+      nodes.push(
+        <span key={`mention-${key++}`} className="font-semibold text-wa-out-tick">
+          @{display}
+        </span>
+      );
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return <>{nodes}</>;
+}
+
 function QuotedBlock({
   quoted,
   me,
@@ -1753,6 +1957,13 @@ function QuotedBlock({
   quoted: NonNullable<Message["quoted"]>;
   me: boolean;
 }) {
+  const previewText = renderMentionedText(quoted.preview, quoted.mentions);
+  const typeMarker = quoted.type !== "text" ? `[${quoted.type}]` : "";
+  const body = prettifyMediaMarker(previewText || typeMarker);
+  // Suppress the entire block when there is nothing to display below the
+  // sender. Otherwise an orphan sender row renders on its own and looks
+  // like a duplicate label stacked above the portal-sender badge.
+  if (!body) return null;
   return (
     <div
       className={clsx(
@@ -1767,10 +1978,7 @@ function QuotedBlock({
             ? senderSingleLine(quoted.sender, null, null)
             : "Message"}
       </div>
-      <div className="text-wa-text-muted truncate">
-        {quoted.preview ||
-          (quoted.type !== "text" ? `[${quoted.type}]` : "")}
-      </div>
+      <div className="text-wa-text-muted truncate">{body}</div>
     </div>
   );
 }

@@ -3,7 +3,7 @@ import clsx from "clsx";
 import { Check, CheckCheck, Clock, Eye, Lock, CircleDot } from "lucide-react";
 import type { Chat, ChatStatus } from "@/lib/types";
 import { formatMessageTime } from "@/lib/datetime";
-import { prettyChatName, chatInitials } from "@/lib/sender";
+import { prettyChatName, chatInitials, formatMessagePreview } from "@/lib/sender";
 import { useViewingByChat } from "@/lib/hooks/useViewingByChat";
 import Avatar from "./Avatar";
 
@@ -148,7 +148,7 @@ export default function ChatList({
                   <div className="flex items-center justify-between mt-0.5 gap-2">
                     <div className="flex items-center gap-1 min-w-0 flex-1 text-[13.5px] text-wa-text-muted">
                       {c.lastFromMe && <PreviewTick status={c.lastStatus} />}
-                      <span className="truncate">{c.lastMessage || ""}</span>
+                      <span className="truncate">{formatMessagePreview(c)}</span>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       {viewers.length > 0 && (

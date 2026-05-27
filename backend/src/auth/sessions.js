@@ -2,8 +2,14 @@ import crypto from "crypto";
 import { getPool } from "./db.js";
 import { cacheGet, cacheSet, cacheInvalidate, cacheInvalidateUser } from "./sessionCache.js";
 
-const IDLE_MS = 30 * 60 * 1000;
-const ABS_MS = 12 * 60 * 60 * 1000;
+// Idle expiry: how long a session may sit untouched before loadSession refuses
+// it. Default raised to 30 days so normal multi-day inactivity (long weekend,
+// closed laptop) doesn't force a re-login. Override via SESSION_IDLE_MS for
+// tighter security envelopes.
+const IDLE_MS = Math.max(60_000, Number(process.env.SESSION_IDLE_MS) || 30 * 24 * 60 * 60 * 1000);
+// Absolute expiry: hard ceiling regardless of activity. Default 30 days. Set
+// SESSION_ABS_MS=N to enforce a shorter rotation cadence in prod.
+const ABS_MS = Math.max(60_000, Number(process.env.SESSION_ABS_MS) || 30 * 24 * 60 * 60 * 1000);
 
 // Throttle last_seen_at writes — we don't need DB-level precision for liveness.
 // Threshold ms below which we skip the UPDATE; aligns with the cache TTL so a

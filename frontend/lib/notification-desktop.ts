@@ -70,18 +70,26 @@ class NotificationDesktop {
    * on success for ops correlation with the backend `[NOTIFICATION_SENT]`.
    */
   show(opts: ShowOpts): boolean {
-    if (!supported() || Notification.permission !== "granted") return false;
+    if (!supported()) {
+      // eslint-disable-next-line no-console
+      console.warn("[POPUP_SKIPPED]", { reason: "unsupported" });
+      return false;
+    }
+    if (Notification.permission !== "granted") {
+      // eslint-disable-next-line no-console
+      console.warn("[POPUP_SKIPPED]", {
+        reason: "no_permission",
+        permission: Notification.permission,
+      });
+      return false;
+    }
     try {
       const n = new Notification(opts.title, {
         body: opts.body,
         icon: opts.icon || undefined,
         tag: opts.tag,
-        // Re-using a tag silently replaces the previous card instead of
-        // re-alerting; renotify keeps the OS from suppressing it entirely.
-        // `renotify` is a valid runtime option but missing from this TS DOM
-        // lib version, hence the cast.
         renotify: !!opts.tag,
-        silent: true, // our own WAV chime is the sound; avoid a double ding
+        silent: true,
       } as NotificationOptions);
       n.onclick = () => {
         try {
@@ -100,9 +108,23 @@ class NotificationDesktop {
       // eslint-disable-next-line no-console
       console.info("[POPUP_SHOWN]", { tag: opts.tag, title: opts.title });
       return true;
-    } catch {
-      // Some environments (e.g. certain Android Chrome configs) throw when
-      // constructing a non-persistent Notification. Fail soft.
+    } catch (err) {
+      // Most common cause: page is served from an insecure origin (plain HTTP
+      // on a non-localhost host). Chromium browsers allow Notification
+      // permission to resolve "granted" but throw `TypeError: Failed to
+      // construct 'Notification': Illegal constructor` at fire time. Surface
+      // the error so the operator sees the real reason in DevTools.
+      const insecure =
+        typeof window !== "undefined" &&
+        !window.isSecureContext &&
+        window.location.hostname !== "localhost" &&
+        window.location.hostname !== "127.0.0.1";
+      // eslint-disable-next-line no-console
+      console.warn("[POPUP_FAILED]", {
+        reason: insecure ? "insecure_context" : "constructor_threw",
+        message: (err as Error)?.message,
+        origin: typeof window !== "undefined" ? window.location.origin : null,
+      });
       return false;
     }
   }

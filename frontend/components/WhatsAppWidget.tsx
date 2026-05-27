@@ -27,7 +27,7 @@ import { useSyncState } from "@/lib/hooks/useSyncState";
 import { useConnectionState, useRealtime } from "@/lib/realtime";
 import { useCompanySession } from "@/lib/company-session";
 import { useNotification } from "@/lib/notification-context";
-import { chatInitials } from "@/lib/sender";
+import { chatInitials, formatMessagePreview } from "@/lib/sender";
 import Avatar from "./Avatar";
 import ContactInfoPanel from "./ContactInfoPanel";
 
@@ -492,7 +492,7 @@ export default function WhatsAppWidget() {
                         </div>
                         {activeChat.isGroup && (
                           <div className="text-[12px] text-wa-text-muted truncate">
-                            group
+                            {formatMessagePreview(activeChat)}
                           </div>
                         )}
                       </div>

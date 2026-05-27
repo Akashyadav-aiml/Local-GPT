@@ -34,6 +34,18 @@ export type Chat = {
   claimedAt?: number | null;
   resolvedAt?: number | null;
   tags?: ChatTag[];
+  /**
+   * Chat-list preview metadata (server-resolved). lastSenderName drives the
+   * "Sender: text" prefix on group rows; lastMentions resolves "@<digits>"
+   * tokens in the preview body to contact names. Both optional/back-compat.
+   */
+  lastSenderName?: string | null;
+  lastMentions?: Array<{
+    digits: string;
+    jid: string;
+    name: string | null;
+    phone: string | null;
+  }>;
 };
 
 export type QuotedRef = {
@@ -43,6 +55,17 @@ export type QuotedRef = {
   senderName?: string | null;
   preview: string;
   type: string;
+  /**
+   * Mentions resolved out of `preview` text by the server (same shape as
+   * Message.mentions). Lets QuotedBlock render "@<Name>" rather than
+   * "@<digits>" in quoted-reply snippets. Optional/back-compat.
+   */
+  mentions?: Array<{
+    digits: string;
+    jid: string;
+    name: string | null;
+    phone: string | null;
+  }>;
 };
 
 export type Reaction = {
@@ -95,6 +118,19 @@ export type Message = {
    */
   quoted?: QuotedRef | null;
   /**
+   * Each "@<digits>" token in `text` resolved (server-side) against the
+   * contacts table. Lets the UI render the mention chip with a real
+   * contact name in place of the raw 15-digit LID. Empty array when no
+   * token matched a known contact. Populated by both REST (getMessages)
+   * and live socket emits.
+   */
+  mentions?: Array<{
+    digits: string;
+    jid: string;
+    name: string | null;
+    phone: string | null;
+  }>;
+  /**
    * Server timestamp (ms) of a delete-for-everyone revoke. When set, the
    * bubble renders as "This message was deleted" regardless of `text`.
    */
@@ -104,6 +140,14 @@ export type Message = {
    * id is in this list, the row is filtered out of the active chat view.
    */
   deletedForUserIds?: number[];
+  /**
+   * True when Baileys stamped contextInfo.isForwarded on the inner
+   * message proto. Drives the "↪ Forwarded" header in the bubble.
+   * Always present on live socket emits; on REST refetch it survives for
+   * text and outgoing-media rows (raw_message preserved) but is lost for
+   * inbound-media rows once eager-download has nulled raw_message.
+   */
+  isForwarded?: boolean;
 };
 
 export type Role = "admin" | "operator" | "viewer";

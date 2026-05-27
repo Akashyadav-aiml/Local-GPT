@@ -31,6 +31,7 @@ import {
   upsertContacts,
   upsertContactPushName,
   applyReaction,
+  resolveMentionsForText,
   pool,
 } from "../../db.js";
 import {
@@ -1524,6 +1525,20 @@ class WhatsAppSession {
     if (emit) {
       tEmit = Date.now();
       const sanitized = this._sanitize(norm);
+      // Resolve "@<digits>" mention tokens against the contacts table so the
+      // socket bubble paints with real names instead of raw 15-digit LIDs.
+      // Failure must NOT block the emit — DLQ/optimistic-emit invariants
+      // require this branch to always send a frame even when the DB is
+      // momentarily unreachable.
+      try {
+        sanitized.mentions = await resolveMentionsForText(this.id, sanitized.text);
+      } catch (e) {
+        sanitized.mentions = [];
+        this.log.warn(
+          { err: e?.message, msgId: norm.id },
+          "wa_mentions_resolve_failed"
+        );
+      }
       // Emit BOTH event names. `message` is the legacy event every existing
       // hook (`useMessages`, useSocketEvent inside ChatPanel) listens for;
       // `new_message` is the canonical name per the support-portal spec and
@@ -2264,6 +2279,13 @@ class WhatsAppSession {
       inner.audioMessage?.contextInfo ||
       inner.stickerMessage?.contextInfo ||
       null;
+    // Forwarded marker — Baileys sets contextInfo.isForwarded on the inner
+    // message proto when the user (or our /messages/:id/forward route) sends
+    // via `{ forward: WAMessage }`. Surface as a flat field so the socket
+    // emit shape carries it on first paint; getMessages re-derives the same
+    // bit from raw_message at REST refetch time.
+    let isForwarded = !!ctx?.isForwarded;
+    let forwardingScore = Number(ctx?.forwardingScore) || 0;
     if (ctx?.stanzaId && ctx?.quotedMessage) {
       quotedId = ctx.stanzaId;
       quotedChatId = chatId;
@@ -2315,7 +2337,13 @@ class WhatsAppSession {
       filename,
       preview,
       status,
-      rawMessage: hasMedia ? inner : null,
+      // Persist inner for media rows (so eager-download has the proto) AND
+      // for forwarded text rows (so getMessages' read-time JSON-path
+      // subquery can resolve contextInfo.isForwarded → is_forwarded after
+      // a refetch). Without the isForwarded branch the live socket emit
+      // carries the flag but the 10-second poll overwrites it back to
+      // false and the "↪ Forwarded" badge flickers off.
+      rawMessage: (hasMedia || isForwarded) ? inner : null,
       mediaDownloaded: false,
       durationSeconds: typeof _audioDuration === "number" ? _audioDuration : null,
       quotedId,
@@ -2323,6 +2351,8 @@ class WhatsAppSession {
       quotedSender,
       quotedPreview,
       quotedType,
+      isForwarded,
+      forwardingScore,
     };
   }
 
@@ -2462,12 +2492,22 @@ class SessionManager {
     if (quoted?.id && quoted?.chatId) {
       const orig = await getMessageRaw(sessionId, quoted.chatId, quoted.id);
       if (orig) {
+        // Mirror the shape _normalize writes for inbound WhatsApp replies so
+        // portal-originated and WhatsApp-originated quoted rows converge to
+        // one data structure. Populating quotedPreview + quotedSender here is
+        // what lets QuotedBlock render the "reply to:" card on outgoing
+        // bubbles (an earlier version left both NULL, which silently dropped
+        // the card via the empty-body guard in QuotedBlock).
+        const previewForText =
+          (orig.text || "").trim() || (orig.preview || "").trim();
         quotedSnapshot = {
           quotedId: orig.id,
           quotedChatId: orig.chatId,
-          quotedSender: null,
+          quotedSender: orig.sender || null,
           quotedPreview:
-            orig.type === "text" ? null : `[${orig.type || "media"}]`,
+            orig.type === "text"
+              ? previewForText
+              : (previewForText || `[${orig.type || "media"}]`),
           quotedType: orig.type || "text",
         };
         // Build the minimum WAMessage proto Baileys needs to attach
@@ -2642,12 +2682,21 @@ class SessionManager {
     for (const target of targetChatIds) {
       try {
         let body = null;
+        // WhatsApp's "Forwarded" label is driven by contextInfo on the
+        // outgoing WAMessage — without it the recipient's WhatsApp + our
+        // own echo path both see a plain new message, so neither the
+        // recipient phone nor the portal can mark it as a forward.
+        // Baileys' {forward: WAMessage} path stamps this automatically;
+        // the text + text-fallback paths must do it explicitly.
+        const fwdCtx = { isForwarded: true, forwardingScore: 1 };
         if (origin.type === "text") {
-          body = { text: origin.text || "" };
+          body = { text: origin.text || "", contextInfo: fwdCtx };
         } else if (origin.rawMessage) {
           // Baileys supports forwarding by passing the original message
           // wrapped in { forward: WAMessage }. We reconstruct a minimal
           // WAMessage from the raw payload we still have on the row.
+          // Baileys auto-stamps isForwarded + bumps forwardingScore on
+          // the inner proto — no manual contextInfo needed here.
           body = {
             forward: {
               key: { remoteJid: sourceChatId, fromMe: !!origin.fromMe, id: sourceMsgId },
@@ -2657,7 +2706,11 @@ class SessionManager {
         } else {
           // Media payload missing (cache evicted) — best-effort fallback
           // sends the preview as text so the agent at least gets a hint.
-          body = { text: `[${origin.type}] ${origin.text || ""}`.trim() };
+          // Still tag as forwarded so the recipient sees the label.
+          body = {
+            text: `[${origin.type}] ${origin.text || ""}`.trim(),
+            contextInfo: fwdCtx,
+          };
         }
         const r = await sess.sock.sendMessage(target, body);
         results.push({ chatId: target, ok: true, id: r?.key?.id || null });

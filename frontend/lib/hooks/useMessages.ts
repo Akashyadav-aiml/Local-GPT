@@ -21,6 +21,32 @@ type Update = {
   deletedForUserIds?: number[];
 };
 
+/**
+ * Socket emits from sessionManager._normalize ship the quoted-reply
+ * fields FLAT on the row (quotedId / quotedChatId / quotedSender /
+ * quotedPreview / quotedType). REST getMessages returns them as a nested
+ * `quoted` object. Normalise here so display code (ChatPanel / QuotedBlock)
+ * always reads `m.quoted` regardless of source — without this shim the
+ * optimistic-echo reconciliation replaces the optimistic bubble (which
+ * had a nested `quoted`) with the socket echo (which doesn't), and the
+ * QuotedBlock disappears from outgoing replies.
+ */
+function normalizeMessageShape(m: any): Message {
+  if (m && m.quoted === undefined && m.quotedId) {
+    return {
+      ...m,
+      quoted: {
+        id: m.quotedId,
+        chatId: m.quotedChatId || null,
+        sender: m.quotedSender || null,
+        preview: m.quotedPreview || "",
+        type: m.quotedType || "text",
+      },
+    };
+  }
+  return m;
+}
+
 // Stable order = (ts ASC, id ASC). The id tiebreak matters when multiple
 // users hit send within the same Baileys batch — without it, the same set
 // of messages can render in a different order on each client (browser /
@@ -75,6 +101,10 @@ function mergeIncoming(cur: Message[], m: Message): Message[] {
         senderRole: m.senderRole ?? optim.senderRole,
         senderId: m.senderId ?? optim.senderId,
         senderName: m.senderName ?? optim.senderName,
+        // Safety net: if the echo somehow lacks `quoted` (older Baileys
+        // build / contextInfo stripped), keep the optimistic snapshot so
+        // the QuotedBlock survives the replace.
+        quoted: m.quoted ?? optim.quoted,
       };
       return next;
     }
@@ -248,7 +278,8 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
   // Subscribes to BOTH event names — backend emits `message` (legacy) +
   // `new_message` (canonical) for the same payload. mergeIncoming dedupes
   // by id, so a duplicate from either event lands as a no-op.
-  const onIncoming = (source: string) => (m: Message) => {
+  const onIncoming = (source: string) => (raw: Message) => {
+    const m = normalizeMessageShape(raw);
     if (!m || m.chatId !== chatIdRef.current) return;
     if (process.env.NEXT_PUBLIC_DEBUG_MESSAGES === "1") {
       // eslint-disable-next-line no-console
