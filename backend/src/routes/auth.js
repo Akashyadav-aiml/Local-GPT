@@ -54,13 +54,15 @@ function permissionsFor(role) {
 
 const router = express.Router();
 
-// Cookie Max-Age (seconds, per RFC 6265 / cookie pkg). Tracks SESSION_ABS_MS
-// so the browser does not discard the cookie before the backend would accept
-// it. Default 30 days; override with SESSION_COOKIE_MAX_AGE_SECONDS.
+// Cookie Max-Age (seconds, per RFC 6265 / cookie pkg). Default raised to
+// 400 days — Chrome's hard ceiling for any cookie Max-Age regardless of the
+// value sent, so going higher buys nothing. Firefox / Safari follow similar
+// caps. With this default + IDLE_MS/ABS_MS at ~10y backend-side, the only
+// practical sign-out path is the explicit /api/auth/logout call.
+// Override with SESSION_COOKIE_MAX_AGE_SECONDS for stricter envelopes.
 const COOKIE_MAX_AGE_SECONDS = Math.max(
   60,
-  Number(process.env.SESSION_COOKIE_MAX_AGE_SECONDS) ||
-    Math.floor((Number(process.env.SESSION_ABS_MS) || 30 * 24 * 60 * 60 * 1000) / 1000)
+  Number(process.env.SESSION_COOKIE_MAX_AGE_SECONDS) || 400 * 24 * 60 * 60
 );
 
 function setSessionCookies(res, sid, csrf) {

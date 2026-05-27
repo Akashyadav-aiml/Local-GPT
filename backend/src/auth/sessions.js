@@ -3,13 +3,14 @@ import { getPool } from "./db.js";
 import { cacheGet, cacheSet, cacheInvalidate, cacheInvalidateUser } from "./sessionCache.js";
 
 // Idle expiry: how long a session may sit untouched before loadSession refuses
-// it. Default raised to 30 days so normal multi-day inactivity (long weekend,
-// closed laptop) doesn't force a re-login. Override via SESSION_IDLE_MS for
-// tighter security envelopes.
-const IDLE_MS = Math.max(60_000, Number(process.env.SESSION_IDLE_MS) || 30 * 24 * 60 * 60 * 1000);
-// Absolute expiry: hard ceiling regardless of activity. Default 30 days. Set
-// SESSION_ABS_MS=N to enforce a shorter rotation cadence in prod.
-const ABS_MS = Math.max(60_000, Number(process.env.SESSION_ABS_MS) || 30 * 24 * 60 * 60 * 1000);
+// it. Defaults to ~10 years so the only sign-out path in practice is the
+// explicit /api/auth/logout call. Tighter envelopes can be enforced via
+// SESSION_IDLE_MS env override (e.g. 43_200_000 = 12h, 2_592_000_000 = 30d).
+const IDLE_MS = Math.max(60_000, Number(process.env.SESSION_IDLE_MS) || 10 * 365 * 24 * 60 * 60 * 1000);
+// Absolute expiry: hard ceiling regardless of activity. Same default as
+// IDLE_MS so a stale-but-active session is never force-logged-out mid-use.
+// Override with SESSION_ABS_MS for stricter rotation.
+const ABS_MS = Math.max(60_000, Number(process.env.SESSION_ABS_MS) || 10 * 365 * 24 * 60 * 60 * 1000);
 
 // Throttle last_seen_at writes — we don't need DB-level precision for liveness.
 // Threshold ms below which we skip the UPDATE; aligns with the cache TTL so a
