@@ -67,7 +67,7 @@ self.addEventListener("push", (event) => {
   const baseBody = payload.body || "New message";
   const body = count > 1 ? `${baseBody}  (${count} new messages)` : baseBody;
 
-  const icon = payload.avatar ? toAbsoluteUrl(payload.avatar) : "/icons/icon-192.png";
+  const icon = payload.avatar ? toAbsoluteUrl(payload.avatar) : "/icons/icon.jpg";
   const url = payload.url || `/whatsapp?chat=${encodeURIComponent(chatId)}`;
 
   const options = {
