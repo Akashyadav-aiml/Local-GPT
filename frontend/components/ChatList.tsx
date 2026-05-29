@@ -174,16 +174,18 @@ export default function ChatList({
                   {(c.claimedByUserId || (c.tags && c.tags.length > 0)) && (
                     <div className="mt-1 flex items-center gap-1 flex-wrap">
                       {c.claimedByUserId && (
-                        <span className="inline-flex items-center gap-1 text-[10.5px] px-1.5 py-0.5 rounded-full border border-status-warning/40 bg-status-warning/10 text-status-warning font-medium">
-                          <Lock size={9} />
-                          {c.claimedByName || `User ${c.claimedByUserId}`}
+                        <span className="inline-flex items-center gap-1 text-[10.5px] px-1.5 py-0.5 rounded-full border border-status-warning/40 bg-status-warning/10 text-status-warning font-medium max-w-[55%] min-w-0">
+                          <Lock size={9} className="shrink-0" />
+                          <span className="truncate">
+                            {c.claimedByName || `User ${c.claimedByUserId}`}
+                          </span>
                         </span>
                       )}
                       {c.tags?.slice(0, 2).map((t) => (
                         <span
                           key={t.id}
                           className={clsx(
-                            "inline-flex items-center text-[10.5px] px-1.5 py-0.5 rounded-full border font-medium",
+                            "inline-flex items-center text-[10.5px] px-1.5 py-0.5 rounded-full border font-medium max-w-[40%] truncate",
                             TAG_COLOR_MAP[t.color] || TAG_COLOR_MAP.gray
                           )}
                         >

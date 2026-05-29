@@ -1758,7 +1758,7 @@ function Bubble({
         )}
         <div
           className={clsx(
-            "absolute -top-3 transition-opacity flex gap-1 z-30",
+            "absolute -top-3 transition-opacity flex gap-1.5 z-30",
             // Stay visible whenever the bubble is hovered, the touch
             // actions sheet is open, OR the reaction picker is open.
             // Without the reactOpen override the toolbar's
@@ -1775,7 +1775,7 @@ function Bubble({
             <button
               type="button"
               onClick={onReply}
-              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-6 h-6 inline-flex items-center justify-center shadow"
+              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-7 h-7 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
               title="reply"
               aria-label="reply"
             >
@@ -1787,7 +1787,7 @@ function Bubble({
               <button
                 type="button"
                 onClick={() => setReactOpen((v) => !v)}
-                className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-6 h-6 inline-flex items-center justify-center shadow"
+                className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-7 h-7 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
                 title="react"
                 aria-label="react"
               >
@@ -1809,7 +1809,7 @@ function Bubble({
                           left edge  to anchor (`left-0`),  grow RIGHT. */}
                   <div
                     className={clsx(
-                      "absolute z-40 bottom-full mb-1 bg-bg-surface border border-border-subtle rounded-full shadow-lg px-1.5 py-1 flex gap-0.5",
+                      "absolute z-40 bottom-full mb-1 max-w-[calc(100vw-1rem)] bg-bg-surface border border-border-subtle rounded-full shadow-lg px-1.5 py-1 flex gap-0.5",
                       me ? "right-0" : "left-0"
                     )}
                   >
@@ -1821,7 +1821,7 @@ function Bubble({
                           setReactOpen(false);
                           onReact(emoji);
                         }}
-                        className="text-[16px] hover:scale-125 transition-transform px-1"
+                        className="text-[20px] leading-none hover:scale-125 active:scale-110 transition-transform px-1.5 py-0.5 touch-manipulation"
                       >
                         {emoji}
                       </button>
@@ -1835,7 +1835,7 @@ function Bubble({
             <button
               type="button"
               onClick={onForward}
-              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-6 h-6 inline-flex items-center justify-center shadow"
+              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-7 h-7 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
               title="forward"
               aria-label="forward"
             >
@@ -1869,7 +1869,7 @@ function Bubble({
                   onDelete(choices[idx].scope);
                 }
               }}
-              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-status-error rounded-full w-6 h-6 inline-flex items-center justify-center shadow"
+              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-status-error rounded-full w-7 h-7 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
               title="delete"
               aria-label="delete"
             >
@@ -2153,12 +2153,13 @@ function EmojiPickerLazy({ onPick }: { onPick: (emoji: string) => void }) {
   }
   const { data, Picker } = mod;
   return (
-    <div className="max-h-[320px] overflow-hidden">
+    <div className="max-h-[min(320px,45vh)] max-w-[calc(100vw-1rem)] overflow-hidden">
       <Picker
         data={data}
         previewPosition="none"
         skinTonePosition="search"
         navPosition="bottom"
+        dynamicWidth={true}
         emojiSize={22}
         emojiButtonSize={32}
         onEmojiSelect={(e: any) => onPick(e.native || "")}

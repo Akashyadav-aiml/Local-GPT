@@ -169,7 +169,7 @@ function Viewer({
           onClick={onClose}
           aria-label="Close viewer"
           title="Close (Esc)"
-          className="w-9 h-9 inline-flex items-center justify-center rounded-full hover:bg-white/10 transition-colors"
+          className="w-10 h-10 inline-flex items-center justify-center rounded-full hover:bg-white/10 active:bg-white/20 transition-colors"
         >
           <X size={20} />
         </button>
@@ -181,7 +181,7 @@ function Viewer({
               onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
               aria-label="Zoom out"
               title="Zoom out"
-              className="w-9 h-9 inline-flex items-center justify-center rounded-full hover:bg-white/10 transition-colors"
+              className="w-10 h-10 inline-flex items-center justify-center rounded-full hover:bg-white/10 active:bg-white/20 transition-colors"
             >
               <ZoomOut size={18} />
             </button>
@@ -190,7 +190,7 @@ function Viewer({
               onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}
               aria-label="Zoom in"
               title="Zoom in"
-              className="w-9 h-9 inline-flex items-center justify-center rounded-full hover:bg-white/10 transition-colors"
+              className="w-10 h-10 inline-flex items-center justify-center rounded-full hover:bg-white/10 active:bg-white/20 transition-colors"
             >
               <ZoomIn size={18} />
             </button>
@@ -201,7 +201,7 @@ function Viewer({
           download={m.filename || ""}
           aria-label="Download"
           title="Download"
-          className="w-9 h-9 inline-flex items-center justify-center rounded-full hover:bg-white/10 transition-colors"
+          className="w-10 h-10 inline-flex items-center justify-center rounded-full hover:bg-white/10 active:bg-white/20 transition-colors"
           onClick={(e) => e.stopPropagation()}
         >
           <Download size={18} />

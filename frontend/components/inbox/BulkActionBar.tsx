@@ -97,7 +97,7 @@ export default function BulkActionBar({
         {statusOpen && (
           <>
             <div className="fixed inset-0 z-30" onClick={() => setStatusOpen(false)} />
-            <ul className="absolute z-40 mt-1 left-0 min-w-[140px] bg-bg-surface border border-border-subtle rounded-md shadow-lg py-1">
+            <ul className="absolute z-40 mt-1 left-0 min-w-[140px] max-w-[calc(100vw-1.5rem)] bg-bg-surface border border-border-subtle rounded-md shadow-lg py-1">
               {["open", "in_progress", "resolved", "closed"].map((s) => (
                 <li key={s}>
                   <button
@@ -129,7 +129,7 @@ export default function BulkActionBar({
         {tagOpen && (
           <>
             <div className="fixed inset-0 z-30" onClick={() => setTagOpen(false)} />
-            <ul className="absolute z-40 mt-1 left-0 min-w-[160px] bg-bg-surface border border-border-subtle rounded-md shadow-lg py-1 max-h-[240px] overflow-y-auto">
+            <ul className="absolute z-40 mt-1 left-0 min-w-[160px] max-w-[calc(100vw-1.5rem)] bg-bg-surface border border-border-subtle rounded-md shadow-lg py-1 max-h-[240px] overflow-y-auto">
               {tags.map((t) => (
                 <li key={t.id}>
                   <button

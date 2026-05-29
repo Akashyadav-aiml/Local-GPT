@@ -326,7 +326,7 @@ export default function WhatsAppWidget() {
                       value={filter}
                       onChange={(e) => setFilter(e.target.value)}
                       placeholder="Search or start new chat"
-                      className="bg-transparent flex-1 px-3 py-2 text-[14px] outline-none text-wa-text placeholder:text-wa-text-muted"
+                      className="bg-transparent flex-1 px-3 py-2 text-base md:text-[14px] outline-none text-wa-text placeholder:text-wa-text-muted"
                       aria-label="search chats"
                     />
                     <button
