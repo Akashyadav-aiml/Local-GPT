@@ -630,8 +630,15 @@ router.get(
       const pnJid = pnJidOf(p);
       const c =
         contactsByJid.get(p.jid) || (pnJid ? contactsByJid.get(pnJid) : null) || {};
-      // Prefer the real phone JID's local part over a raw @lid number.
-      const phoneLocal = String(pnJid || p.jid || "").split("@")[0] || null;
+      // Only derive a phone local-part from a real PN JID (s.whatsapp.net).
+      // The `@lid` namespace carries WhatsApp's privacy aliases — those
+      // digits are NOT a phone number and surfacing them as one paints a
+      // fake `+<lid-digits>` under the member name (see Contact Info
+      // drawer regression). When no PN mapping is known, leave the field
+      // null so the UI just shows the saved/push name without a phone
+      // line; the member still has the LID-keyed contact row for any
+      // future PN backfill.
+      const phoneLocal = pnJid ? String(pnJid).split("@")[0] : null;
       return {
         jid: p.jid,
         phoneNumber: c.phone || phoneLocal,

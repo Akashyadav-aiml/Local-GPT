@@ -1751,7 +1751,55 @@ class WhatsAppSession {
       secretEncryptedMessage: rawMessage?.message?.secretEncryptedMessage,
     });
 
-    // ----- Edit interception -----
+    // ----- Encrypted-edit recovery (Baileys 6.7+ / 7.0 + WA 2024+ groups) -----
+    // Newer WhatsApp builds wrap edits inside a `secretEncryptedMessage`
+    // envelope tagged `secretEncType: MESSAGE_EDIT` (proto enum value 2).
+    // Baileys 7.0.0-rc13 exposes the envelope but ships NO decryptor for
+    // the encPayload, so the new text never reaches our handler through
+    // the standard protocolMessage path.
+    //
+    // Workaround that requires zero crypto: when the envelope arrives we
+    // know `targetMessageKey.id` — the ORIGINAL message id. Trigger a
+    // targeted `fetchMessageHistory` for that chat with the original as
+    // anchor. WhatsApp's server returns the LATEST form of each message,
+    // which means the page will carry the edited text. That page comes
+    // back via `messaging-history.set` → `_persistIncomingMessage` →
+    // `insertMessage`, which already detects same-id-different-text and
+    // returns `{ edited: true }`. `_persistInBackground` then emits the
+    // existing `message-update` event and the bubble swaps in place.
+    //
+    // No new logic added downstream — we just kick the request that
+    // gives the existing pipeline the data it needs.
+    const secretEnv = rawMessage?.message?.secretEncryptedMessage;
+    const isSecretEdit =
+      secretEnv &&
+      (secretEnv.secretEncType === 2 ||
+        secretEnv.secretEncType === "MESSAGE_EDIT");
+    if (isSecretEdit) {
+      // Baileys 7.0.0-rc13 exposes the envelope but ships NO decryptor
+      // for `encPayload`. The new edit text stays encrypted bytes that
+      // we can't extract here — empirically verified:
+      //   * `fetchMessageHistory` doesn't return the edited form
+      //   * no parallel `protocolMessage` MESSAGE_EDIT is delivered
+      //     alongside the secret envelope on group chats
+      // Log + skip the envelope so it isn't persisted as a junk row.
+      // The bubble continues to show the pre-edit text until either
+      // (a) Baileys ships a SecretEncryptedMessage decryptor upstream,
+      // or (b) we implement AES-GCM decryption manually (requires the
+      // correct domain string for the HKDF derivation — unknown).
+      const targetKey = secretEnv.targetMessageKey || {};
+      this.log.info(
+        {
+          targetId: targetKey.id,
+          remoteJid: targetKey.remoteJid || rawMessage.key?.remoteJid,
+          msgId: rawMessage.key?.id,
+        },
+        "wa_secret_edit_unsupported"
+      );
+      return null;
+    }
+
+    // ----- Edit interception (protocolMessage path) -----
     // WhatsApp edits arrive as a fresh WAMessage carrying a protocolMessage
     // with type=MESSAGE_EDIT. The new text + the ORIGINAL message id live
     // inside that envelope. We patch the original row's text + record the
@@ -1830,18 +1878,52 @@ class WhatsAppSession {
 
     const reactPayload = unwrapReaction(rawMessage);
     if (reactPayload) {
+      // For self-reactions (fromMe=true echoes of our own outbound react)
+      // Baileys leaves `key.participant` empty, so unwrapReaction returned
+      // sender=null. But the outbound apply path keys the entry by
+      // `sock.user.id`. If the echo lands with sender=null, the
+      // sender-keyed dedup inside applyReaction can't collapse the
+      // round-trip into one row and the bubble shows `👍 2` after a
+      // single self-react. Pin the echo's sender to the same id our
+      // outbound apply used so the filter matches and the duplicate is
+      // dropped.
+      const echoSender =
+        reactPayload.sender ||
+        (rawMessage?.key?.fromMe ? this.sock?.user?.id || null : null);
       try {
         const next = await applyReaction(this.id, reactPayload.chatId, reactPayload.targetId, {
           emoji: reactPayload.emoji,
-          sender: reactPayload.sender,
+          sender: echoSender,
           ts: reactPayload.ts,
         });
         if (next) {
+          // Use the chat_id the UPDATE actually matched against — when
+          // the inbound reaction's `r.key.remoteJid` is the LID form but
+          // the stored row lives at `<pn>@s.whatsapp.net`, the route
+          // param chat_id no longer matches what connected clients have
+          // open. Emitting with `actualChatId` ensures the bubble in the
+          // user's currently-viewed chat receives the update.
+          const emitChatId = next._chatId || reactPayload.chatId;
           this.emit("message-update", {
             id: reactPayload.targetId,
-            chatId: reactPayload.chatId,
+            chatId: emitChatId,
             reactions: next,
           });
+          this.log.info(
+            {
+              msgId: reactPayload.targetId,
+              chatId: emitChatId,
+              count: next.length,
+              emoji: reactPayload.emoji || "(retract)",
+              sender: reactPayload.sender,
+            },
+            "wa_reaction_inbound_emitted"
+          );
+        } else {
+          this.log.warn(
+            { msgId: reactPayload.targetId, chatId: reactPayload.chatId },
+            "wa_reaction_target_not_found"
+          );
         }
       } catch (e) {
         this.log.debug(
@@ -3107,7 +3189,17 @@ class SessionManager {
         ts: Date.now(),
       });
       if (next) {
-        sess.emit("message-update", { id: msgId, chatId, reactions: next });
+        const emitChatId = next._chatId || chatId;
+        sess.emit("message-update", { id: msgId, chatId: emitChatId, reactions: next });
+        sess.log.info(
+          { msgId, chatId: emitChatId, count: next.length, emoji: emoji || "(retract)" },
+          "wa_reaction_outbound_emitted"
+        );
+      } else {
+        sess.log.warn(
+          { msgId, chatId, emoji },
+          "wa_reaction_target_not_found"
+        );
       }
     } catch (e) {
       sess.log.debug({ err: e?.message, msgId }, "react_local_apply_failed");

@@ -1697,7 +1697,17 @@ function Bubble({
     !!m.senderIsSaved;
 
   return (
-    <div className={clsx("group/bubble flex", me ? "justify-end" : "justify-start")}>
+    // Column layout so the reactions chip rendered as a sibling below
+    // the bubble (NOT absolute) participates in the document flow and
+    // pushes the next message down instead of overlapping it. Side
+    // alignment is preserved via items-end / items-start so the bubble
+    // still sits on the correct edge of the chat panel.
+    <div
+      className={clsx(
+        "group/bubble flex flex-col",
+        me ? "items-end" : "items-start"
+      )}
+    >
       <div
         onClick={() => {
           // Touch devices have no hover state — tap the bubble to reveal
@@ -1786,7 +1796,23 @@ function Bubble({
               {reactOpen && (
                 <>
                   <div className="fixed inset-0 z-30" onClick={() => setReactOpen(false)} />
-                  <div className="absolute z-40 mt-1 right-0 bg-bg-surface border border-border-subtle rounded-full shadow-lg px-1.5 py-1 flex gap-0.5">
+                  {/* Picker pops UPWARD from the smile button (`bottom-full
+                      mb-1`) so it never overlaps the bubble's sender name,
+                      message body, or timestamp. Side-anchoring is chosen
+                      so the picker always grows toward the chat center,
+                      never toward the screen edge — otherwise an incoming
+                      bubble near the left edge of a narrow viewport
+                      clipped the picker off-screen. WhatsApp Web parity:
+                        outgoing (me, bubble on right) → pin picker's
+                          right edge to anchor (`right-0`), grow LEFT;
+                        incoming (!me, bubble on left)  → pin picker's
+                          left edge  to anchor (`left-0`),  grow RIGHT. */}
+                  <div
+                    className={clsx(
+                      "absolute z-40 bottom-full mb-1 bg-bg-surface border border-border-subtle rounded-full shadow-lg px-1.5 py-1 flex gap-0.5",
+                      me ? "right-0" : "left-0"
+                    )}
+                  >
                     {["👍", "❤️", "😂", "😮", "😢", "🙏"].map((emoji) => (
                       <button
                         key={emoji}
@@ -1895,16 +1921,39 @@ function Bubble({
             <MessageBodyText text={m.text} mentions={m.mentions} />
           </div>
         )}
-        <div className="float-right -mb-1 ml-2 mt-0.5 flex items-center gap-1 text-[11px] text-wa-text-muted leading-none">
-          {m.editedAt ? <span className="italic">edited</span> : null}
-          <span>{time}</span>
-          <StatusTick status={m.status} me={me} />
-        </div>
-        <div className="clear-both" />
-        {m.reactions && m.reactions.length > 0 && (
-          <ReactionsChip reactions={m.reactions} />
+        {/* Caption-less media bubbles: render the meta row as a flex
+            block underneath the media instead of a `float-right`. A
+            floated child contributes its own width to the parent's
+            shrink-wrap (w-fit) calculation, which is what was causing
+            the bubble to stretch past the video's natural width with a
+            dead zone for the timestamp. A block-level flex row only
+            contributes its min-content width, so the bubble now hugs
+            the video while the timestamp still sits flush right. */}
+        {isMedia && !m.text ? (
+          <div className="flex justify-end items-center gap-1 px-1.5 pb-0.5 pt-0.5 text-[11px] text-wa-text-muted leading-none">
+            {m.editedAt ? <span className="italic">edited</span> : null}
+            <span>{time}</span>
+            <StatusTick status={m.status} me={me} />
+          </div>
+        ) : (
+          <>
+            <div className="float-right -mb-1 ml-2 mt-0.5 flex items-center gap-1 text-[11px] text-wa-text-muted leading-none">
+              {m.editedAt ? <span className="italic">edited</span> : null}
+              <span>{time}</span>
+              <StatusTick status={m.status} me={me} />
+            </div>
+            <div className="clear-both" />
+          </>
         )}
       </div>
+      {/* Reactions chip rendered as a SIBLING of the bubble inside the
+          column wrapper, not as an absolute child. This keeps it
+          attached to the same parent, stays aligned with the bubble's
+          edge via the wrapper's items-end / items-start, and pushes
+          the next message down instead of floating over it. */}
+      {m.reactions && m.reactions.length > 0 && (
+        <ReactionsChip reactions={m.reactions} me={me} />
+      )}
     </div>
   );
 }
@@ -2006,7 +2055,13 @@ function QuotedBlock({
   );
 }
 
-function ReactionsChip({ reactions }: { reactions: NonNullable<Message["reactions"]> }) {
+function ReactionsChip({
+  reactions,
+  me,
+}: {
+  reactions: NonNullable<Message["reactions"]>;
+  me: boolean;
+}) {
   // Group by emoji and count.
   const grouped = new Map<string, number>();
   for (const r of reactions) {
@@ -2014,13 +2069,43 @@ function ReactionsChip({ reactions }: { reactions: NonNullable<Message["reaction
     grouped.set(r.emoji, (grouped.get(r.emoji) || 0) + 1);
   }
   if (grouped.size === 0) return null;
+  // Pill kisses the bubble's bottom corner the same way WhatsApp Web
+  // does it. Mechanics:
+  //   * `-mt-3` pulls the chip up ~12px so roughly the top half overlaps
+  //     the bubble (creates the "attached" look).
+  //   * `mr-3` for outgoing / `ml-3` for incoming insets the chip from
+  //     the bubble's outer edge so it hugs the chat-side corner.
+  //   * `mb-2` reserves clear space below so the chip never overlaps
+  //     the next message.
+  //   * `z-10` floats it above the bubble's own background; the bubble
+  //     has its own corner clipping so the chip sits cleanly on the
+  //     border seam.
+  // Sibling-in-column layout means the chip still participates in
+  // document flow — it scrolls with the bubble, never overlaps adjacent
+  // messages, and survives refresh because the data lives on `m.reactions`.
+  // The chip is pulled up `-14px` (≈60% of its own height) so it
+  // clearly overlaps the bubble's bottom edge — the WhatsApp Web
+  // "kiss". A 2-pixel border in the surface color isolates the chip
+  // from the bubble's color so the join reads cleanly, and `mb-2`
+  // keeps a comfortable gap to the next message. Side anchoring
+  // matches the bubble: outgoing chip pinned to the right edge
+  // (`mr-2`), incoming chip pinned to the left edge (`ml-2`).
+  // Sibling-in-column DOM means the chip scrolls with the bubble,
+  // never floats over neighbours.
   return (
-    <div className="absolute -bottom-3 right-2 inline-flex items-center gap-0.5 bg-bg-elevated border border-border-subtle rounded-full px-1.5 py-0.5 shadow-sm">
+    <div
+      className={clsx(
+        "-mt-[14px] mb-2 inline-flex items-center gap-1 bg-bg-elevated border-2 border-bg-surface rounded-full px-2 py-0.5 shadow-md z-10",
+        me ? "mr-2" : "ml-2"
+      )}
+    >
       {[...grouped.entries()].map(([emoji, count]) => (
-        <span key={emoji} className="text-[12px] leading-none">
-          {emoji}
+        <span key={emoji} className="text-[13px] leading-none inline-flex items-center">
+          <span>{emoji}</span>
           {count > 1 && (
-            <span className="ml-0.5 text-[10px] text-text-tertiary">{count}</span>
+            <span className="ml-0.5 text-[11px] font-medium text-text-secondary">
+              {count}
+            </span>
           )}
         </span>
       ))}
@@ -2170,17 +2255,7 @@ function MediaSlot({
 function InlineMedia({ m, src }: { m: Message; src: string }) {
   if (m.type === "image") return <ImageMedia src={src} m={m} />;
   if (m.type === "sticker") return <StickerMedia src={src} m={m} />;
-  if (m.type === "video") {
-    return (
-      <video
-        src={src}
-        controls
-        preload="metadata"
-        playsInline
-        className="block rounded-md mb-1 h-auto w-auto max-h-80 max-w-full bg-black"
-      />
-    );
-  }
+  if (m.type === "video") return <VideoMedia src={src} m={m} />;
   if (m.type === "audio") {
     // Width matches the document tile (260px) so a chat with mixed audio +
     // doc messages renders consistent column edges. No background here —
@@ -2307,6 +2382,39 @@ function StickerMedia({ src, m }: { src: string; m: Message }) {
       onClick={() => viewer?.open(m)}
       className="block mb-1 h-32 w-32 object-contain cursor-pointer"
     />
+  );
+}
+
+// Inline-bubble video preview. Renders the first frame as a static
+// thumbnail (preload="metadata" + muted) with a centered play-icon
+// overlay; click anywhere on the thumbnail opens the message in the
+// shared MediaViewer modal, mirroring ImageMedia. The <video> element
+// itself has `pointer-events-none` so it doesn't intercept clicks
+// before they reach the wrapper, and `controls` is intentionally
+// omitted — full playback happens inside the viewer (which already
+// renders `<video autoPlay controls>` for type === "video").
+function VideoMedia({ src, m }: { src: string; m: Message }) {
+  const viewer = useMediaViewer();
+  return (
+    <div
+      onClick={() => viewer?.open(m)}
+      className="relative inline-block mb-1 cursor-pointer rounded-md overflow-hidden"
+    >
+      <video
+        src={src}
+        preload="metadata"
+        playsInline
+        muted
+        className="block h-auto w-auto max-h-80 max-w-full bg-black pointer-events-none"
+      />
+      <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+        <div className="bg-black/60 rounded-full w-12 h-12 flex items-center justify-center shadow-lg">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="white" aria-hidden="true">
+            <path d="M8 5v14l11-7z" />
+          </svg>
+        </div>
+      </div>
+    </div>
   );
 }
 
