@@ -32,6 +32,7 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   getAggregateVotesInPollMessage,
   generateMessageID,
+  proto,
 } from "@whiskeysockets/baileys";
 
 import {
@@ -358,6 +359,17 @@ class WhatsAppSession {
     // when an original never lands (e.g. blocked / out-of-window edit).
     this.pendingEdits = new Map();
     this.PENDING_EDIT_TTL_MS = 5 * 60 * 1000;
+    // Per-message `messageContextInfo.messageSecret` cache (msgId -> Buffer).
+    // WhatsApp encrypts edits to our own/group messages inside
+    // `secretEncryptedMessage` using a key derived from the ORIGINAL
+    // message's 32-byte messageSecret. We capture it at ingest (it rides in
+    // the original's messageContextInfo) so `_applySecretEdit` can decrypt
+    // the edit later. Bounded FIFO so it can't grow unbounded.
+    this._messageSecrets = new Map();
+    this.MESSAGE_SECRET_MAX = 5000;
+    // Secret-edit dedup: don't re-run the (cheap but pointless) decrypt
+    // search for the same target on every history replay.
+    this._secretEditSeen = new Set();
     this.stopped = false;
 
     // Coalesced chat-list rebroadcast — same trick as before but scoped to room.
@@ -489,6 +501,231 @@ class WhatsAppSession {
         "wa_message_edit_flush_failed"
       );
     }
+  }
+
+  // ---- secretEncryptedMessage edit decryption (Baileys 7 gap) ----
+
+  // Normalize a proto `bytes` field to a Buffer regardless of how it was
+  // decoded/serialized (Uint8Array, Buffer, base64 string, {type,data}).
+  _toBuf(v) {
+    if (!v) return null;
+    if (Buffer.isBuffer(v)) return v;
+    if (v instanceof Uint8Array) return Buffer.from(v);
+    if (typeof v === "string") return Buffer.from(v, "base64");
+    if (v.type === "Buffer" && Array.isArray(v.data)) return Buffer.from(v.data);
+    if (typeof v === "object") {
+      try { return Buffer.from(Object.values(v)); } catch { return null; }
+    }
+    return null;
+  }
+
+  // JID without device suffix (`x:12@s` -> `x@s`). Used to widen the JID
+  // candidate pool for the key-derivation search.
+  _bareJid(j) {
+    if (typeof j !== "string") return j;
+    const at = j.indexOf("@");
+    if (at < 0) return j;
+    return j.slice(0, at).split(":")[0] + "@" + j.slice(at + 1);
+  }
+
+  // Cache the original message's 32-byte messageSecret so a later
+  // secretEncryptedMessage edit targeting this id can be decrypted.
+  _cacheMessageSecret(rawMessage) {
+    try {
+      const id = rawMessage?.key?.id;
+      if (!id || this._messageSecrets.has(id)) return;
+      const body = unwrapMessage(rawMessage?.message);
+      const secret =
+        body?.messageContextInfo?.messageSecret ||
+        rawMessage?.message?.messageContextInfo?.messageSecret;
+      const buf = this._toBuf(secret);
+      if (!buf || buf.length === 0) return;
+      if (this._messageSecrets.size >= this.MESSAGE_SECRET_MAX) {
+        const first = this._messageSecrets.keys().next().value;
+        this._messageSecrets.delete(first);
+      }
+      this._messageSecrets.set(id, buf);
+    } catch { /* never break ingest on cache failure */ }
+  }
+
+  _gcmDecrypt(ciphertext, key, iv, aad) {
+    const tag = ciphertext.subarray(ciphertext.length - 16);
+    const enc = ciphertext.subarray(0, ciphertext.length - 16);
+    const d = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    d.setAAD(aad);
+    d.setAuthTag(tag);
+    return Buffer.concat([d.update(enc), d.final()]);
+  }
+
+  _extractEditedText(buf) {
+    try {
+      const msg = proto.Message.decode(buf);
+      const inner = unwrapMessage(msg);
+      return (
+        inner?.conversation ||
+        inner?.extendedTextMessage?.text ||
+        inner?.imageMessage?.caption ||
+        inner?.videoMessage?.caption ||
+        inner?.documentMessage?.caption ||
+        ""
+      );
+    } catch {
+      return "";
+    }
+  }
+
+  // Try to decrypt a secretEncryptedMessage edit. AES-256-GCM is
+  // authenticated, so the CORRECT key-derivation + AAD combination
+  // decrypts cleanly while every wrong combo throws — i.e. the GCM auth
+  // tag is the oracle that tells us which scheme WhatsApp used. We sweep a
+  // bounded candidate set (HKDF-SHA256 over the messageSecret, mirroring
+  // Baileys' poll/event-secret derivation, across plausible info-string +
+  // AAD shapes). Returns { text, scheme } on success, else null.
+  _decryptSecretEdit(secret, payload, iv, targetId, targetKey, rawMessage) {
+    const zeros = Buffer.alloc(32);
+    const k = rawMessage?.key || {};
+    const jidSet = new Set();
+    for (const j of [
+      targetKey.remoteJid,
+      targetKey.participant,
+      k.participant,
+      k.participantAlt,
+      k.remoteJid,
+      this.sock?.user?.id,
+      this.sock?.user?.lid,
+    ]) {
+      if (!j) continue;
+      jidSet.add(j);
+      jidSet.add(this._bareJid(j));
+    }
+    const jids = [...jidSet];
+    const domains = [
+      "Message Edit",
+      "WhatsApp Message Edit",
+      "Message Edit Secret",
+      "Edit",
+      "Edited Message",
+      "Comment",
+      "Comment Secret",
+      "Poll Vote",
+      "Event Response",
+      "WhatsApp Secret Message",
+      "Secret Message",
+    ];
+    const infos = [];
+    for (const d of domains) {
+      infos.push(Buffer.from(targetId + d));
+      infos.push(Buffer.from(d));
+      for (const j of jids) {
+        infos.push(Buffer.from(targetId + j + d));
+        infos.push(Buffer.from(targetId + d + j));
+      }
+    }
+    const aads = [Buffer.alloc(0), Buffer.from(targetId)];
+    for (const j of jids) aads.push(Buffer.from(`${targetId} ${j}`));
+    for (const info of infos) {
+      let key;
+      try {
+        key = Buffer.from(crypto.hkdfSync("sha256", secret, zeros, info, 32));
+      } catch {
+        continue;
+      }
+      for (const aad of aads) {
+        try {
+          const pt = this._gcmDecrypt(payload, key, iv, aad);
+          const text = this._extractEditedText(pt);
+          if (text) {
+            return {
+              text,
+              scheme: `hkdf|info=${info.toString().slice(0, 48)}|aadlen=${aad.length}`,
+            };
+          }
+        } catch {
+          /* wrong combo — GCM tag mismatch; keep searching */
+        }
+      }
+    }
+    return null;
+  }
+
+  async _applySecretEdit(secretEnv, rawMessage) {
+    const targetKey = secretEnv?.targetMessageKey || {};
+    const targetId = targetKey.id;
+    if (!targetId) return { applied: false, reason: "no_target" };
+    const secret = this._messageSecrets.get(targetId);
+    // No secret yet (edit raced ahead of original, or original predates
+    // this process) — don't mark seen so a later delivery can retry.
+    if (!secret) return { applied: false, reason: "no_secret" };
+    if (this._secretEditSeen.has(targetId))
+      return { applied: false, reason: "already_attempted" };
+    const payload = this._toBuf(secretEnv.encPayload);
+    const iv = this._toBuf(secretEnv.encIv);
+    if (!payload || !iv) return { applied: false, reason: "no_payload" };
+    this._secretEditSeen.add(targetId);
+    const decoded = this._decryptSecretEdit(
+      secret,
+      payload,
+      iv,
+      targetId,
+      targetKey,
+      rawMessage
+    );
+    if (!decoded) {
+      // No candidate scheme matched. Dump the raw material (local debug
+      // log only) so the exact derivation can be cracked offline against
+      // the known edited text, then folded into the candidate set above.
+      editDebug({
+        ts: Date.now(),
+        sessionId: this.id,
+        event: "secret-edit-undecrypted",
+        targetId,
+        remoteJid: targetKey.remoteJid,
+        secretB64: secret.toString("base64"),
+        payloadB64: payload.toString("base64"),
+        ivB64: iv.toString("base64"),
+        editorKey: rawMessage?.key,
+        selfId: this.sock?.user?.id,
+        selfLid: this.sock?.user?.lid,
+      });
+      return { applied: false, reason: "no_scheme_matched" };
+    }
+    const chatId = await this._resolveChatIdForUpdate({
+      id: targetId,
+      remoteJid: targetKey.remoteJid,
+    });
+    const editedAt = Number(rawMessage?.messageTimestamp) * 1000 || Date.now();
+    const applied = await applyMessageEdit(
+      this.id,
+      chatId,
+      targetId,
+      decoded.text,
+      editedAt
+    );
+    if (applied?.applied) {
+      const actualChatId = applied.chat_id || chatId;
+      this.emit("message-update", {
+        id: targetId,
+        chatId: actualChatId,
+        text: applied.text,
+        preview: applied.preview,
+        editedAt,
+      });
+      this._emitChatDelta(actualChatId);
+      this.log.info(
+        { targetId, chatId: actualChatId, scheme: decoded.scheme },
+        "wa_secret_edit_decrypted"
+      );
+      return { applied: true, scheme: decoded.scheme };
+    }
+    if (applied?.missing) {
+      this._bufferPendingEdit(targetId, {
+        chatId,
+        text: decoded.text,
+        editedAt,
+      });
+      return { applied: false, reason: "target_missing_buffered" };
+    }
+    return { applied: false, reason: applied?.stale ? "stale" : "apply_failed" };
   }
 
   authDir() {
@@ -1722,6 +1959,11 @@ class WhatsAppSession {
   async _persistIncomingMessage(rawMessage, opts = {}) {
     const { source = "live", type, emit = true, bump = true, incUnread } = opts;
 
+    // Capture the per-message secret (rides in messageContextInfo on the
+    // ORIGINAL message) so a later `secretEncryptedMessage` edit targeting
+    // this id can be decrypted. Cheap, runs for every message.
+    this._cacheMessageSecret(rawMessage);
+
     // ----- Reaction interception -----
     // Reaction messages used to fall into SKIP_MESSAGE_KEYS and silently drop.
     // Now we intercept them BEFORE _normalize so the emoji/retract is folded
@@ -1776,26 +2018,42 @@ class WhatsAppSession {
       (secretEnv.secretEncType === 2 ||
         secretEnv.secretEncType === "MESSAGE_EDIT");
     if (isSecretEdit) {
-      // Baileys 7.0.0-rc13 exposes the envelope but ships NO decryptor
-      // for `encPayload`. The new edit text stays encrypted bytes that
-      // we can't extract here — empirically verified:
-      //   * `fetchMessageHistory` doesn't return the edited form
-      //   * no parallel `protocolMessage` MESSAGE_EDIT is delivered
-      //     alongside the secret envelope on group chats
-      // Log + skip the envelope so it isn't persisted as a junk row.
-      // The bubble continues to show the pre-edit text until either
-      // (a) Baileys ships a SecretEncryptedMessage decryptor upstream,
-      // or (b) we implement AES-GCM decryption manually (requires the
-      // correct domain string for the HKDF derivation — unknown).
+      // Edits to our OWN messages (and some group edits) arrive here wrapped
+      // in `secretEncryptedMessage` (secretEncType=MESSAGE_EDIT). Baileys
+      // 7.0.0-rc13 ships no decryptor. Re-requesting the original via
+      // requestPlaceholderResend was tried and WhatsApp returns NOT_FOUND,
+      // so the only path to the edited text is decrypting `encPayload`
+      // in-process using the ORIGINAL message's messageSecret — handled by
+      // applySecretEdit() below when the secret is available.
       const targetKey = secretEnv.targetMessageKey || {};
-      this.log.info(
-        {
-          targetId: targetKey.id,
-          remoteJid: targetKey.remoteJid || rawMessage.key?.remoteJid,
-          msgId: rawMessage.key?.id,
-        },
-        "wa_secret_edit_unsupported"
+      const applied = await this._applySecretEdit(secretEnv, rawMessage).catch(
+        (e) => {
+          this.log.warn(
+            { err: e?.message, targetId: targetKey.id },
+            "wa_secret_edit_decrypt_failed"
+          );
+          return null;
+        }
       );
+      editDebug({
+        ts: Date.now(),
+        sessionId: this.id,
+        event: "secret-edit",
+        targetId: targetKey.id,
+        remoteJid: targetKey.remoteJid || rawMessage.key?.remoteJid,
+        applied: applied || null,
+      });
+      if (!applied?.applied) {
+        this.log.info(
+          {
+            targetId: targetKey.id,
+            remoteJid: targetKey.remoteJid || rawMessage.key?.remoteJid,
+            reason: applied?.reason || "decrypt_unavailable",
+          },
+          "wa_secret_edit_unsupported"
+        );
+      }
+      // Never persist the encrypted envelope itself as a message row.
       return null;
     }
 
