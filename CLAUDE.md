@@ -24,7 +24,7 @@ Act as Principal Engineer / Senior Full Stack Dev / Systems Architect / Producti
 
 > **Git history starts at `Initial commit`.** This is a git repo with remote `origin`; current work branch is `feat/notifications-hardening` (off `main`). The branch has grown past the original two commits (the squashed `653422c Initial commit` + the `d09ca56` notifications/hardening commit) with subsequent feat/fix/docs work, but there is **no pre-history before `Initial commit`**. So any instruction below to `git show <prev-sha>:…` or "fetch from git history" still cannot recover files that were never committed here (`.specify/` tree, constitution, `render.yaml`, `DEPLOY.md`, `specs/005-shared-company-inbox/`, etc.) — they are gone unless re-supplied. The original lineage was branch `002-whatsapp-portal-v2`; treat references to it as historical context only.
 
-Stack: Next.js 14 (App Router) + React 18 + TS + Tailwind on the frontend; Node 20 (engines `>=20 <25`) + Express 4 + Socket.IO + Baileys 6.7 (`@whiskeysockets/baileys`) on the backend; PostgreSQL 14+.
+Stack: Next.js 14 (App Router) + React 18 + TS + Tailwind on the frontend; Node 20 (engines `>=20 <25`) + Express 4 + Socket.IO + Baileys 7 (`@whiskeysockets/baileys@^7.0.0-rc13`) on the backend; PostgreSQL 14+.
 
 Frontend client libs already in `frontend/package.json` — prefer these before adding new ones: `sonner` (toasts), `lucide-react` (icons), `framer-motion` (animations), `recharts` (charts), `clsx` (class merge), `emoji-mart` + `@emoji-mart/data` + `@emoji-mart/react` (composer emoji picker).
 
@@ -178,6 +178,12 @@ Feeds `/admin/system-health` and external uptime probes. `wa_alert` socket emit 
 
 All WA routers share one `sessionManager` (`src/whatsapp/sessionManager.js`). Multi-tenant by `session_id`; every chat/message/media path scopes by it. Baileys hardening: `makeCacheableSignalKeyStore`, group metadata `NodeCache` (5min TTL), `getMessage` callback backed by `getMessageRaw`, exponential reconnect backoff with jitter (2s→60s), identity-change `purgeSessionData` on phone swap, `markOnlineOnConnect: false`, `sock.rejectCall` on every offer, only `@s.whatsapp.net` + `@g.us` persisted (LID/bot dropped at ingest), `baileysLogger` no-op (its real logger leaks message bodies).
 
+### Reactions, edits, mention resolution (all in `sessionManager.js` + `db.js`)
+
+- **Reactions** (`applyReaction` in `db.js`): one row per `(message, sender)` — re-reacting overwrites, an empty emoji retracts. Two LID/PN gotchas baked in: (1) the stored `chat_id` form may differ from the route param, so there's a chat-id-agnostic fallback SELECT that returns the real chat id via a non-enumerable `_chatId` tag so the caller emits `message-update` to the right `wa:<sessionId>` room; (2) **never** run `safeText` on the emoji — reaction codepoints live above U+00FF and `safeText` would collapse them to `""`, which reads as a retract. Self-react echoes resolve sender to `sock.user.id` (Baileys leaves `key.participant` empty for `fromMe`) so local-apply + WA-echo dedup to one row.
+- **Edits** (`extractProtocolEdit` + `applyMessageEdit`): edit envelopes are unwrapped through `MESSAGE_WRAPPERS` (deviceSent / ephemeral / viewOnce / secretEncrypted) before probing `protocolMessage`; ordering uses `protocolMessage.timestampMs`. `applyMessageEdit` is idempotent via a WHERE-clause guard and returns `{applied, stale, missing, text, preview, chat_id}` so the caller can tell "applied" from "older edit ignored" from "target not found". Unrecognized wrap shapes are captured to an edit-debug JSONL for diagnosis.
+- **Group mention names**: `getMessages` / `getAllChats` / `getChatById` (read path) and `resolveMentionsForText` (live socket-emit path) chain three lookups — `contacts@lid` → `group_metadata.participants` PN → `contacts@s.whatsapp.net`, then fall back to participant `name`/`verifiedName`/`notify`. Keep the read-path and emit-path chains identical or an optimistic bubble will paint a different name than the REST refetch.
+
 ### Realtime
 
 Socket.IO with `connectionStateRecovery` (2min). Auth from session cookie via io middleware in `server.js`. Rooms:
@@ -204,12 +210,14 @@ requireAuth(), requireSessionOwner()?, requireCsrf(), requireRole('admin'|'opera
 
 Middleware in `src/middleware/`. Login lockout in `src/auth/lockout.js`. Audit log in `src/auth/audit.js`. Activity events get `recordActivity()` + a `role:admin` socket emit. Optional admin self-recovery via `AUTH_RECOVERY_SECRET` (≥32 chars) — unset disables `/forgot-password`.
 
+**Sessions don't auto-expire on inactivity** (`src/auth/sessions.js`): default idle/absolute TTLs are ~10 years and cookie `Max-Age` defaults to 400 days (Chrome's hard cap). Once signed in, the only ways out are explicit logout, admin revoke, or password change. Tighten with `SESSION_IDLE_MS` / `SESSION_ABS_MS` / `SESSION_COOKIE_MAX_AGE_SECONDS`.
+
 ### Frontend layout
 
 - `frontend/app/` — App Router pages (`login`, `forgot-password`, `me`, `employees`, `whatsapp`, `analytics`, `health-analyzer`, `admin/{activity,agent-performance,departments,presence,settings,tags,users,system-health,whatsapp-status}`, `settings/canned-replies`, root `/`). `/analytics` and `/health-analyzer` are placeholder `EmptyState` stubs ("under construction") — wired into the sidebar but not yet implemented. `/admin/agent-performance` reads `/api/admin/agent-performance`; `/admin/tags` manages the org tag palette; `/settings/canned-replies` edits the per-user + shared canned templates. `/whatsapp` is the inbox; on first authed visit, `AppShell` one-shot redirects `/` → `/whatsapp` (see `frontend/components/shell/AppShell.tsx`).
 - `frontend/components/` — `AuthGate` (also wires `NotificationProvider` + service-worker registration), `WhatsAppWidget` (inline full-page two-pane — list + chat; no floating window, no FAB), `ChatList`, `ChatPanel`, `ChatHeaderMenu` (admin-only chat rename), `ContactInfoPanel`, `inbox/{FilterBar,BulkActionBar}` (status + tag + claim filters; bulk-action toolbar driven by the support-CRM endpoints), `QRLogin`, `Presence*`, `shell/{AppShell,Sidebar,Topbar}`, `ui/{EmptyState,...}`.
 - `frontend/lib/` — `api.ts`, `auth.ts`, `socket.ts`, `realtime.tsx`, `company-session.tsx`, `session-context.tsx`, `notification-context.tsx`, `notification-sound.ts`, `push.ts`, `hooks/{useChats,useMessages,useSyncState,useChatLock,useTypingIndicator,useViewingByChat,useNotifications,useRepairState}`.
-- `frontend/public/` — `sw.js` (push service worker; handles `push` + notification-click), `manifest.webmanifest`, `icons/icon.svg` (placeholder; production needs PNG sizes per `frontend/public/icons/README.md`).
+- `frontend/public/` — `sw.js` (push service worker; handles `push` + notification-click), `manifest.webmanifest`, `icons/icon.jpg` (brand icon used by the manifest + PWA install; see `frontend/public/icons/README.md` for the still-recommended per-size PNG set).
 - `frontend/next.config.js` — rewrites `/api/*`, `/media/*`, `/socket.io/*` to `BACKEND_URL` so cookies stay first-party. **Two** `/socket.io/` rewrites: a literal `/socket.io/` (Next 14 collapses the trailing slash on `:path*` matching empty, breaking the polling handshake) plus `/socket.io/:path+`. `skipTrailingSlashRedirect: true` is load-bearing — don't toggle.
 
 ## Conventions (load-bearing)
@@ -253,6 +261,8 @@ These structured log keys (pino, via `this.log` in `WhatsAppSession` or top-leve
 | `wa_message_persisted` | DEBUG | one row inserted via `_persistIncomingMessage` | `id`, `chatId`, `type`, `fromMe`, `source` |
 | `wa_message_skipped` | DEBUG | `_normalize` returned null (lid/bot/protocol/broadcast) | `id`, `reason`, `source` |
 | `wa_message_duplicate` | DEBUG | `insertMessage` hit `ON CONFLICT DO NOTHING` | `id`, `chatId`, `source` |
+| `wa_reaction_outbound_emitted` / `wa_reaction_inbound_emitted` | DEBUG | `applyReaction` updated a row and emitted `message-update` (local-apply vs WA echo) | `chatId`, `msgId`, `emoji` |
+| `wa_reaction_target_not_found` | WARN | reaction arrived for a message id not in `messages` (even after the chat-id-agnostic fallback SELECT) | `msgId` |
 | `media_downloaded` | DEBUG | `downloadAndPersistMedia` wrote file | `sessionId`, `chatId`, `msgId`, `bytes`, `relUrl` |
 | `media_download_failed` | WARN/ERROR | download failed (`expired:true` for 410 TTL) | `err`, `sessionId`, `chatId`, `msgId`, `expired` |
 | `eager_media_failed` | ERROR | eager hook in `_persistIncomingMessage` rejected | `err`, `msgId`, `chatId` |
