@@ -204,21 +204,27 @@ export function chatInitials(label: string | null | undefined): string {
  * phone. Backward-compatible: old callers that pass only `text` get the
  * phone-only behavior unchanged.
  *
- * Per-token priority:
+ * Per-token priority (mirrors db.js getMessages.mentions COALESCE):
  *   1. mentions[digits].name             → "@<Name>"
- *   2. formatPhoneNumber(digits)         → "@+CC NN NN NNNN"
- *   3. 8+ digits, not 120363* namespace  → "@+<digits>"
- *   4. otherwise                         → "@<digits>" verbatim
+ *      (custom_name → saved → push_name → verified_name → notify)
+ *   2. mentions[digits].phone            → "@+<real phone>"
+ *      (real phone from a contact row; must beat formatPhoneNumber
+ *       below because `digits` may be a LID alias not a real phone)
+ *   3. formatPhoneNumber(digits)         → "@+CC NN NN NNNN"
+ *      (last-resort cosmetic format when no mentions row matched)
+ *   4. 8+ digits, not 120363* namespace  → "@+<digits>"
+ *   5. otherwise                         → "@<digits>" verbatim
  */
 export function renderMentionedText(
   text: string | null | undefined,
-  mentions?: Array<{ digits: string; name: string | null }>,
+  mentions?: Array<{ digits: string; name: string | null; phone?: string | null }>,
 ): string {
   if (!text) return "";
   return text.replace(/@(\d{8,15})\b/g, (raw, digits) => {
     if (digits.startsWith("120363")) return raw;
     const resolved = mentions?.find((x) => x.digits === digits);
     if (resolved?.name) return `@${resolved.name}`;
+    if (resolved?.phone) return `@${resolved.phone}`;
     const formatted = formatPhoneNumber(digits);
     if (formatted) return `@${formatted}`;
     return `@+${digits}`;

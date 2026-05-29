@@ -148,6 +148,13 @@ export type Message = {
    * inbound-media rows once eager-download has nulled raw_message.
    */
   isForwarded?: boolean;
+  /**
+   * Server timestamp (ms) of the most recent WhatsApp protocol MESSAGE_EDIT
+   * applied to this row. Set by backend `applyMessageEdit`; emitted on
+   * `message-update` socket events. Drives the WhatsApp-Web-style
+   * "edited" tag next to the time. Null/absent for never-edited rows.
+   */
+  editedAt?: number | null;
 };
 
 export type Role = "admin" | "operator" | "viewer";

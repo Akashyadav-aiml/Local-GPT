@@ -45,6 +45,7 @@ import { useChatLock } from "@/lib/hooks/useChatLock";
 import Avatar from "./Avatar";
 import { useAuth } from "./AuthGate";
 import ChatHeaderMenu from "./ChatHeaderMenu";
+import { MediaViewerProvider, useMediaViewer } from "./MediaViewer";
 
 const SUPPORTED_TYPES = new Set(["text", "image", "document"]);
 
@@ -665,6 +666,7 @@ export default function ChatPanel({
   const displayName = prettyName(chat.name || chat.id);
 
   return (
+    <MediaViewerProvider sessionId={sessionId} messages={messages}>
     <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-wa-chat">
       {!embedded && (
         <div className="h-[60px] px-4 flex items-center gap-3 border-b border-wa-divider bg-wa-header">
@@ -1118,6 +1120,7 @@ export default function ChatPanel({
         />
       )}
     </div>
+    </MediaViewerProvider>
   );
 }
 
@@ -1711,10 +1714,14 @@ function Bubble({
           // own mobile bubble width); desktop tightens to 65% so a wide
           // screen doesn't render a single-row bubble that spans half the
           // monitor.
-          "relative max-w-[85%] md:max-w-[65%] min-w-0 text-[14.2px] leading-[19px] whitespace-pre-wrap [overflow-wrap:anywhere]",
-          // Tight padding for media so the bubble wraps the preview/tile
-          // instead of framing it in empty space; text keeps its roomier pad.
-          isMedia ? "p-1" : "px-2.5 py-1.5",
+          "relative min-w-0 text-[14.2px] leading-[19px] whitespace-pre-wrap [overflow-wrap:anywhere]",
+          // Media bubbles hug their preview (w-fit) and cap at a WhatsApp-
+          // Web-style ~400px so a landscape photo doesn't span 65% of a
+          // wide monitor; caption wraps to the image's width below it.
+          // Text bubbles keep the roomier text padding and looser cap.
+          isMedia
+            ? "p-1 w-fit max-w-[85%] md:max-w-[400px]"
+            : "px-2.5 py-1.5 max-w-[85%] md:max-w-[65%]",
           me ? "bg-wa-out text-wa-text" : "bg-wa-in text-wa-text",
           grouped
             ? "rounded-bubble"
@@ -1889,6 +1896,7 @@ function Bubble({
           </div>
         )}
         <div className="float-right -mb-1 ml-2 mt-0.5 flex items-center gap-1 text-[11px] text-wa-text-muted leading-none">
+          {m.editedAt ? <span className="italic">edited</span> : null}
           <span>{time}</span>
           <StatusTick status={m.status} me={me} />
         </div>
@@ -1906,11 +1914,23 @@ function Bubble({
  * resolved display form, matching WhatsApp/Telegram styling:
  *   "@<Name> body text"  with the "@<Name>" portion highlighted.
  *
- * Resolution priority per "@<digits>" token:
- *   1. backend-resolved contact name from `m.mentions[]` → "@<Name>"
- *   2. formatPhoneNumber(digits)                          → "@+CC NN NNNNN"
- *   3. 8+ digits, not WA-internal 120363* namespace       → "@+<digits>"
- *   4. otherwise (e.g. WA group/community id)             → "@<digits>" verbatim
+ * Resolution priority per "@<digits>" token (mirrors the server-side
+ * COALESCE chain in db.js getMessages.mentions):
+ *   1. resolved.name from `m.mentions[]` → "@<Name>"
+ *      (custom_name → saved name → push_name → verified_name → notify;
+ *       backend tries the @lid contact row, then the PN contact row
+ *       resolved via group_metadata participants, then the PN-keyed
+ *       contact, then the participant snapshot itself.)
+ *   2. resolved.phone from `m.mentions[]` → "@+<real phone>"
+ *      (only fires when a contact row exists with a phone column;
+ *       must win over formatPhoneNumber(digits) below because
+ *       `digits` is often a LID alias, not a real phone — formatting
+ *       it as +CC NN NN would render a meaningless fake number.)
+ *   3. formatPhoneNumber(digits)                          → "@+CC NN NNNNN"
+ *      (last-resort cosmetic format for unresolved tokens; only
+ *       applied when no mentions row matched.)
+ *   4. 8+ digits, not WA-internal 120363* namespace       → "@+<digits>"
+ *   5. otherwise (e.g. WA group/community id)             → "@<digits>" verbatim
  *
  * Pure render — does NOT mutate the message, does NOT fan-out to any
  * hook/context. The contacts map is shipped to us by the server (db.js
@@ -1937,7 +1957,10 @@ function MessageBodyText({
     } else {
       const resolved = mentions?.find((x) => x.digits === digits);
       const display =
-        resolved?.name || formatPhoneNumber(digits) || `+${digits}`;
+        resolved?.name ||
+        resolved?.phone ||
+        formatPhoneNumber(digits) ||
+        `+${digits}`;
       nodes.push(
         <span key={`mention-${key++}`} className="font-semibold text-wa-out-tick">
           @{display}
@@ -2127,15 +2150,7 @@ function MediaSlot({
           </button>
         )}
         {m.type === "document" && (
-          <a
-            href={lazy}
-            target="_blank"
-            rel="noreferrer"
-            className="text-[11.5px] font-medium px-2.5 py-1 rounded bg-wa-out text-wa-text hover:opacity-90 transition-opacity inline-flex items-center gap-1"
-            title="open"
-          >
-            Open
-          </a>
+          <DocumentLazyOpenButton m={m} />
         )}
         <a
           href={dl}
@@ -2153,18 +2168,8 @@ function MediaSlot({
 // (disk-cached `/media/...` URL) and the tap-to-load lazy path so the per-type
 // markup lives in exactly one place.
 function InlineMedia({ m, src }: { m: Message; src: string }) {
-  if (m.type === "image") return <ImageMedia src={src} />;
-  if (m.type === "sticker") {
-    return (
-      // eslint-disable-next-line @next/next/no-img-element
-      <img
-        src={src}
-        alt="sticker"
-        loading="lazy"
-        className="mb-1 h-32 w-32 object-contain"
-      />
-    );
-  }
+  if (m.type === "image") return <ImageMedia src={src} m={m} />;
+  if (m.type === "sticker") return <StickerMedia src={src} m={m} />;
   if (m.type === "video") {
     return (
       <video
@@ -2172,7 +2177,7 @@ function InlineMedia({ m, src }: { m: Message; src: string }) {
         controls
         preload="metadata"
         playsInline
-        className="rounded-md mb-1 max-h-80 max-w-full bg-black"
+        className="block rounded-md mb-1 h-auto w-auto max-h-80 max-w-full bg-black"
       />
     );
   }
@@ -2208,29 +2213,58 @@ function InlineMedia({ m, src }: { m: Message; src: string }) {
   // panel for documents (visual file-attachment hint) — preserved here as
   // bg-wa-panel + p-2.5. No outer "rounded-md" because the parent bubble
   // already supplies rounded corners; nesting compounded the radius.
+  return <DocumentTile m={m} src={src} kind={kind} />;
+}
+
+function DocumentLazyOpenButton({ m }: { m: Message }) {
+  const viewer = useMediaViewer();
+  return (
+    <button
+      type="button"
+      onClick={() => viewer?.open(m)}
+      className="text-[11.5px] font-medium px-2.5 py-1 rounded bg-wa-out text-wa-text hover:opacity-90 transition-opacity inline-flex items-center gap-1"
+      title="open"
+    >
+      Open
+    </button>
+  );
+}
+
+function DocumentTile({
+  m,
+  src,
+  kind,
+}: {
+  m: Message;
+  src: string;
+  kind: string;
+}) {
+  const viewer = useMediaViewer();
+  const openInViewer = (e: React.MouseEvent) => {
+    e.preventDefault();
+    viewer?.open(m);
+  };
   return (
     <div className="flex items-center gap-2.5 p-2.5 mb-1 bg-wa-panel w-[260px] max-w-full rounded">
       <FileText size={24} className="text-wa-text-muted shrink-0" />
       <div className="min-w-0 flex-1">
-        <a
-          href={src}
-          target="_blank"
-          rel="noreferrer"
+        <button
+          type="button"
+          onClick={openInViewer}
           title={m.filename || "Document"}
-          className="block text-[13px] truncate text-wa-text hover:underline"
+          className="block text-[13px] truncate text-wa-text hover:underline text-left w-full"
         >
           {m.filename || (m.type === "document" ? "Document" : "Attachment")}
-        </a>
+        </button>
         <div className="mt-0.5 flex items-center gap-2 text-[11px] text-wa-text-muted">
           <span>{kind}</span>
-          <a
-            href={src}
-            target="_blank"
-            rel="noreferrer"
+          <button
+            type="button"
+            onClick={openInViewer}
             className="inline-flex items-center gap-0.5 hover:text-wa-text"
           >
             Open
-          </a>
+          </button>
           <a
             href={src}
             download={m.filename || ""}
@@ -2244,17 +2278,34 @@ function InlineMedia({ m, src }: { m: Message; src: string }) {
   );
 }
 
-function ImageMedia({ src }: { src: string }) {
+function ImageMedia({ src, m }: { src: string; m: Message }) {
+  const viewer = useMediaViewer();
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
       src={src}
       alt=""
       loading="lazy"
-      onClick={() => {
-        if (src) window.open(src, "_blank", "noopener,noreferrer");
-      }}
-      className="rounded-md mb-1 max-h-80 max-w-full object-contain cursor-pointer"
+      onClick={() => viewer?.open(m)}
+      // `block` so caption + time flow below, not next to the image baseline.
+      // max-h-80 caps a portrait shot; max-w-full lets the bubble's own
+      // max-w (~400px) drive the landscape upper bound. h-auto/w-auto keep
+      // the natural aspect ratio inside those clamps.
+      className="block rounded-md mb-1 h-auto w-auto max-h-80 max-w-full object-contain cursor-pointer"
+    />
+  );
+}
+
+function StickerMedia({ src, m }: { src: string; m: Message }) {
+  const viewer = useMediaViewer();
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={src}
+      alt="sticker"
+      loading="lazy"
+      onClick={() => viewer?.open(m)}
+      className="block mb-1 h-32 w-32 object-contain cursor-pointer"
     />
   );
 }

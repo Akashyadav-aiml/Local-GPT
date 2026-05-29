@@ -1,7 +1,26 @@
 import crypto from "crypto";
 import path from "path";
+import fs from "fs";
 import fsp from "fs/promises";
 import { fileURLToPath } from "url";
+
+// DEBUG (temporary): capture every messages.upsert + messages.update that
+// could contain edit data. File is append-only JSONL so a tail -f reveals
+// the live envelope shape. Remove once edit handling is verified stable.
+const EDIT_DEBUG_DIR = path.resolve(process.cwd(), "logs");
+const EDIT_DEBUG_FILE = path.join(EDIT_DEBUG_DIR, "edit-debug.jsonl");
+try { fs.mkdirSync(EDIT_DEBUG_DIR, { recursive: true }); } catch {}
+try {
+  fs.appendFileSync(
+    EDIT_DEBUG_FILE,
+    JSON.stringify({ ts: Date.now(), event: "boot-v2", cwd: process.cwd() }) + "\n"
+  );
+} catch {}
+function editDebug(record) {
+  try {
+    fs.appendFileSync(EDIT_DEBUG_FILE, JSON.stringify(record) + "\n");
+  } catch {}
+}
 import QRCode from "qrcode";
 import pino from "pino";
 import NodeCache from "node-cache";
@@ -31,6 +50,7 @@ import {
   upsertContacts,
   upsertContactPushName,
   applyReaction,
+  applyMessageEdit,
   resolveMentionsForText,
   pool,
 } from "../../db.js";
@@ -111,15 +131,87 @@ const LID_CACHE_MAX = Math.max(
 // the bound device sees a message that was sent from one of WA's other
 // linked devices — the actual payload sits under `.message` and must be
 // rendered, not skipped. Limit recursion depth defensively.
+// NOTE: `editedMessage` deliberately NOT in this list. Baileys delivers edits
+// as `protocolMessage` with type=MESSAGE_EDIT carrying the new content; the
+// edit interception path below (`extractProtocolEdit`) handles that envelope
+// and routes it to the row-UPDATE helper. If we naively unwrapped
+// `editedMessage` here, the new content would surface with the edit's own
+// `key.id` (not the original's) and get persisted as a duplicate row.
 const MESSAGE_WRAPPERS = [
   "ephemeralMessage",
   "viewOnceMessage",
   "viewOnceMessageV2",
   "viewOnceMessageV2Extension",
   "documentWithCaptionMessage",
-  "editedMessage",
   "deviceSentMessage",
+  // Baileys 6.7+ delivers edits (and some other proto updates) wrapped
+  // in `secretEncryptedMessage` whose decrypted `.message` carries the
+  // real `protocolMessage` envelope. When the inner `.message` exists
+  // unwrapMessage descends; when it's just an encrypted blob the
+  // fallthrough returns the wrapper untouched and downstream skips it.
+  "secretEncryptedMessage",
 ];
+
+// Baileys' proto enum: `proto.Message.ProtocolMessage.Type.MESSAGE_EDIT = 14`.
+// Hard-coded so we don't have to import the protobuf bundle just for the
+// constant.
+const PROTOCOL_MESSAGE_EDIT_TYPE = 14;
+
+/**
+ * Detect a Baileys edit message and pull the new text out. Returns null
+ * when the WAMessage isn't an edit. The returned object carries the
+ * ORIGINAL message id (so the UPDATE targets the right row) plus the new
+ * text + edit timestamp.
+ */
+function extractProtocolEdit(rawMessage) {
+  // Edits can arrive in several outer shapes depending on Baileys version
+  // and whether the edit originated from this account's own linked phone:
+  //   a) `message.protocolMessage` directly (newer Baileys decode path)
+  //   b) `message.editedMessage.message.protocolMessage` (older wrap)
+  //   c) wrapped under `deviceSentMessage` / `ephemeralMessage` /
+  //      `viewOnceMessage*` when the edit came from a sibling device or
+  //      the chat is on disappearing-messages — unwrapMessage descends
+  //      through MESSAGE_WRAPPERS so the protocolMessage probe below
+  //      catches it regardless of nesting depth.
+  const flattened = unwrapMessage(rawMessage?.message);
+  let proto =
+    flattened?.protocolMessage ||
+    flattened?.editedMessage?.message?.protocolMessage ||
+    rawMessage?.message?.protocolMessage ||
+    rawMessage?.message?.editedMessage?.message?.protocolMessage ||
+    null;
+  if (!proto) return null;
+  // Some protobufjs builds decode the enum as the string name; others leave
+  // it as the integer. Accept both forms.
+  const isEditType =
+    proto.type === PROTOCOL_MESSAGE_EDIT_TYPE ||
+    proto.type === "MESSAGE_EDIT";
+  // Some builds populate `editedMessage` even when `type` is absent (the
+  // protobuf default-zero collapses). Treat any protocolMessage carrying
+  // an `editedMessage` payload AND pointing at a target key.id as an edit.
+  if (!isEditType && !proto.editedMessage) return null;
+  const edited = proto.editedMessage;
+  if (!edited) return null;
+  const inner = unwrapMessage(edited);
+  let text = "";
+  if (inner?.conversation) text = inner.conversation;
+  else if (inner?.extendedTextMessage?.text) text = inner.extendedTextMessage.text;
+  else if (inner?.imageMessage?.caption) text = inner.imageMessage.caption;
+  else if (inner?.videoMessage?.caption) text = inner.videoMessage.caption;
+  else if (inner?.documentMessage?.caption) text = inner.documentMessage.caption;
+  const targetId = proto.key?.id;
+  if (!targetId) return null;
+  // Prefer the inner protocolMessage's own timestamp (`timestampMs`, when
+  // the build populates it) — it's the wall-clock at which the user issued
+  // the edit. Fall back to the outer envelope timestamp, then to "now".
+  // Used by the idempotency guard in applyMessageEdit so the newest edit
+  // always wins regardless of arrival order.
+  const editedAt =
+    (proto.timestampMs ? Number(proto.timestampMs) : 0) ||
+    Number(rawMessage?.messageTimestamp) * 1000 ||
+    Date.now();
+  return { targetId, text: text || "", editedAt };
+}
 function unwrapMessage(message, depth = 0) {
   if (!message || depth > 4) return message;
   for (const w of MESSAGE_WRAPPERS) {
@@ -258,6 +350,14 @@ class WhatsAppSession {
     // from `group_metadata.participants[]` by the boot warmer and every
     // groups.upsert/update/group-participants.update handler.
     this._groupParticipantPn = new Map();
+    // Pending edits: targetId -> { chatId, text, editedAt }. Holds edit
+    // payloads that arrived BEFORE the original message row was persisted
+    // (rare race during reconnect / history backfill). Flushed inside
+    // _persistInBackground right after a successful insert. Each entry is
+    // dropped after at most PENDING_EDIT_TTL_MS to keep the map bounded
+    // when an original never lands (e.g. blocked / out-of-window edit).
+    this.pendingEdits = new Map();
+    this.PENDING_EDIT_TTL_MS = 5 * 60 * 1000;
     this.stopped = false;
 
     // Coalesced chat-list rebroadcast — same trick as before but scoped to room.
@@ -317,6 +417,78 @@ class WhatsAppSession {
     // sync start; cleared on completion or destroy.
     this._currentSyncLogId = null;
     this._manualSyncRunning = false;
+  }
+
+  /**
+   * Buffer an edit payload that arrived before the original message row
+   * was persisted. Flushed from `_persistInBackground` on a fresh insert
+   * with the matching id. Bounded by PENDING_EDIT_TTL_MS so a never-
+   * landing original can't grow the map unboundedly.
+   *
+   * Only the newest edit per targetId is kept — if another edit lands
+   * while a buffered one is still pending, the later one wins (same
+   * "newest editedAt wins" semantics as applyMessageEdit).
+   */
+  _bufferPendingEdit(targetId, payload) {
+    if (!targetId || !payload) return;
+    const existing = this.pendingEdits.get(targetId);
+    if (existing && existing.editedAt >= payload.editedAt) return;
+    this.pendingEdits.set(targetId, {
+      chatId: payload.chatId,
+      text: payload.text,
+      editedAt: payload.editedAt,
+      bufferedAt: Date.now(),
+    });
+    // Auto-expire so a never-landing original can't grow the map.
+    setTimeout(() => {
+      const entry = this.pendingEdits.get(targetId);
+      if (entry && entry.bufferedAt === payload.editedAt) return;
+      const cur = this.pendingEdits.get(targetId);
+      if (cur && Date.now() - cur.bufferedAt >= this.PENDING_EDIT_TTL_MS) {
+        this.pendingEdits.delete(targetId);
+      }
+    }, this.PENDING_EDIT_TTL_MS).unref?.();
+  }
+
+  /**
+   * Apply any buffered edit for `id` right after its original row lands.
+   * Emits message-update so any client already showing the bubble swaps
+   * the text in place. Safe to call on every insert — bails fast when
+   * the map is empty or no entry matches.
+   */
+  async _flushPendingEdit(id, chatId) {
+    if (this.pendingEdits.size === 0) return;
+    const pending = this.pendingEdits.get(id);
+    if (!pending) return;
+    this.pendingEdits.delete(id);
+    try {
+      const applied = await applyMessageEdit(
+        this.id,
+        chatId || pending.chatId,
+        id,
+        pending.text,
+        pending.editedAt
+      );
+      if (applied?.applied) {
+        const actualChatId = applied.chat_id || chatId || pending.chatId;
+        this.emit("message-update", {
+          id,
+          chatId: actualChatId,
+          text: applied.text,
+          preview: applied.preview,
+          editedAt: pending.editedAt,
+        });
+        this.log.info(
+          { id, chatId: actualChatId, editedAt: pending.editedAt },
+          "wa_message_edit_flushed"
+        );
+      }
+    } catch (e) {
+      this.log.warn(
+        { err: e?.message, id, chatId },
+        "wa_message_edit_flush_failed"
+      );
+    }
   }
 
   authDir() {
@@ -553,6 +725,38 @@ class WhatsAppSession {
     // not just message arrivals.
     const onEv = (event, handler) => {
       this.sock.ev.on(event, (...args) => {
+        // DEBUG (temporary): trace every Baileys event the session sees,
+        // so we can identify the actual channel WhatsApp edits arrive on.
+        // High-noise event names suppressed; everything else gets one line
+        // with a minimal payload shape.
+        const SUPPRESS = new Set([
+          "creds.update",
+          "connection.update",
+          "presence.update",
+          "blocklist.set",
+          "blocklist.update",
+        ]);
+        if (!SUPPRESS.has(event)) {
+          try {
+            const a0 = args[0];
+            editDebug({
+              ts: Date.now(),
+              sessionId: this.id,
+              event: "BAILEYS_EVENT",
+              name: event,
+              argType: Array.isArray(a0) ? "array" : typeof a0,
+              count: Array.isArray(a0) ? a0.length : undefined,
+              firstKey:
+                Array.isArray(a0) && a0[0]?.key
+                  ? a0[0].key
+                  : a0?.key || undefined,
+              firstUpdate:
+                Array.isArray(a0) && a0[0]?.update
+                  ? a0[0].update
+                  : undefined,
+            });
+          } catch {}
+        }
         this.lastEventAt = Date.now();
         return handler(...args);
       });
@@ -1304,11 +1508,114 @@ class WhatsAppSession {
   }
 
   async _onMessagesUpdate(updates) {
+    editDebug({
+      ts: Date.now(),
+      sessionId: this.id,
+      event: "messages.update",
+      count: updates?.length || 0,
+      updates,
+    });
+
     const touchedChats = new Set();
     for (const u of updates) {
       const id = u.key?.id;
       const chatId = await this._resolveChatIdForUpdate(u.key);
       if (!chatId || !id) continue;
+
+      // ----- WhatsApp protocol MESSAGE_EDIT -----
+      // Baileys lowers a MESSAGE_EDIT protocolMessage into a
+      // `messages.update` carrying the ORIGINAL key.id and the new
+      // content. The wrapping depth varies by build, so probe every
+      // shape observed in the wild:
+      //   a) protocolMessage.editedMessage.message   (canonical doubled wrap)
+      //   b) protocolMessage.editedMessage           (single wrap)
+      //   c) editedMessage.message                   (already-unwrapped protocol)
+      //   d) editedMessage                           (legacy older builds)
+      // Apply the new text to the existing row in place (same id, same
+      // reactions/quotes/ticks/forwarded flag preserved). No new row,
+      // no notification.
+      const editedInner =
+        u.update?.message?.protocolMessage?.editedMessage?.message ||
+        u.update?.message?.protocolMessage?.editedMessage ||
+        u.update?.message?.editedMessage?.message ||
+        u.update?.message?.editedMessage ||
+        null;
+      if (editedInner) {
+        const inner = unwrapMessage(editedInner);
+        let newText = "";
+        if (inner?.conversation) newText = inner.conversation;
+        else if (inner?.extendedTextMessage?.text)
+          newText = inner.extendedTextMessage.text;
+        else if (inner?.imageMessage?.caption)
+          newText = inner.imageMessage.caption;
+        else if (inner?.videoMessage?.caption)
+          newText = inner.videoMessage.caption;
+        else if (inner?.documentMessage?.caption)
+          newText = inner.documentMessage.caption;
+        const editedAt =
+          Number(u.update?.messageTimestamp) * 1000 || Date.now();
+        let applied = null;
+        let err = null;
+        try {
+          applied = await applyMessageEdit(
+            this.id,
+            chatId,
+            id,
+            newText,
+            editedAt
+          );
+          if (applied?.applied) {
+            const actualChatId = applied.chat_id || chatId;
+            this.emit("message-update", {
+              id,
+              chatId: actualChatId,
+              text: applied.text,
+              preview: applied.preview,
+              editedAt,
+            });
+            touchedChats.add(actualChatId);
+            this.log.info(
+              { id, chatId: actualChatId, editedAt },
+              "wa_message_edited"
+            );
+          } else if (applied?.missing) {
+            // Edit raced ahead of the original row. Buffer it so the next
+            // successful insert for the same id can apply the edit before
+            // the bubble even paints — covers reconnect / history-set
+            // backfill ordering.
+            this._bufferPendingEdit(id, { chatId, text: newText, editedAt });
+            this.log.info(
+              { id, chatId, editedAt },
+              "wa_message_edit_buffered"
+            );
+          } else if (applied?.stale) {
+            // Already-applied or newer edit stored — drop silently.
+            this.log.debug(
+              { id, chatId, editedAt },
+              "wa_message_edit_stale_ignored"
+            );
+          }
+        } catch (e) {
+          err = e?.message;
+          this.log.warn(
+            { err: e?.message, id, chatId },
+            "wa_message_edit_apply_failed"
+          );
+        }
+        editDebug({
+          ts: Date.now(),
+          sessionId: this.id,
+          event: "edit-applied-from-update",
+          id,
+          chatId,
+          newText,
+          editedAt,
+          applied: applied ? { text: applied.text, preview: applied.preview } : null,
+          err,
+        });
+        continue;
+      }
+
       let next;
       if (typeof u.update?.status === "number") next = u.update.status;
       else if (typeof u.update?.status === "string") {
@@ -1421,6 +1728,106 @@ class WhatsAppSession {
     // into the target message's `reactions` JSONB and the wa:<sessionId> room
     // gets a message-update event. Reactions don't create their own message
     // row.
+    // DEBUG: dump every upsert envelope shape so we can see what edits
+    // look like on this Baileys build. Always-on for diagnostics; remove
+    // once edit handling is proven stable.
+    editDebug({
+      ts: Date.now(),
+      sessionId: this.id,
+      event: "messages.upsert",
+      key: rawMessage?.key,
+      messageKeys: Object.keys(rawMessage?.message || {}),
+      hasProtocol: !!rawMessage?.message?.protocolMessage,
+      hasEditedWrapper: !!rawMessage?.message?.editedMessage,
+      protocolType: rawMessage?.message?.protocolMessage?.type,
+      protocolMessage: rawMessage?.message?.protocolMessage,
+      editedMessage: rawMessage?.message?.editedMessage,
+      // Newer WA builds wrap edits inside `secretEncryptedMessage`. Dump
+      // its full shape on every occurrence so we can confirm the inner
+      // path Baileys exposes (encrypted blob vs already-decrypted .message
+      // carrying protocolMessage / editedMessage). Used by Step 0 of the
+      // edit-fix runbook in whatsapp-edited-message-fix.md.
+      hasSecretEncrypted: !!rawMessage?.message?.secretEncryptedMessage,
+      secretEncryptedMessage: rawMessage?.message?.secretEncryptedMessage,
+    });
+
+    // ----- Edit interception -----
+    // WhatsApp edits arrive as a fresh WAMessage carrying a protocolMessage
+    // with type=MESSAGE_EDIT. The new text + the ORIGINAL message id live
+    // inside that envelope. We patch the original row's text + record the
+    // edit timestamp into raw_message JSONB (no schema change), then emit
+    // `message-update` so connected clients swap the bubble text in place.
+    // No new row is inserted — same id, same reactions, same replies.
+    const editPayload = extractProtocolEdit(rawMessage);
+    if (editPayload) {
+      let chatId = null;
+      let applied = null;
+      let err = null;
+      try {
+        chatId = await this._resolveChatIdForUpdate(rawMessage.key);
+        if (chatId) {
+          applied = await applyMessageEdit(
+            this.id,
+            chatId,
+            editPayload.targetId,
+            editPayload.text,
+            editPayload.editedAt
+          );
+          if (applied?.applied) {
+            // Use the chat_id the UPDATE actually matched against —
+            // applyMessageEdit returns it from its RETURNING clause and
+            // may differ from the input chatId when the chat-id-agnostic
+            // fallback fires (e.g. @lid vs @s.whatsapp.net).
+            const actualChatId = applied.chat_id || chatId;
+            this.emit("message-update", {
+              id: editPayload.targetId,
+              chatId: actualChatId,
+              text: applied.text,
+              preview: applied.preview,
+              editedAt: editPayload.editedAt,
+            });
+            this.log.info(
+              { id: editPayload.targetId, chatId: actualChatId, editedAt: editPayload.editedAt },
+              "wa_message_edited"
+            );
+          } else if (applied?.missing) {
+            this._bufferPendingEdit(editPayload.targetId, {
+              chatId,
+              text: editPayload.text,
+              editedAt: editPayload.editedAt,
+            });
+            this.log.info(
+              { id: editPayload.targetId, chatId, editedAt: editPayload.editedAt },
+              "wa_message_edit_buffered"
+            );
+          } else if (applied?.stale) {
+            this.log.debug(
+              { id: editPayload.targetId, chatId, editedAt: editPayload.editedAt },
+              "wa_message_edit_stale_ignored"
+            );
+          }
+        }
+      } catch (e) {
+        err = e?.message;
+        this.log.warn(
+          { err: e?.message, targetId: editPayload.targetId },
+          "wa_message_edit_apply_failed"
+        );
+      }
+      editDebug({
+        ts: Date.now(),
+        sessionId: this.id,
+        event: "edit-applied-from-upsert",
+        targetId: editPayload.targetId,
+        text: editPayload.text,
+        editedAt: editPayload.editedAt,
+        chatId,
+        applied: applied ? { text: applied.text, preview: applied.preview } : null,
+        err,
+      });
+      return null;
+    }
+
     const reactPayload = unwrapReaction(rawMessage);
     if (reactPayload) {
       try {
@@ -1531,7 +1938,11 @@ class WhatsAppSession {
       // require this branch to always send a frame even when the DB is
       // momentarily unreachable.
       try {
-        sanitized.mentions = await resolveMentionsForText(this.id, sanitized.text);
+        sanitized.mentions = await resolveMentionsForText(
+          this.id,
+          sanitized.text,
+          sanitized.chatId
+        );
       } catch (e) {
         sanitized.mentions = [];
         this.log.warn(
@@ -1605,8 +2016,8 @@ class WhatsAppSession {
     let tDb = null;
 
     try {
-      const inserted = await insertMessage(this.id, norm);
-      if (!inserted) {
+      const result = await insertMessage(this.id, norm);
+      if (!result) {
         // DEBUG: hot path. Expected during reconnect/history replay.
         this.log.debug(
           { id: norm.id, chatId: norm.chatId, source },
@@ -1614,6 +2025,40 @@ class WhatsAppSession {
         );
         return;
       }
+      // Same-id-different-text upsert = WhatsApp edit re-delivered through
+      // the normal upsert channel. Emit message-update so the bubble swaps
+      // in place + skip the notification path (edits never alert).
+      if (result.edited) {
+        const editedAt = Date.now();
+        this.emit("message-update", {
+          id: norm.id,
+          chatId: norm.chatId,
+          text: result.text,
+          preview: result.preview,
+          editedAt,
+        });
+        // Refresh chat-list preview if this was the latest message.
+        try {
+          await pool.query(
+            `UPDATE chats
+                SET last_message = $4
+              WHERE session_id = $1 AND id = $2 AND last_msg_id = $3`,
+            [this.id, norm.chatId, norm.id, result.preview]
+          );
+        } catch {}
+        this._emitChatDelta(norm.chatId).catch(() => {});
+        this.log.info(
+          { id: norm.id, chatId: norm.chatId, editedAt },
+          "wa_message_edited_via_upsert"
+        );
+        return;
+      }
+      // Flush any edit that arrived for this id BEFORE the original row
+      // landed (rare reconnect / history-set race). Applies the buffered
+      // text + editedAt now that the row exists; emits message-update so
+      // connected clients swap the bubble in place. Idempotent — the
+      // applyMessageEdit guard rejects stale/duplicate edits.
+      await this._flushPendingEdit(norm.id, norm.chatId);
       tDb = Date.now();
 
       // Notification decision + emit + structured logging. Placed AFTER the
@@ -2239,12 +2684,19 @@ class WhatsAppSession {
       // Bot invocation / encrypted reaction (rare admin/system events).
       text = "[system message]";
     } else {
-      // Unknown but non-skip type — log once for diagnostics, keep a generic
-      // placeholder so the row still anchors a chat bump. New types showing
-      // up here are candidates to add explicit branches above.
+      // Unknown but non-skip type — log once for diagnostics, then drop
+      // the row. Previously we persisted "[unsupported message type]"
+      // so the chat list still bumped, but those placeholders showed up
+      // as ghost bubbles (most often from protocol MESSAGE_EDIT envelopes
+      // that arrived without being recognised — those are now caught by
+      // the edit interception in `_persistIncomingMessage` and the
+      // `_onMessagesUpdate` edit handler, so this branch should be rare).
       const unknown = keys.find((k) => !SKIP_MESSAGE_KEYS.has(k));
-      if (unknown) this.log.debug({ kind: unknown }, "wa_unknown_message_kind");
-      text = "[unsupported message type]";
+      this.log.debug(
+        { kind: unknown, id: m.key?.id, chatId, allKeys: keys },
+        "wa_unknown_message_kind"
+      );
+      return null;
     }
 
     const preview = type === "text" ? text : `[${type}]${text ? " " + text : ""}`;

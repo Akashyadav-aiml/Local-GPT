@@ -13,12 +13,18 @@ type Update = {
   chatId: string;
   // Backend emits any subset of these on a single message-update event
   // (delivery-status change, delete-for-everyone revoke, delete-for-me
-  // toggle). Each field is patched only when present so a delete event
-  // doesn't wipe a previously-set status, and a status event doesn't
-  // wipe a previously-set deleted flag.
+  // toggle, reaction change, protocol MESSAGE_EDIT). Each field is patched
+  // only when present so a delete event doesn't wipe a previously-set
+  // status, and a status event doesn't wipe a previously-set deleted flag.
   status?: number;
   deletedForEveryoneAt?: number | null;
   deletedForUserIds?: number[];
+  reactions?: Message["reactions"];
+  // Protocol MESSAGE_EDIT — new text + edit timestamp from the WhatsApp
+  // edit envelope. id stays the same so the bubble updates in place.
+  text?: string;
+  preview?: string;
+  editedAt?: number | null;
 };
 
 /**
@@ -311,6 +317,19 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
       setMessages((cur) =>
         cur.map((m) => {
           if (m.id !== u.id) return m;
+          // Edit idempotency: a late/out-of-order edit must not overwrite
+          // a newer one already shown. Mirrors the WHERE-clause guard in
+          // applyMessageEdit on the backend. Only gates the text/preview
+          // swap — status/reaction/delete patches still apply because
+          // their freshness is tracked elsewhere.
+          if (
+            u.text !== undefined &&
+            u.editedAt !== undefined &&
+            m.editedAt &&
+            u.editedAt <= m.editedAt
+          ) {
+            return m;
+          }
           const patched: Message = { ...m };
           if (u.status !== undefined) patched.status = u.status;
           if (u.deletedForEveryoneAt !== undefined) {
@@ -319,6 +338,12 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
           if (u.deletedForUserIds !== undefined) {
             patched.deletedForUserIds = u.deletedForUserIds;
           }
+          if (u.reactions !== undefined) patched.reactions = u.reactions;
+          // Protocol MESSAGE_EDIT: swap text in place + stamp editedAt so
+          // the WhatsApp-style "edited" tag renders next to the time.
+          if (u.text !== undefined) patched.text = u.text;
+          if (u.preview !== undefined) patched.preview = u.preview;
+          if (u.editedAt !== undefined) patched.editedAt = u.editedAt;
           return patched;
         })
       );
