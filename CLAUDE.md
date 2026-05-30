@@ -20,7 +20,7 @@ Act as Principal Engineer / Senior Full Stack Dev / Systems Architect / Producti
 
 ## Project
 
-4XBO Portal — internal operations portal with a **shared company WhatsApp inbox** (Baileys), employee directory, RBAC, audit log, real-time presence, admin activity tracking, and multi-agent collaboration (chat locks + internal notes). Quick-start in `README.md`; detailed product doc in `project.md`. Design north star is `IMPLEMENTATION_PLAN.md` (persistent 24×7 sync).
+4XBO Portal — internal operations portal with a **shared company WhatsApp inbox** (Baileys), employee directory, RBAC, audit log, real-time presence, admin activity tracking, and multi-agent collaboration (chat locks + internal notes). Quick-start in `README.md`; detailed product doc in `project.md`. Full system architecture (backend boot, WhatsApp engine, persistence pipeline, data schema, realtime, frontend, deployment) in `ARCHITECTURE.md`. Design north star is `IMPLEMENTATION_PLAN.md` (persistent 24×7 sync).
 
 > **Git history starts at `Initial commit`.** This is a git repo with remote `origin`; current work branch is `feat/notifications-hardening` (off `main`). The branch has grown past the original two commits (the squashed `653422c Initial commit` + the `d09ca56` notifications/hardening commit) with subsequent feat/fix/docs work, but there is **no pre-history before `Initial commit`**. So any instruction below to `git show <prev-sha>:…` or "fetch from git history" still cannot recover files that were never committed here (`.specify/` tree, constitution, `render.yaml`, `DEPLOY.md`, `specs/005-shared-company-inbox/`, etc.) — they are gone unless re-supplied. The original lineage was branch `002-whatsapp-portal-v2`; treat references to it as historical context only.
 
@@ -397,6 +397,7 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - `ecosystem.config.cjs` — PM2 prod runner
 - `scripts/backup.sh` — full snapshot (DB + AUTH_DIR + MEDIA_DIR + DLQ_DIR)
 - `scripts/verify-push.ps1` — Web Push smoke harness (subscribe → send → receive)
+- `ARCHITECTURE.md` — full system-architecture writeup (backend boot, WA engine, persistence, data schema, realtime, frontend, deploy); deepest single doc, companion to this file
 - `docs/deploy.md`, `docs/backup-restore.md` — deployment + recovery runbooks
 - `docs/runbook.md` — one-page operator playbook (first-time setup, daily ops, incident triage, VAPID key handling)
 - `docs/PROJECT_OVERVIEW.md` — product/architecture writeup (companion to `project.md` + `README.md`); `docs/notification-testing.md` — manual notification acceptance pass

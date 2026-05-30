@@ -44,6 +44,9 @@ import {
   insertMessage,
   bumpChatFromMessage,
   updateMessageStatus,
+  markMessageFailed,
+  clearMessageFailed,
+  markOutgoingSent,
   getChatById,
   getMessageRaw,
   getMessageChatIdById,
@@ -70,6 +73,12 @@ import {
   closeOpenEvent,
 } from "./events.js";
 import { writeToDlq } from "./dlq.js";
+import {
+  enqueueOutbox,
+  drainOutbox,
+  writeOutboxMedia,
+  outboxMediaPath,
+} from "./outbox.js";
 import {
   consumePendingAttribution,
   registerPendingAttribution,
@@ -330,6 +339,11 @@ class WhatsAppSession {
     this.io = io;
     this.onStatusChange = onStatusChange;
     this.room = `wa:${id}`;
+    // Optional hook fired once per `connection:open`. Set by SessionManager to
+    // kick an outbox drain so queued sends flush the instant the socket is
+    // live again (in addition to the periodic server.js backstop). Null when
+    // unmanaged (e.g. a bare session in a test).
+    this.onConnected = null;
 
     this.sock = null;
     this.connected = false;
@@ -1254,6 +1268,13 @@ class WhatsAppSession {
       // Track when we went online so the next close can report uptime.
       this._connectedAt = Date.now();
       this.emit("ready", { sessionId: this.id });
+      // Flush any sends that queued while this session was offline. Fire-and-
+      // forget — the periodic server.js drain is the backstop if this misses.
+      try {
+        this.onConnected?.();
+      } catch (e) {
+        this.log.warn({ err: e?.message }, "outbox_drain_on_connect_failed");
+      }
       this._markSyncStart();
       this._currentSyncLogId = await startSyncLog(this.id, "pair").catch(() => null);
       this._hydrateGroups().catch(() => {});
@@ -3209,6 +3230,10 @@ class SessionManager {
         io: this.io,
         onStatusChange: this.onStatusChange,
       });
+      // Kick a queued-send flush the moment this session reconnects.
+      sess.onConnected = () => {
+        this._drainOutbox().catch(() => {});
+      };
       this.sessions.set(sessionId, sess);
       try {
         await sess.start();
@@ -3258,9 +3283,10 @@ class SessionManager {
    */
   async sendText(sessionId, chatId, text, senderProfile = null, quoted = null) {
     const sess = this.sessions.get(sessionId);
-    if (!sess?.sock || !sess.connected) {
-      throw Object.assign(new Error("session not connected"), { status: 503 });
-    }
+    // NOTE: no early "session not connected" throw any more. When the socket
+    // is offline (mid-reconnect) the send is queued to the outbox and flushed
+    // on reconnect — the PENDING row + optimistic bubble render immediately
+    // either way. The route still returns the id so the client reconciles.
     // Single source of truth: write the outgoing row to PostgreSQL with a
     // PENDING status BEFORE the Baileys round-trip. The Baileys echo lands
     // back through messages.upsert with the same id we generated here, so
@@ -3269,7 +3295,7 @@ class SessionManager {
     // returns, instead of waiting for the upstream echo.
     const id = generateMessageID();
     const ts = Date.now();
-    const me = sess.sock.user?.id || null;
+    const me = sess?.sock?.user?.id || null;
     // Register attribution in case the eager insert below loses its race
     // against the Baileys echo (rare but possible under DB contention).
     // The echo path will then pick up the profile from the registry.
@@ -3338,37 +3364,54 @@ class SessionManager {
     };
     await insertMessage(sessionId, pending);
     await bumpChatFromMessage(sessionId, pending, { incUnread: false });
-    sess._emitChatDelta(chatId).catch(() => {});
-    sess.emit("message", sess._sanitize(pending));
-
-    try {
-      const sendOpts = { messageId: id };
-      const messageBody = { text };
-      if (quotedMessageProto && quoted?.id) {
-        messageBody.contextInfo = {
-          stanzaId: quoted.id,
-          participant: quoted.sender || me,
-          quotedMessage: quotedMessageProto,
-        };
-      }
-      await sess.sock.sendMessage(chatId, messageBody, sendOpts);
-      // sock.sendMessage resolves once the WA server has ACKed the message —
-      // that's SERVER_ACK (=2 in Baileys' WAMessage.Status enum and what the
-      // frontend StatusTick treats as the single-tick state). Writing 1
-      // (PENDING) here leaves the bubble on the pending clock forever
-      // because the subsequent DELIVERY_ACK / READ updates often arrive
-      // keyed by the LID variant of the JID — handled by the receipt path,
-      // but the SERVER_ACK transition needs to happen here, not there.
-      const ok = await updateMessageStatus(sessionId, chatId, id, 2);
-      if (ok) sess.emit("message-update", { id, chatId, status: 2 });
-    } catch (e) {
-      // Leave the PENDING row in place — UI shows a clock that never
-      // advances, which is a clearer signal than a vanishing bubble.
-      sess.log?.error({ err: e?.message, id, chatId }, "send_text_failed");
-      throw e;
+    if (sess) {
+      sess._emitChatDelta(chatId).catch(() => {});
+      sess.emit("message", sess._sanitize(pending));
+    } else {
+      // No live session instance (paired but not started). Emit the optimistic
+      // row straight to the room so connected clients still render it; the
+      // outbox flush on reconnect carries the actual delivery.
+      this.io?.to(`wa:${sessionId}`).emit("message", pending);
     }
 
-    return { id };
+    // The exact Baileys send payload — captured once so the live path and the
+    // outbox replay path issue an identical send with the same message id.
+    const messageBody = { text };
+    if (quotedMessageProto && quoted?.id) {
+      messageBody.contextInfo = {
+        stanzaId: quoted.id,
+        participant: quoted.sender || me,
+        quotedMessage: quotedMessageProto,
+      };
+    }
+
+    if (sess?.sock && sess.connected) {
+      try {
+        await sess.sock.sendMessage(chatId, messageBody, { messageId: id });
+        // sock.sendMessage resolves once the WA server has ACKed the message —
+        // that's SERVER_ACK (=2 in Baileys' WAMessage.Status enum and what the
+        // frontend StatusTick treats as the single-tick state).
+        const ok = await updateMessageStatus(sessionId, chatId, id, 2);
+        if (ok) sess.emit("message-update", { id, chatId, status: 2, failed: false });
+        return { id };
+      } catch (e) {
+        // Transient send failure (network blip, XMPP error). Instead of
+        // leaving the bubble on a clock that never advances, hand the send to
+        // the outbox for bounded retry + backoff. A small initial delay keeps
+        // the drain from immediately re-hitting the same failing socket.
+        sess.log?.error({ err: e?.message, id, chatId }, "send_text_failed");
+        await enqueueOutbox(
+          { kind: "text", id, sessionId, chatId, ts, messageBody, senderProfile },
+          2_000
+        );
+        return { id, queued: true };
+      }
+    }
+
+    // Session offline → queue. Flushed on reconnect (onConnected) or by the
+    // periodic server.js drain.
+    await enqueueOutbox({ kind: "text", id, sessionId, chatId, ts, messageBody, senderProfile });
+    return { id, queued: true };
   }
 
   /**
@@ -3388,17 +3431,319 @@ class SessionManager {
    */
   async sendMedia(sessionId, chatId, payload, senderProfile = null) {
     const sess = this.sessions.get(sessionId);
-    if (!sess?.sock || !sess.connected) {
-      throw Object.assign(new Error("session not connected"), { status: 503 });
-    }
     const id = generateMessageID();
     if (senderProfile?.userId) {
       registerPendingAttribution(id, senderProfile);
     }
-    const result = await sess.sock.sendMessage(chatId, payload, {
-      messageId: id,
+
+    // Only image/document/audio(voice) payloads carry a re-persistable buffer
+    // the outbox can durably stash + replay. Other payload shapes (vCard
+    // contacts, location, forwarded protos) are NOT queueable — they keep the
+    // original behavior (throw 503 offline / rethrow on error) so
+    // contact/location/forward send routes are byte-for-byte unchanged.
+    const queueable = !!(payload.image || payload.document || payload.audio);
+
+    if (!sess?.sock || !sess.connected) {
+      if (!queueable) {
+        throw Object.assign(new Error("session not connected"), { status: 503 });
+      }
+      // Offline → durably stash the buffer + queue. The multer temp file the
+      // route holds is unlinked right after this returns, so the buffer MUST be
+      // copied to the persistent outbox media dir now or a backend restart
+      // would lose the attachment.
+      await this._enqueueMedia(sessionId, chatId, id, payload, senderProfile);
+      return { id, queued: true };
+    }
+
+    try {
+      const result = await sess.sock.sendMessage(chatId, payload, {
+        messageId: id,
+      });
+      return { id: result?.key?.id || id };
+    } catch (e) {
+      if (!queueable) throw e;
+      // Transient upload/send failure → queue for bounded retry instead of
+      // surfacing a hard error and dropping the attachment.
+      sess.log?.error({ err: e?.message, id, chatId }, "send_media_failed");
+      await this._enqueueMedia(sessionId, chatId, id, payload, senderProfile);
+      return { id, queued: true };
+    }
+  }
+
+  /**
+   * Durably persist a queued media buffer and append its outbox entry. Derives
+   * kind/mime/filename/caption from the same Baileys payload the live send
+   * uses so the drained send is byte-identical. No DB row is written here —
+   * the eventual echo (on successful send) creates it, exactly like the live
+   * media path; a failed placeholder row is only materialized at dead-letter
+   * (see _failQueuedSend) so we never block the echo's raw_message.
+   */
+  async _enqueueMedia(sessionId, chatId, id, payload, senderProfile) {
+    const isImage = !!payload.image;
+    const isAudio = !!payload.audio;
+    const buffer = payload.image || payload.document || payload.audio;
+    const mediaKind = isImage ? "image" : isAudio ? "audio" : "document";
+    const mime =
+      payload.mimetype ||
+      (isImage
+        ? "image/jpeg"
+        : isAudio
+          ? "audio/ogg; codecs=opus"
+          : "application/octet-stream");
+    const filename = payload.fileName || null;
+    const caption = payload.caption || "";
+    // ext: prefer the real filename extension, else the mime subtype.
+    let ext = "bin";
+    if (filename && filename.includes(".")) {
+      ext = filename.split(".").pop();
+    } else if (mime.includes("/")) {
+      ext = mime.split("/")[1].split(";")[0];
+    }
+    const mediaPath = await writeOutboxMedia(sessionId, id, ext, buffer);
+    await enqueueOutbox({
+      kind: "media",
+      id,
+      sessionId,
+      chatId,
+      ts: Date.now(),
+      mediaPath,
+      mediaKind,
+      mime,
+      filename,
+      caption,
+      // Carry the PTT flag so a replayed voice note is still sent as a true
+      // WhatsApp push-to-talk bubble, not a generic audio attachment.
+      ptt: !!payload.ptt,
+      // Native voice-note metadata, preserved across the queue so a
+      // reconnect-replayed voice note keeps its duration + waveform. waveform
+      // is a Uint8Array → base64 for JSON-safe storage in the outbox entry.
+      ...(typeof payload.seconds === "number" ? { seconds: payload.seconds } : {}),
+      ...(payload.waveform
+        ? { waveformB64: Buffer.from(payload.waveform).toString("base64") }
+        : {}),
+      senderProfile,
     });
-    return { id: result?.key?.id || id };
+  }
+
+  // ----- Outbox drain executors (called by outbox.drainOutbox) -----
+
+  /** Kick a full outbox drain across all sessions. Safe to call repeatedly. */
+  async _drainOutbox() {
+    try {
+      await drainOutbox(this);
+    } catch (e) {
+      appLogger.error({ err: e?.message }, "outbox_drain_failed");
+    }
+  }
+
+  /**
+   * Re-issue one queued send against the live socket. Returns true on success,
+   * false when the session is not currently sendable (drain leaves the entry
+   * queued without burning an attempt). Throws on an actual send error so the
+   * drain applies backoff. Reuses the SAME message id, so the eventual echo
+   * dedups via the (session_id, chat_id, id) PK.
+   */
+  async _executeQueuedSend(entry) {
+    const sess = this.sessions.get(entry.sessionId);
+    if (!sess?.sock || !sess.connected) return false;
+    if (entry.kind === "text") {
+      await sess.sock.sendMessage(entry.chatId, entry.messageBody, {
+        messageId: entry.id,
+      });
+      const ok = await updateMessageStatus(entry.sessionId, entry.chatId, entry.id, 2);
+      sess.emit("message-update", {
+        id: entry.id,
+        chatId: entry.chatId,
+        status: 2,
+        failed: false,
+      });
+      return true;
+    }
+    if (entry.kind === "media") {
+      const buffer = await fsp.readFile(entry.mediaPath);
+      let payload;
+      if (entry.mediaKind === "image") {
+        payload = { image: buffer, caption: entry.caption || "" };
+      } else if (entry.mediaKind === "audio") {
+        // Rebuild the exact voice payload the live /send/voice path uses —
+        // ptt:true + the preserved duration/waveform so the replay is still a
+        // native WhatsApp voice note (mic icon, waveform, time).
+        payload = {
+          audio: buffer,
+          mimetype: entry.mime || "audio/ogg; codecs=opus",
+          ptt: entry.ptt !== false,
+          ...(typeof entry.seconds === "number" ? { seconds: entry.seconds } : {}),
+          ...(entry.waveformB64
+            ? { waveform: new Uint8Array(Buffer.from(entry.waveformB64, "base64")) }
+            : {}),
+        };
+      } else {
+        payload = {
+          document: buffer,
+          mimetype: entry.mime,
+          fileName: entry.filename,
+          caption: entry.caption || "",
+        };
+      }
+      if (entry.senderProfile?.userId) {
+        registerPendingAttribution(entry.id, entry.senderProfile);
+      }
+      const result = await sess.sock.sendMessage(entry.chatId, payload, {
+        messageId: entry.id,
+      });
+      // Backfill raw_message onto a pre-existing (dead-letter placeholder) row
+      // so lazy media download works; no-op when the echo will create the row.
+      await markOutgoingSent(
+        entry.sessionId,
+        entry.chatId,
+        entry.id,
+        result || null
+      ).catch(() => {});
+      sess.emit("message-update", {
+        id: entry.id,
+        chatId: entry.chatId,
+        status: 2,
+        failed: false,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Mark a queued send permanently failed (retry budget exhausted). Text rows
+   * already exist (PENDING since send time) — just stamp + emit. Media rows
+   * don't exist yet (we deliberately don't pre-insert to avoid blocking the
+   * echo), so materialize a minimal failed placeholder so the UI can show a
+   * failed media bubble + retry. The durable media file is intentionally kept
+   * so a later /send/retry can re-queue it.
+   */
+  async _failQueuedSend(entry) {
+    const sess = this.sessions.get(entry.sessionId);
+    if (entry.kind === "media") {
+      // entry.mediaKind ∈ {image, document, audio} — all valid messages.type
+      // values, so the failed placeholder renders with the right bubble shape
+      // (image tile / doc tile / audio player) + Retry.
+      const type = entry.mediaKind || "document";
+      const previewFallback =
+        type === "image"
+          ? "[image]"
+          : type === "audio"
+            ? "[voice]"
+            : entry.filename || "[document]";
+      const placeholder = {
+        id: entry.id,
+        chatId: entry.chatId,
+        fromMe: true,
+        sender: sess?.sock?.user?.id || null,
+        pushName: null,
+        ts: entry.ts || Date.now(),
+        type,
+        text: entry.caption || "",
+        mediaUrl: null,
+        mimetype: entry.mime || null,
+        filename: entry.filename || null,
+        preview: entry.caption || previewFallback,
+        status: 0,
+        rawMessage: null,
+        mediaDownloaded: false,
+        // Voice notes carry their recorded length so a failed voice bubble
+        // still shows its duration.
+        durationSeconds: type === "audio" && entry.seconds ? entry.seconds : null,
+        senderRole: entry.senderProfile?.role || null,
+        senderName: entry.senderProfile?.displayName || null,
+        senderId: entry.senderProfile?.userId || null,
+      };
+      try {
+        await insertMessage(entry.sessionId, placeholder);
+        await bumpChatFromMessage(entry.sessionId, placeholder, { incUnread: false });
+        if (sess) sess.emit("message", sess._sanitize(placeholder));
+      } catch (e) {
+        appLogger.error({ err: e?.message, id: entry.id }, "outbox_fail_placeholder");
+      }
+    }
+    await markMessageFailed(entry.sessionId, entry.chatId, entry.id).catch(() => {});
+    const payload = { id: entry.id, chatId: entry.chatId, failed: true };
+    if (sess) sess.emit("message-update", payload);
+    else this.io?.to(`wa:${entry.sessionId}`).emit("message-update", payload);
+    appLogger.warn(
+      { id: entry.id, chatId: entry.chatId, kind: entry.kind },
+      "outbox_send_dead_lettered"
+    );
+  }
+
+  /**
+   * Retry a previously-failed send (POST /send/retry). Clears the failed
+   * marker, returns the message to the in-flight state, and either sends
+   * immediately (connected) or re-queues (offline). Reuses the original
+   * message id so no duplicate row is created. For media the durable outbox
+   * file must still exist (kept across dead-letter).
+   */
+  async retrySend(sessionId, chatId, msgId) {
+    const row = await getMessageRaw(sessionId, chatId, msgId);
+    if (!row || !row.fromMe) {
+      throw Object.assign(new Error("message not found"), { status: 404 });
+    }
+    let entry;
+    if (row.type === "text") {
+      entry = {
+        kind: "text",
+        id: msgId,
+        sessionId,
+        chatId,
+        ts: Date.now(),
+        messageBody: { text: row.text || row.preview || "" },
+        senderProfile: null,
+      };
+    } else if (["image", "document", "audio"].includes(row.type)) {
+      let ext = "bin";
+      if (row.filename && row.filename.includes(".")) ext = row.filename.split(".").pop();
+      else if (row.mimetype && row.mimetype.includes("/")) ext = row.mimetype.split("/")[1].split(";")[0];
+      const mediaPath = outboxMediaPath(sessionId, msgId, ext);
+      if (!fs.existsSync(mediaPath)) {
+        throw Object.assign(
+          new Error("media no longer available — please re-upload"),
+          { status: 410 }
+        );
+      }
+      entry = {
+        kind: "media",
+        id: msgId,
+        sessionId,
+        chatId,
+        ts: Date.now(),
+        mediaPath,
+        // row.type ∈ {image, document, audio} maps 1:1 to mediaKind.
+        mediaKind: row.type,
+        mime: row.mimetype || null,
+        filename: row.filename || null,
+        caption: row.text || "",
+        // Voice notes must replay as PTT. Our only audio sends are voice, so
+        // a retried audio row is always push-to-talk.
+        ptt: row.type === "audio" ? true : undefined,
+        senderProfile: null,
+      };
+    } else {
+      throw Object.assign(new Error("message type not retryable"), { status: 400 });
+    }
+
+    await clearMessageFailed(sessionId, chatId, msgId).catch(() => {});
+    const sess = this.sessions.get(sessionId);
+    // Return the bubble to the "sending" clock immediately.
+    const clear = { id: msgId, chatId, failed: false };
+    if (sess) sess.emit("message-update", clear);
+    else this.io?.to(`wa:${sessionId}`).emit("message-update", clear);
+
+    if (sess?.sock && sess.connected) {
+      try {
+        const ok = await this._executeQueuedSend(entry);
+        if (ok) return { ok: true, queued: false };
+      } catch (e) {
+        appLogger.warn({ err: e?.message, id: msgId }, "outbox_retry_inline_failed");
+      }
+    }
+    await enqueueOutbox(entry);
+    return { ok: true, queued: true };
   }
 
   /** Mark messages as read on the WhatsApp side. */

@@ -2,7 +2,7 @@
 
 Internal operations portal with a **shared company WhatsApp inbox** (Baileys), employee directory, RBAC, audit log, real-time presence, and admin activity tracking.
 
-> Detailed product spec, architecture, governance, and feature inventory live in [`project.md`](./project.md). Production deployment config is intentionally not included in this repo yet. This README is the quick-start.
+> Detailed product spec, governance, and feature inventory live in [`project.md`](./project.md). Full system architecture (backend boot, WhatsApp engine, persistence pipeline, data schema, realtime, frontend, deployment) lives in [`ARCHITECTURE.md`](./ARCHITECTURE.md). Production deployment config is intentionally not included in this repo yet. This README is the quick-start.
 
 ---
 

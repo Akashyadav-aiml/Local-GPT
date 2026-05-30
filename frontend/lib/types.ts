@@ -104,6 +104,12 @@ export type Message = {
   filename?: string | null;
   preview?: string;
   status?: number;
+  /**
+   * True when an outbound send permanently failed (outbox retry budget
+   * exhausted, backend stamped send_failed_at). Drives the failed StatusTick
+   * + retry affordance. Absent/false for inbound, in-flight, and sent rows.
+   */
+  failed?: boolean;
   mediaDownloaded?: boolean;
   /** Voice/audio length in seconds (Baileys audioMessage.seconds). */
   durationSeconds?: number | null;

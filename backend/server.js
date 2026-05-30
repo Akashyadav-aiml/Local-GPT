@@ -51,6 +51,7 @@ import {
   isGroupLidBackfillRunning,
 } from "./src/whatsapp/group-lid-backfill.js";
 import { replayDlq, pendingDlqCount } from "./src/whatsapp/dlq.js";
+import { drainOutbox, pendingOutboxCount } from "./src/whatsapp/outbox.js";
 
 import {
   initWhatsAppSessionSchema,
@@ -1236,6 +1237,24 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
   // `sessionManager.get(id)` online before replay tries to feed it messages.
   setTimeout(drainDlq, 15_000).unref?.();
   setInterval(drainDlq, DLQ_REPLAY_INTERVAL_MS).unref?.();
+
+  // Outbound send queue drain — the periodic backstop to the on-reconnect
+  // flush wired in sessionManager. Tighter cadence than the inbound DLQ
+  // because a queued OUTGOING message is UX-sensitive (an agent is waiting on
+  // it). drainOutbox is a no-op when the queue is empty or the session is
+  // still offline, so a short interval is cheap.
+  const OUTBOX_DRAIN_INTERVAL_MS = Number(process.env.OUTBOX_DRAIN_INTERVAL_MS) || 30_000;
+  const drainOutboxTick = async () => {
+    try {
+      const pending = await pendingOutboxCount();
+      if (pending === 0) return;
+      await drainOutbox(sessionManager);
+    } catch (e) {
+      logger.error({ err: e?.message }, "outbox_drain_tick_failed");
+    }
+  };
+  setTimeout(drainOutboxTick, 20_000).unref?.();
+  setInterval(drainOutboxTick, OUTBOX_DRAIN_INTERVAL_MS).unref?.();
 
   const NINETY_DAYS = 90 * 24 * 60 * 60 * 1000;
   setInterval(async () => {

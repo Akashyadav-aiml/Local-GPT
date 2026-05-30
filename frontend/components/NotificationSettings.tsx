@@ -314,7 +314,16 @@ async function readMicPermission(): Promise<MicPermission> {
 }
 
 function MicrophoneSection() {
-  const [perm, setPerm] = useState<MicPermission>("unknown");
+  // `queryPerm` is what the Permissions API reports — ADVISORY ONLY. It can be
+  // stale / profile-divergent (it can keep returning "denied" after the user
+  // sets Microphone → Allow, e.g. when the change was made in another tab), so
+  // it must NEVER be the sole basis for the "Blocked" UI. `probe` is the result
+  // of a real getUserMedia attempt and is authoritative. The displayed `perm`
+  // below combines them: a verified probe wins, and an UNVERIFIED query "denied"
+  // is shown as "prompt" so we surface the Enable button (a real probe) instead
+  // of falsely claiming Blocked when Chrome actually reports Allow.
+  const [queryPerm, setQueryPerm] = useState<MicPermission>("unknown");
+  const [probe, setProbe] = useState<"granted" | "denied" | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -325,17 +334,29 @@ function MicrophoneSection() {
 
   useEffect(() => {
     let alive = true;
-    readMicPermission().then((p) => alive && setPerm(p));
+    const read = () =>
+      readMicPermission().then((p) => {
+        if (!alive) return;
+        setQueryPerm(p);
+        // A live "granted" from the browser clears a stale verified-denied so
+        // an unblock recovers without forcing a manual page reload.
+        if (p === "granted") setProbe((cur) => (cur === "denied" ? null : cur));
+      });
+    read();
     // Re-check periodically — user might grant via browser UI without
     // pressing our button.
-    const id = window.setInterval(() => {
-      readMicPermission().then((p) => alive && setPerm(p));
-    }, 3000);
+    const id = window.setInterval(read, 3000);
     return () => {
       alive = false;
       window.clearInterval(id);
     };
   }, []);
+
+  // Effective, displayed permission. getUserMedia (probe) is the source of
+  // truth; the Permissions API is advisory and an unverified "denied" is
+  // downgraded to "prompt" so the Blocked UI only ever appears after a real
+  // getUserMedia NotAllowedError.
+  const perm: MicPermission = probe ?? (queryPerm === "denied" ? "prompt" : queryPerm);
 
   async function onEnable() {
     if (!supported) {
@@ -346,16 +367,22 @@ function MicrophoneSection() {
     setMsg(null);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // eslint-disable-next-line no-console
+      console.log("[mic-settings] getUserMedia SUCCESS — permission granted");
       // Immediately release the device — we only wanted to trigger the
       // permission prompt. Keeping the stream open lights the mic LED for
       // no reason.
       stream.getTracks().forEach((t) => t.stop());
-      setPerm("granted");
+      setProbe("granted");
       setMsg("Microphone enabled. You can now record voice notes from any chat.");
     } catch (e: any) {
       const name = e?.name || "";
+      // eslint-disable-next-line no-console
+      console.error("[mic-settings] getUserMedia FAILURE", { name, message: e?.message });
       if (name === "NotAllowedError") {
-        setPerm("denied");
+        // ONLY a real getUserMedia denial sets the Blocked state — never the
+        // Permissions API query alone.
+        setProbe("denied");
         setMsg(
           "Browser blocked the microphone. Click the lock icon in the address bar, " +
             "open Site settings, set Microphone to Allow, then reload.",

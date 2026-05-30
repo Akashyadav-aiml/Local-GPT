@@ -17,6 +17,10 @@ type Update = {
   // only when present so a delete event doesn't wipe a previously-set
   // status, and a status event doesn't wipe a previously-set deleted flag.
   status?: number;
+  // Outbound send-failure flag. true when the outbox dead-lettered the send,
+  // false when a retry returns it to the in-flight state. Patched only when
+  // present so an unrelated update (status/reaction/edit) never toggles it.
+  failed?: boolean;
   deletedForEveryoneAt?: number | null;
   deletedForUserIds?: number[];
   reactions?: Message["reactions"];
@@ -331,7 +335,14 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
             return m;
           }
           const patched: Message = { ...m };
-          if (u.status !== undefined) patched.status = u.status;
+          if (u.status !== undefined) {
+            patched.status = u.status;
+            // Any forward status advance (SERVER_ACK+) means the send did go
+            // out — clear a stale failed marker so the bubble can't show both
+            // a check and a failure. Mirrors the backend send_failed_at reset.
+            if (u.status >= 2) patched.failed = false;
+          }
+          if (u.failed !== undefined) patched.failed = u.failed;
           if (u.deletedForEveryoneAt !== undefined) {
             patched.deletedForEveryoneAt = u.deletedForEveryoneAt;
           }
@@ -385,6 +396,22 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
     setMessages((cur) => cur.filter((m) => m.id !== id));
   }, []);
 
+  // Mark an outgoing bubble failed (sticky) instead of removing it — the
+  // agent keeps a visible record + a retry affordance rather than a vanishing
+  // message. Used when the /send POST itself errors (backend unreachable).
+  const markFailed = useCallback((id: string) => {
+    setMessages((cur) =>
+      cur.map((m) => (m.id === id ? { ...m, failed: true } : m))
+    );
+  }, []);
+
+  // Return a failed bubble to the in-flight ("sending") state on retry.
+  const markPending = useCallback((id: string) => {
+    setMessages((cur) =>
+      cur.map((m) => (m.id === id ? { ...m, failed: false } : m))
+    );
+  }, []);
+
   // Reconcile the optimistic bubble's local id with the Baileys-assigned
   // id returned by /send/text or /send/media. Without this, when the WA
   // server echoes the same message back via `messages.upsert`, mergeIncoming
@@ -428,5 +455,7 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
     optimisticAdd,
     rollback,
     reconcileId,
+    markFailed,
+    markPending,
   };
 }

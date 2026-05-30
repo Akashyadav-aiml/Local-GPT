@@ -26,6 +26,7 @@ import {
   MapPin,
   Contact,
   RefreshCw,
+  AlertCircle,
 } from "lucide-react";
 import type { Chat, Message } from "@/lib/types";
 import { getJSON, postJSON, postForm, mediaUrl, lazyMediaUrl } from "@/lib/api";
@@ -117,6 +118,8 @@ export default function ChatPanel({
     optimisticAdd,
     rollback,
     reconcileId,
+    markFailed,
+    markPending,
   } = useMessages(sessionId, chat.id);
   const { user } = useAuth();
   const { typingUsers, notifyTyping } = useTypingIndicator(chat.id);
@@ -196,6 +199,13 @@ export default function ChatPanel({
     } catch {}
   }
   async function toggleRecording() {
+    // ---- TEMP DEBUG (mic permission) — remove after diagnosis ----
+    // The version tag proves which bundle is running. If you click the mic and
+    // do NOT see "[voice-debug v3]" in the console, you are on a STALE bundle
+    // (hard-refresh / restart) and any old dialog is from old code.
+    // eslint-disable-next-line no-console
+    console.log("[voice-debug v3] mic clicked; recState=", recState);
+    // ---- /TEMP DEBUG ----
     if (recState === "uploading") return;
     if (recState === "recording") {
       try {
@@ -203,19 +213,32 @@ export default function ChatPanel({
       } catch {}
       return;
     }
-    // Pre-flight: getUserMedia requires a secure context. localhost AND
-    // 127.0.0.1 are treated as secure by every modern browser, but if the
-    // app is ever served via plain http on a LAN IP / nip.io / etc., the
-    // API is undefined and the call below would throw a misleading
-    // "Cannot read properties of undefined".
+    // Pre-flight 1 — secure context. getUserMedia ONLY exists on https://,
+    // http://localhost, or http://127.0.0.1. Opened via a LAN IP / hostname /
+    // another device it is missing or refuses, and the OLD code mislabeled
+    // that as "blocked". Detect it explicitly and name the real origin.
+    const host =
+      typeof window !== "undefined" ? window.location?.hostname || "" : "";
+    const secureCtx =
+      typeof window !== "undefined" &&
+      (window.isSecureContext === true ||
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "::1");
     if (
       typeof navigator === "undefined" ||
       !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== "function"
+      typeof navigator.mediaDevices.getUserMedia !== "function" ||
+      !secureCtx
     ) {
+      const origin =
+        typeof window !== "undefined" ? window.location?.origin || "" : "";
       alert(
-        "Voice recording needs a secure context (HTTPS or localhost). " +
-          "Open this page via http://localhost:3000 or serve over HTTPS.",
+        "Microphone unavailable — this page is not a secure context" +
+          (origin ? " (" + origin + ")" : "") +
+          ".\n\nVoice recording requires https://… or http://localhost. " +
+          "If you opened the app by IP address or from another device, open " +
+          "http://localhost:3000 on this PC, or serve the app over HTTPS.",
       );
       return;
     }
@@ -223,8 +246,38 @@ export default function ChatPanel({
       alert("This browser does not support MediaRecorder. Try Chrome, Edge, or Firefox.");
       return;
     }
+    // Pre-flight 2 — read the permission state purely as ADVISORY context for
+    // the error message below. It is rechecked on every click (this function
+    // runs per click) and is NEVER used to gate the request: the Permissions
+    // API can report a stale / profile-specific / device-diverging "denied"
+    // even when the mic is actually allowed, and short-circuiting on it would
+    // both suppress the "prompt" popup and wrongly block users who allowed it.
+    // The "microphone" descriptor is unsupported in some browsers (Firefox) →
+    // guard it; "unknown" is fine, we proceed regardless.
+    let micPerm: PermissionState | "unknown" = "unknown";
+    try {
+      if (navigator.permissions?.query) {
+        const st = await navigator.permissions.query({
+          name: "microphone" as PermissionName,
+        });
+        micPerm = st.state;
+      }
+    } catch {
+      micPerm = "unknown";
+    }
+    // eslint-disable-next-line no-console
+    console.log("[voice-debug v3] permissions.query state =", micPerm, "(advisory only — NOT used to block)");
+    // NOTE: intentionally NO `if (micPerm === "denied") return` here.
+    // getUserMedia below is the single source of truth — it shows the popup on
+    // "prompt", starts immediately on "granted", and throws NotAllowedError on
+    // a genuine "denied", which the catch turns into the blocked message. That
+    // is the ONLY path that surfaces the blocked message (Case 3).
+    // eslint-disable-next-line no-console
+    console.log("[voice-debug v3] calling getUserMedia({ audio: true })…");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // eslint-disable-next-line no-console
+      console.log("[voice-debug v3] getUserMedia SUCCESS — recording will start");
       const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
         ? "audio/webm;codecs=opus"
         : "audio/webm";
@@ -255,6 +308,29 @@ export default function ChatPanel({
           return;
         }
         setRecState("uploading");
+        // Recorded length for the optimistic bubble (state can be stale inside
+        // this closure, so derive from the recorder's start time).
+        const durationSec = cur?.startedAt
+          ? Math.max(1, Math.round((Date.now() - cur.startedAt) / 1000))
+          : recElapsedSec;
+        // Optimistic voice bubble — identical pattern to sendText/sendFile so
+        // voice notes get instant feedback + the same failed/retry parity.
+        const tempId = `local-${Date.now()}`;
+        const optimistic: Message = {
+          id: tempId,
+          chatId: chat.id,
+          fromMe: true,
+          ts: Date.now(),
+          type: "audio",
+          durationSeconds: durationSec,
+          mimetype: mime,
+          status: 1,
+          mediaDownloaded: false,
+          senderRole: user?.role,
+          senderId: user?.id,
+          senderName: user?.username,
+        };
+        optimisticAdd(optimistic);
         const form = new FormData();
         form.append("chatId", chat.id);
         form.append(
@@ -262,9 +338,15 @@ export default function ChatPanel({
           new File([blob], `voice-${Date.now()}.webm`, { type: mime })
         );
         try {
-          await postForm(`/api/wa/company/send/voice`, form);
+          const resp = (await postForm(`/api/wa/company/send/voice`, form)) as
+            | { ok?: boolean; id?: string | null }
+            | undefined;
+          // Adopt the Baileys id so the upsert echo dedupes cleanly.
+          if (resp?.id) reconcileId(tempId, resp.id);
         } catch (e: any) {
-          alert("voice send failed: " + (e?.message || ""));
+          // Keep the bubble and flag it failed (sticky) so the agent can Retry
+          // — same handling as a failed text/media send.
+          markFailed(tempId);
         } finally {
           setRecState("idle");
           setRecElapsedSec(0);
@@ -286,26 +368,37 @@ export default function ChatPanel({
       setRecElapsedSec(0);
     } catch (e: any) {
       // getUserMedia surfaces distinct DOMException names per failure mode.
-      // Map each to actionable guidance instead of a generic "denied" string
-      // that hides whether the user blocked the prompt, has no mic, or is
-      // running an OS that revoked browser mic permission.
-      const name = e?.name || "";
-      const msg = e?.message || "";
+      // Map each to actionable guidance — and ALWAYS append the raw
+      // name+message so the true cause is visible, never guessed. The earlier
+      // `micPerm` pre-check disambiguates a real site-block from a dismissed
+      // prompt for the NotAllowedError case.
+      const name = e?.name || "UnknownError";
+      const msg = e?.message || String(e);
+      // Diagnostic breadcrumb for devtools — survives even if the user closes
+      // the alert. Tells us name + message + the queried permission state.
+      // eslint-disable-next-line no-console
+      console.error("[voice-debug v3] getUserMedia FAILURE", { name, message: msg, micPerm });
       let hint = "";
-      if (name === "NotAllowedError" || /permission/i.test(msg)) {
+      if (name === "NotAllowedError") {
         hint =
-          "Microphone blocked. Click the lock/info icon in the address bar, " +
-          "open Site settings, set Microphone to Allow, then reload.";
+          micPerm === "prompt" || micPerm === "unknown"
+            ? "Microphone prompt was dismissed or denied. Click the mic button " +
+              "again and choose Allow."
+            : "Microphone access was denied for this site. Click the tune/lock " +
+              "icon in the address bar → Site settings → Microphone → Allow, then reload.";
       } else if (name === "NotFoundError" || name === "OverconstrainedError") {
         hint = "No microphone detected. Plug one in or pick a different input device.";
-      } else if (name === "NotReadableError") {
-        hint = "Microphone is in use by another app. Close it and try again.";
+      } else if (name === "NotReadableError" || name === "AbortError") {
+        hint =
+          "The microphone failed to start — another app (Zoom, Teams, OBS, a " +
+          "second tab…) may be holding it. Close it and try again.";
       } else if (name === "SecurityError") {
-        hint = "Recording needs a secure context (HTTPS or localhost).";
+        hint = "Recording needs a secure context (HTTPS or http://localhost).";
       } else {
-        hint = msg || "Unknown error opening the microphone.";
+        hint = "Could not open the microphone.";
       }
-      alert(hint);
+      // Raw error appended so we finally see WHAT failed on a clean localhost.
+      alert(hint + "\n\n(" + name + ": " + msg + ")");
     }
   }
   // Auto-stop on tab hide so a forgotten recording doesn't keep the mic on.
@@ -607,12 +700,51 @@ export default function ChatPanel({
       // instead of producing a duplicate bubble.
       if (resp?.id) reconcileId(tempId, resp.id);
     } catch (e: any) {
-      rollback(tempId);
-      alert("send failed: " + e.message);
-      setText(body);
-      setReplyTo(replyingTo);
+      // The POST itself errored (backend unreachable / rejected) — the send
+      // did not reach the queue. Keep the bubble but flag it failed so the
+      // agent gets a sticky failed indicator + retry instead of a vanishing
+      // message. (A WhatsApp-offline send does NOT land here — the backend
+      // queues it and returns 200, so the bubble simply stays on its clock.)
+      markFailed(tempId);
     } finally {
       setSending(false);
+    }
+  }
+
+  // Retry a failed outgoing message. Two cases:
+  //   * local-* id  → the original POST never reconciled (backend unreachable);
+  //                   re-POST the same content. Media can't be re-sent this way
+  //                   (the File is gone), so only text is retried client-side.
+  //   * real id     → the send was queued then dead-lettered by the outbox;
+  //                   POST /send/retry replays it from the durable server copy
+  //                   (works for text AND media, even after a backend restart).
+  async function retryMessage(m: Message) {
+    if (String(m.id).startsWith("local-")) {
+      if (m.type !== "text") return;
+      markPending(m.id);
+      try {
+        const resp = await postJSON<{ ok: boolean; id?: string | null }>(
+          `/api/wa/company/send/text`,
+          {
+            chatId: chat.id,
+            text: m.text || "",
+            quoted: m.quoted
+              ? { id: m.quoted.id, chatId: m.quoted.chatId, sender: m.quoted.sender || null }
+              : null,
+          }
+        );
+        if (resp?.id) reconcileId(m.id, resp.id);
+      } catch {
+        markFailed(m.id);
+      }
+      return;
+    }
+    markPending(m.id);
+    try {
+      await postJSON(`/api/wa/company/send/retry`, { chatId: m.chatId, msgId: m.id });
+    } catch (e: any) {
+      markFailed(m.id);
+      alert("retry failed: " + (e?.message || ""));
     }
   }
 
@@ -842,6 +974,7 @@ export default function ChatPanel({
                     )
                   }
                   onForward={() => setForwardTarget(m)}
+                  onRetry={() => retryMessage(m)}
                 />
               </Fragment>
             );
@@ -1022,7 +1155,7 @@ export default function ChatPanel({
               type="button"
               onClick={cancelRecording}
               disabled={recState === "uploading"}
-              className="w-11 h-11 shrink-0 rounded-full text-status-error hover:bg-status-error/15 inline-flex items-center justify-center disabled:opacity-40"
+              className="w-11 h-11 shrink-0 rounded-full text-red-500 hover:bg-status-error/15 inline-flex items-center justify-center disabled:opacity-40"
               title="Discard recording"
               aria-label="discard recording"
             >
@@ -1247,7 +1380,7 @@ function ForwardModal({
         </div>
         <div className="px-4 py-3 border-t border-border-subtle flex items-center gap-2">
           {err && (
-            <span className="text-[12px] text-status-error flex-1 truncate">
+            <span className="text-[12px] text-red-500 flex-1 truncate">
               {err}
             </span>
           )}
@@ -1336,7 +1469,7 @@ function ContactShareModal({
             placeholder="Phone (+country code)"
             className="w-full text-[13.5px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent"
           />
-          {err && <div className="text-xs text-status-error">{err}</div>}
+          {err && <div className="text-xs text-red-500">{err}</div>}
         </div>
         <div className="px-4 py-3 border-t border-border-subtle flex items-center justify-end gap-2">
           <button
@@ -1473,7 +1606,7 @@ function LocationShareModal({
             placeholder="Address (optional)"
             className="w-full text-[13.5px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent"
           />
-          {err && <div className="text-xs text-status-error">{err}</div>}
+          {err && <div className="text-xs text-red-500">{err}</div>}
         </div>
         <div className="px-4 py-3 border-t border-border-subtle flex items-center justify-end gap-2">
           <button
@@ -1544,12 +1677,40 @@ function DateSeparator({ label }: { label: string }) {
   );
 }
 
-function StatusTick({ status, me }: { status?: number; me: boolean }) {
-  if (!me || status === undefined) return null;
+function StatusTick({
+  status,
+  me,
+  failed,
+}: {
+  status?: number;
+  me: boolean;
+  failed?: boolean;
+}) {
+  if (!me) return null;
+  // Failed takes precedence over any stale status (a dead-lettered send sits
+  // at status 0 — without this branch it would render an endless clock).
+  if (failed) return <AlertCircle size={14} className="text-red-500" />;
+  if (status === undefined) return null;
   if (status <= 1) return <Clock size={13} className="text-wa-text-muted" />;
   if (status === 2) return <Check size={15} className="text-wa-text-muted" />;
   if (status === 3) return <CheckCheck size={15} className="text-wa-text-muted" />;
   return <CheckCheck size={15} className="text-wa-out-tick" />;
+}
+
+/** Inline "Retry" affordance shown beside a failed outgoing bubble. */
+function RetryButton({ onRetry }: { onRetry?: () => void }) {
+  if (!onRetry) return null;
+  return (
+    <button
+      type="button"
+      onClick={onRetry}
+      title="Retry sending"
+      className="inline-flex items-center gap-0.5 text-red-500 hover:underline"
+    >
+      <RefreshCw size={11} />
+      Retry
+    </button>
+  );
 }
 
 function Bubble({
@@ -1564,6 +1725,7 @@ function Bubble({
   onDelete,
   onUndoDelete,
   onForward,
+  onRetry,
 }: {
   sessionId: string;
   m: Message;
@@ -1576,6 +1738,7 @@ function Bubble({
   onDelete?: (scope: "me" | "everyone") => void;
   onUndoDelete?: () => void;
   onForward?: () => void;
+  onRetry?: () => void;
 }) {
   const me = m.fromMe;
   const time = formatMessageTime(m.ts);
@@ -1869,7 +2032,7 @@ function Bubble({
                   onDelete(choices[idx].scope);
                 }
               }}
-              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-status-error rounded-full w-7 h-7 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
+              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-red-500 rounded-full w-7 h-7 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
               title="delete"
               aria-label="delete"
             >
@@ -1932,15 +2095,17 @@ function Bubble({
         {isMedia && !m.text ? (
           <div className="flex justify-end items-center gap-1 px-1.5 pb-0.5 pt-0.5 text-[11px] text-wa-text-muted leading-none">
             {m.editedAt ? <span className="italic">edited</span> : null}
+            {me && m.failed && <RetryButton onRetry={onRetry} />}
             <span>{time}</span>
-            <StatusTick status={m.status} me={me} />
+            <StatusTick status={m.status} me={me} failed={m.failed} />
           </div>
         ) : (
           <>
             <div className="float-right -mb-1 ml-2 mt-0.5 flex items-center gap-1 text-[11px] text-wa-text-muted leading-none">
               {m.editedAt ? <span className="italic">edited</span> : null}
+              {me && m.failed && <RetryButton onRetry={onRetry} />}
               <span>{time}</span>
-              <StatusTick status={m.status} me={me} />
+              <StatusTick status={m.status} me={me} failed={m.failed} />
             </div>
             <div className="clear-both" />
           </>

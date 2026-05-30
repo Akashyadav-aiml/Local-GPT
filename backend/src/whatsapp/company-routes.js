@@ -20,6 +20,7 @@ import {
 } from "./db.js";
 import { listRecentConnectionEvents } from "./events.js";
 import { sessionManager } from "./sessionManager.js";
+import { transcodeToWhatsAppVoice } from "./voice.js";
 import {
   repairHistoricalSenderNames,
   countNameRepairCandidates,
@@ -387,7 +388,10 @@ router.post(
     // optimistic bubble's local id with the real one before the socket
     // echo arrives — otherwise mergeIncoming sees a different id and the
     // user briefly sees their own message twice (ghost bubble).
-    res.json({ ok: true, id: result?.id || null });
+    // `queued` is true when WhatsApp was offline and the send was parked in
+    // the outbox for replay-on-reconnect (additive field; absent/false on the
+    // normal connected path, so existing clients are unaffected).
+    res.json({ ok: true, id: result?.id || null, queued: !!result?.queued });
   })
 );
 
@@ -480,12 +484,55 @@ router.post(
         });
       }
       // Return Baileys id so frontend can reconcile optimistic bubble.
-      res.json({ ok: true, id: result?.id || null });
+      // `queued` true when the session was offline and the media was stashed
+      // durably for replay-on-reconnect (additive; false on the live path).
+      res.json({ ok: true, id: result?.id || null, queued: !!result?.queued });
     } catch (e) {
       cleanup();
       sendError(req, res, e);
     }
   }
+);
+
+// Retry a previously-failed send (text or media). Reuses the original message
+// id so no duplicate row/bubble is created; the durable outbox media buffer is
+// re-queued for image/document rows. Sends immediately when connected, else
+// re-queues for replay-on-reconnect. CSRF-protected — it is a state-changing,
+// audit-worthy action just like /send/text.
+router.post(
+  "/send/retry",
+  requireAuth(),
+  requireRole("admin", "operator"),
+  sendLimiter,
+  requireCsrf(),
+  loadCompanySession,
+  requireCompanyConnected,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    const { chatId, msgId } = req.body || {};
+    if (!chatId || !msgId) {
+      const e = new Error("chatId and msgId required");
+      e.status = 400;
+      throw e;
+    }
+    const result = await sessionManager.retrySend(sess.id, chatId, msgId);
+    const ev = await recordActivity({
+      userId: req.user.id,
+      kind: "message.retry",
+      detail: { sessionId: sess.id, chatId, msgId, queued: !!result?.queued },
+    });
+    const io = req.app.get("io");
+    if (ev && io) {
+      io.to("role:admin").emit("activity:update", {
+        user_id: ev.user_id,
+        kind: ev.kind,
+        ts: ev.ts,
+        id: ev.id,
+        detail: ev.detail,
+      });
+    }
+    res.json({ ok: true, queued: !!result?.queued });
+  })
 );
 
 // Manual whole-account history re-fetch. Walks top N chats by recency and
@@ -1180,15 +1227,36 @@ router.post(
         cleanup();
         throw Object.assign(new Error("unsupported audio mime"), { status: 415 });
       }
-      const buffer = await fsp.readFile(file.path);
+      const rawBuffer = await fsp.readFile(file.path);
+      // Repackage the browser's WebM/Opus recording into the Ogg/Opus container
+      // WhatsApp requires for a native voice note, and derive duration +
+      // waveform so the bubble shows the mic icon, real waveform, and time.
+      // Falls back to the raw bytes only if transcoding throws (shouldn't, but
+      // never drop the send) — the corruption fix is the transcode itself.
+      let audioBuffer = rawBuffer;
+      let seconds = 0;
+      let waveform;
+      try {
+        const out = await transcodeToWhatsAppVoice(rawBuffer);
+        audioBuffer = out.buffer;
+        seconds = out.seconds || 0;
+        waveform = out.waveform;
+      } catch (e) {
+        logger.error({ err: e?.message }, "voice_transcode_failed");
+      }
       const senderProfile = await getSenderProfile(req.user).catch(() => null);
       const r = await sessionManager.sendMedia(
         req.companySession.id,
         chatId,
         {
-          audio: buffer,
+          audio: audioBuffer,
           mimetype: "audio/ogg; codecs=opus",
           ptt: true,
+          // Native voice-note metadata. Baileys forwards `seconds` + `waveform`
+          // straight onto the audioMessage; both are optional but make the
+          // bubble render exactly like WhatsApp Web.
+          ...(seconds ? { seconds } : {}),
+          ...(waveform ? { waveform } : {}),
         },
         senderProfile
       );
