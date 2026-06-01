@@ -27,6 +27,7 @@ import { useSyncState } from "@/lib/hooks/useSyncState";
 import { useConnectionState, useRealtime } from "@/lib/realtime";
 import { useCompanySession } from "@/lib/company-session";
 import { useNotification } from "@/lib/notification-context";
+import { useBackInterceptor } from "@/lib/native/back-button";
 import { chatInitials, formatMessagePreview } from "@/lib/sender";
 import Avatar from "./Avatar";
 import ContactInfoPanel from "./ContactInfoPanel";
@@ -104,6 +105,25 @@ export default function WhatsAppWidget() {
   useEffect(() => {
     setContactInfoOpen(false);
   }, [activeChatId]);
+
+  // Android hardware back button (Capacitor shell only; no-op on web/PWA).
+  // Unwind in-pane UI before letting the global handler navigate/exit:
+  //   contact drawer → multi-select → open chat → (fall through to inbox/exit).
+  useBackInterceptor(() => {
+    if (contactInfoOpen) {
+      setContactInfoOpen(false);
+      return true;
+    }
+    if (selectMode) {
+      exitSelectMode();
+      return true;
+    }
+    if (activeChatId) {
+      setActiveChatId(null);
+      return true;
+    }
+    return false;
+  });
 
   // Kick the backend to start Baileys when an admin lands on the inbox page
   // and the company session isn't connected yet. Idempotent — backend ignores

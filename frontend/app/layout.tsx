@@ -6,10 +6,10 @@ import { ThemeProvider, themeInitScript } from "@/lib/theme";
 import { Toaster } from "sonner";
 
 export const metadata: Metadata = {
-  title: "4XBO Portal",
+  title: "4XBO Support",
   description: "Shared WhatsApp support inbox for the 4XBO team.",
   manifest: "/manifest.webmanifest",
-  applicationName: "4XBO Portal",
+  applicationName: "4XBO Support",
   appleWebApp: {
     capable: true,
     title: "4XBO",

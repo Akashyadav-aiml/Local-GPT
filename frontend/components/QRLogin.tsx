@@ -120,7 +120,7 @@ export default function QRLogin({
         {/* steps */}
         <div className="text-left">
           <h2 className="text-[22px] md:text-[26px] font-light text-wa-text tracking-tight mb-2">
-            Use 4XBO Portal on your phone
+            Use 4XBO Support on your phone
           </h2>
           <p className="text-[13px] text-wa-text-muted mb-6">
             Pair your WhatsApp to start sending and receiving messages here.

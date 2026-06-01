@@ -1,5 +1,5 @@
 /* eslint-disable no-restricted-globals */
-// 4XBO Portal — Service Worker.
+// 4XBO Support — Service Worker.
 //
 // Responsibilities:
 //   1. PWA installability (paired with /manifest.webmanifest).

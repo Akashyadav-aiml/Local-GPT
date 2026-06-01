@@ -41,7 +41,7 @@ const TITLES: Array<{ test: (p: string) => boolean; label: string }> = [
 ];
 
 function pageTitle(path: string): string {
-  return TITLES.find((t) => t.test(path))?.label || "4XBO Portal";
+  return TITLES.find((t) => t.test(path))?.label || "4XBO Support";
 }
 
 export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
