@@ -25,6 +25,11 @@ backend/uploads/
 backend/dlq/
 backend/data.json
 
+# Firebase service-account private keys (FCM sender) — NEVER commit
+backend/firebase/
+*-firebase-adminsdk-*.json
+google-services.json
+
 # Root uploads tree (managed by media-cleanup cron)
 uploads/
 
