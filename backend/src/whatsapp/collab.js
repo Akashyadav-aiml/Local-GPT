@@ -180,6 +180,15 @@ export async function initCollabSchema() {
     -- no responder.
     ALTER TABLE messages
       ADD COLUMN IF NOT EXISTS replied_by_user_id INTEGER;
+
+    -- Per-employee read marker (additive). Stamps the highest message ts an
+    -- individual agent has marked read for a chat, so unread is tracked PER
+    -- USER instead of the shared chats.unread. The shared columns/broadcasts
+    -- are left untouched — this is a parallel layer read only by the
+    -- /chats/unread endpoint. Default 0 → falls back to the per-user baseline
+    -- in notification_settings.unread_baseline_ts.
+    ALTER TABLE chat_user_prefs
+      ADD COLUMN IF NOT EXISTS last_read_ts BIGINT NOT NULL DEFAULT 0;
   `);
 
   // FK additions are wrapped in DO $$ blocks so re-running the schema init

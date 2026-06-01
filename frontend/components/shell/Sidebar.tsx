@@ -17,9 +17,7 @@ import {
   Bell,
   PanelLeftClose,
   PanelLeftOpen,
-  Tag,
   BarChart3,
-  Sparkles,
 } from "lucide-react";
 
 type NavItem = {
@@ -32,12 +30,14 @@ type NavItem = {
 
 // Nav stripped for WhatsApp-only demo. Restore the full nav from git history
 // when the portal is reopened. WhatsApp button below stays.
+// Chat Tags (/admin/tags) and Canned Replies (/settings/canned-replies) are
+// intentionally NOT listed here — they were removed from navigation per request.
+// The routes, pages, APIs, DB tables, and permissions are all left intact and
+// still reachable by URL; this is a navigation-visibility change only.
 const MENU: NavItem[] = [
   { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
   { href: "/admin/agent-performance", label: "Agent Performance", icon: BarChart3, adminOnly: true },
-  { href: "/admin/tags", label: "Chat Tags", icon: Tag, adminOnly: true },
   { href: "/employees", label: "Employees", icon: Users },
-  { href: "/settings/canned-replies", label: "Canned Replies", icon: Sparkles },
   { href: "/settings/notifications", label: "Notifications", icon: Bell },
 ];
 const NAV: NavItem[] = [];
@@ -225,7 +225,7 @@ export function Sidebar({
               animate={{ x: 0 }}
               exit={{ x: "-100%" }}
               transition={{ duration: 0.2, ease: "easeOut" }}
-              className="md:hidden fixed inset-y-0 left-0 z-50 w-[260px] bg-bg-surface border-r border-border-subtle flex flex-col"
+              className="app-safe-top md:hidden fixed inset-y-0 left-0 z-50 w-[260px] bg-bg-surface border-r border-border-subtle flex flex-col"
             >
               <div className="h-14 flex items-center gap-2 px-4 border-b border-border-subtle">
                 {/* eslint-disable-next-line @next/next/no-img-element */}

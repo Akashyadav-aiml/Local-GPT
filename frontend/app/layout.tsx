@@ -50,6 +50,15 @@ export const viewport: Viewport = {
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
+// Pre-paint native detection. The Capacitor Android/iOS bridge injects
+// `window.Capacitor` at document start (before this script runs), so we can
+// tag <html> with `capacitor-app` before first paint — the safe-area padding
+// in globals.css then applies with no layout flash. In a desktop browser or
+// installed PWA `window.Capacitor` is undefined, the class is never added, and
+// the native-only CSS stays inert. (BackButtonProvider re-adds it on mount as
+// a belt-and-suspenders fallback.)
+const nativeAppDetectScript = `(function(){try{var c=window.Capacitor;if(c&&typeof c.isNativePlatform==="function"&&c.isNativePlatform()){document.documentElement.classList.add("capacitor-app");}}catch(e){}})();`;
+
 export default function RootLayout({
   children,
 }: {
@@ -58,6 +67,9 @@ export default function RootLayout({
   return (
     <html lang="en">
       <head>
+        {/* Tag <html> as native BEFORE paint so the Capacitor safe-area
+            padding applies without a layout flash. No-op on web/PWA. */}
+        <script dangerouslySetInnerHTML={{ __html: nativeAppDetectScript }} />
         {/* Pre-paint theme to avoid flash of wrong colour scheme. */}
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
       </head>

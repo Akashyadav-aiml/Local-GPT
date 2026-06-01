@@ -41,6 +41,14 @@ import {
   type PushDevice,
   type PushPermission,
 } from "@/lib/push";
+import { isNativeApp } from "@/lib/native/capacitor";
+import {
+  getNativePushStatus,
+  enableNativePush,
+  disableNativePush,
+  sendTestNativePush,
+  type NativePushStatus,
+} from "@/lib/native/push-native";
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 
@@ -534,7 +542,160 @@ function MicPermissionPill({ perm }: { perm: MicPermission }) {
   );
 }
 
+// Dispatcher: inside the Capacitor app we deliver via native FCM (the Web Push
+// API is unavailable in the Android WebView); everywhere else we use Web Push.
+// Branching here — before any hooks — keeps the two panels' state independent.
 function MobilePushSection() {
+  return isNativeApp() ? <NativeMobilePush /> : <WebMobilePush />;
+}
+
+// Native (Capacitor Android) push panel — FCM. Shows server config status,
+// whether this device is registered, last token refresh, and a test button.
+function NativeMobilePush() {
+  const [status, setStatus] = useState<NativePushStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  async function refresh() {
+    setStatus(await getNativePushStatus());
+  }
+  useEffect(() => {
+    refresh();
+  }, []);
+
+  async function onEnable() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await enableNativePush();
+      setMsg(
+        r.ok
+          ? "Notifications enabled on this device."
+          : r.permission === "denied"
+            ? "Permission denied — enable notifications for 4XBO Support in Android settings."
+            : "Could not enable notifications."
+      );
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onDisable() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      await disableNativePush();
+      setMsg("This device unregistered.");
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onTest() {
+    setTesting(true);
+    setMsg(null);
+    try {
+      const r = await sendTestNativePush();
+      setMsg(
+        r.ok
+          ? `Sent — check your lock screen (${r.sent ?? 0} device${(r.sent ?? 0) === 1 ? "" : "s"}).`
+          : r.reason === "fcm_not_configured"
+            ? "Server push (FCM) isn't configured yet. Ask the admin to add the Firebase key."
+            : "Could not send test notification."
+      );
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  const granted = status?.permission === "granted";
+  const registered = granted && (status?.deviceCount ?? 0) > 0;
+  const headerDesc = !status
+    ? "Checking…"
+    : !status.enabled
+      ? "Server push (FCM) is not configured yet."
+      : granted
+        ? "You'll get notifications even when the app is closed."
+        : "Turn on notifications to get alerts when the app is closed.";
+
+  return (
+    <>
+      <Row icon={<Smartphone size={18} />} title="Mobile push" desc={headerDesc}>
+        <span
+          className={`inline-flex items-center text-[10.5px] px-2 py-0.5 rounded-full border font-medium ${
+            registered
+              ? "bg-status-online/15 text-status-online border-status-online/30"
+              : "bg-bg-elevated text-text-tertiary border-border-subtle"
+          }`}
+        >
+          {registered ? "Registered" : granted ? "Not registered" : "Off"}
+        </span>
+      </Row>
+
+      <div className="px-5 py-4 space-y-3">
+        {/* Status grid */}
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+          <dt className="text-text-tertiary">Push status</dt>
+          <dd className="text-text-primary">
+            {status?.enabled ? "Server configured" : "Not configured on server"}
+          </dd>
+          <dt className="text-text-tertiary">Permission</dt>
+          <dd className="text-text-primary capitalize">
+            {status?.permission ?? "…"}
+          </dd>
+          <dt className="text-text-tertiary">Device registered</dt>
+          <dd className="text-text-primary">
+            {registered ? `Yes (${status?.deviceCount})` : "No"}
+          </dd>
+          <dt className="text-text-tertiary">Last token refresh</dt>
+          <dd className="text-text-primary">
+            {status?.lastTokenRefresh ? fmtAgo(status.lastTokenRefresh) : "—"}
+          </dd>
+        </dl>
+
+        {/* Actions */}
+        <div className="flex items-center gap-3 flex-wrap pt-1">
+          {!granted ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onEnable}
+              className="text-sm px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
+            >
+              {busy ? "Enabling…" : "Enable notifications"}
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={testing}
+                onClick={onTest}
+                className="text-sm px-3 py-1.5 rounded-md border border-border-subtle text-text-accent hover:bg-bg-elevated disabled:opacity-50"
+              >
+                {testing ? "Sending…" : "Send test notification"}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onDisable}
+                className="text-xs px-3 py-1.5 rounded-md border border-border-subtle text-text-tertiary hover:bg-bg-elevated disabled:opacity-50"
+              >
+                Unregister this device
+              </button>
+            </>
+          )}
+          {msg && <span className="text-xs text-text-tertiary">{msg}</span>}
+        </div>
+      </div>
+    </>
+  );
+}
+
+// Web Push panel (browser + installed PWA). Unchanged behaviour.
+function WebMobilePush() {
   const [perm, setPerm] = useState<PushPermission>(getPushPermission());
   const [devices, setDevices] = useState<PushDevice[]>([]);
   const [enabled, setEnabled] = useState(false);

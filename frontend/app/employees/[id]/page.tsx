@@ -142,7 +142,7 @@ export default function EmployeeDetailPage() {
         <ReadOrEdit
           label="Phone"
           editing={edit}
-          value={emp.phone || "—"}
+          value={emp.phone || "Not Assigned"}
           input={
             <input value={draft.phone || ""} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} className="input" />
           }
@@ -150,7 +150,7 @@ export default function EmployeeDetailPage() {
         <ReadOrEdit
           label="Job title"
           editing={edit}
-          value={emp.job_title || "—"}
+          value={emp.job_title || "Not Assigned"}
           input={
             <input value={draft.job_title || ""} onChange={(e) => setDraft({ ...draft, job_title: e.target.value })} className="input" />
           }
@@ -158,7 +158,7 @@ export default function EmployeeDetailPage() {
         <ReadOrEdit
           label="Department"
           editing={edit}
-          value={emp.department_name || "—"}
+          value={emp.department_name || "Not Assigned"}
           input={
             <select
               value={draft.department_id == null ? "" : draft.department_id}
@@ -190,19 +190,19 @@ export default function EmployeeDetailPage() {
         <ReadOrEdit
           label="Joining date"
           editing={false}
-          value={emp.joining_date ? new Date(emp.joining_date).toLocaleDateString() : "—"}
+          value={emp.joining_date ? new Date(emp.joining_date).toLocaleDateString() : "Not Assigned"}
           input={null}
         />
         <ReadOrEdit
           label="Manager"
           editing={false}
-          value={emp.manager_name || "—"}
+          value={emp.manager_name || "Not Assigned"}
           input={null}
         />
         <div className="md:col-span-2">
           <div className="text-xs font-semibold uppercase tracking-wider text-text-secondary mb-1.5">Bio</div>
           {!edit ? (
-            <div className="text-sm text-text-secondary whitespace-pre-wrap">{emp.bio || <span className="text-text-disabled">—</span>}</div>
+            <div className="text-sm text-text-secondary whitespace-pre-wrap">{emp.bio || <span className="text-text-disabled">Not Assigned</span>}</div>
           ) : (
             <textarea
               value={draft.bio || ""}

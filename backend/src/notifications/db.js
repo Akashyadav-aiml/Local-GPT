@@ -33,6 +33,24 @@ export async function initNotificationSchema() {
     `ALTER TABLE notification_settings
        ADD COLUMN IF NOT EXISTS desktop_enabled BOOLEAN NOT NULL DEFAULT TRUE`
   );
+  // Per-employee unread baseline (additive). The floor below which inbound
+  // messages are NOT counted as unread for this user — set to "now" the first
+  // time the user's settings row is created. This bounds the initial unread at
+  // feature launch (history before the baseline reads as already-seen) and
+  // keeps each agent's count independent: one agent reading a chat advances
+  // only their own chat_user_prefs.last_read_ts, never another agent's floor.
+  await pool.query(
+    `ALTER TABLE notification_settings
+       ADD COLUMN IF NOT EXISTS unread_baseline_ts BIGINT`
+  );
+  // Backfill existing rows once so current users start "caught up" at launch
+  // rather than seeing the entire message history as unread.
+  await pool.query(
+    `UPDATE notification_settings
+        SET unread_baseline_ts = $1
+      WHERE unread_baseline_ts IS NULL`,
+    [Date.now()]
+  );
 }
 
 function rowToApi(r) {
@@ -66,8 +84,8 @@ export async function getOrCreateSettings(userId) {
   }
   const now = Date.now();
   await pool.query(
-    `INSERT INTO notification_settings (user_id, sound_enabled, volume, updated_at)
-     VALUES ($1, TRUE, 80, $2)
+    `INSERT INTO notification_settings (user_id, sound_enabled, volume, updated_at, unread_baseline_ts)
+     VALUES ($1, TRUE, 80, $2, $2)
      ON CONFLICT (user_id) DO NOTHING`,
     [userId, now]
   );

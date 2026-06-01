@@ -95,8 +95,15 @@ export async function listEmployees({ canSeeTerminated, departmentId, managerId,
     where.push(`e.manager_id = $${params.length}`);
   }
   let statuses = status?.split(",").map((s) => s.trim()).filter(Boolean);
-  if (!statuses || statuses.length === 0) statuses = canSeeTerminated ? null : ["active", "on_leave"];
+  // Default view excludes terminated for EVERYONE — including admins. Terminated
+  // employees only appear when explicitly requested via the `status` param
+  // (e.g. the "Show terminated" toggle sends status=active,on_leave,terminated).
+  // Previously admins with no status param fell through to `null` (no filter),
+  // which leaked terminated rows into the default list. Soft-delete data is
+  // preserved in the DB regardless; this only changes default visibility.
+  if (!statuses || statuses.length === 0) statuses = ["active", "on_leave"];
   if (statuses) {
+    // Non-admins can never request terminated even if they pass the param.
     if (!canSeeTerminated) statuses = statuses.filter((s) => s !== "terminated");
     if (statuses.length === 0) statuses = ["active", "on_leave"];
     params.push(statuses);

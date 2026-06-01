@@ -81,6 +81,10 @@ export function BackButtonProvider({ children }: { children: React.ReactNode }) 
   useEffect(() => {
     if (!isNativeApp()) return; // web/PWA: no hardware back button
 
+    // Safe-area: ensure <html> is tagged native even if the pre-paint script
+    // in layout.tsx ran before the Capacitor bridge was ready. Idempotent.
+    document.documentElement.classList.add("capacitor-app");
+
     let handle: PluginListenerHandle | undefined;
     let cancelled = false;
 

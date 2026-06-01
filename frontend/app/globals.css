@@ -263,3 +263,35 @@ select:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/* ── Capacitor (native Android/iOS) safe-area handling ──────────────────────
+   The `capacitor-app` class is added to <html> ONLY inside the Capacitor
+   native shell (see app/layout.tsx native-detect script + BackButtonProvider
+   fallback). It is NEVER present in a desktop browser or an installed PWA, so
+   every rule below is inert there — desktop and PWA layouts stay byte-for-byte
+   unchanged. (Note: this is intentionally distinct from the ungated `.pt-safe`
+   helper above, which would also fire inside a notched PWA — exactly what we
+   must NOT do here.)
+
+   viewport-fit=cover (set in layout.tsx) makes env(safe-area-inset-*) report
+   the real status-bar / notch / punch-hole insets. The WebView stays
+   edge-to-edge (Android 15 / targetSdk 35 forces this regardless), and CSS
+   padding starts content below the status bar — the WhatsApp / Telegram /
+   Gmail pattern. */
+@supports (padding: max(0px)) {
+  /* Paint the status-bar strip with the app background so it reads as one
+     surface, not a seam above the header. */
+  html.capacitor-app body {
+    background-color: var(--bg-base);
+  }
+
+  /* Offset the top chrome below the status bar / notch. Applied to the
+     full-height app shell AND the mobile nav drawer, so every route — inbox,
+     chat, settings, admin, and any future page rendered inside the shell —
+     inherits it. box-sizing:border-box (Tailwind preflight) keeps the 100dvh
+     height correct: the padding eats into the height; nothing overflows the
+     bottom safe area. */
+  html.capacitor-app .app-safe-top {
+    padding-top: max(env(safe-area-inset-top), 16px);
+  }
+}

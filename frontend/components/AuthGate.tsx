@@ -11,6 +11,11 @@ import {
   registerServiceWorker,
   autoResubscribeIfGranted,
 } from "@/lib/push";
+import {
+  registerNativePushQuietly,
+  initNativePushListeners,
+} from "@/lib/native/push-native";
+import { isNativeApp } from "@/lib/native/capacitor";
 
 type Ctx = {
   user: SessionUser | null;
@@ -100,6 +105,14 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
     registerServiceWorker()
       .then(() => autoResubscribeIfGranted())
       .catch(() => {});
+    // Native (Capacitor) FCM: bind listeners + re-register the token if the
+    // user already granted notification permission. Never prompts here — the
+    // permission prompt is owned by the Settings "Mobile push" button. No-op
+    // on web/PWA.
+    if (isNativeApp()) {
+      initNativePushListeners().catch(() => {});
+      registerNativePushQuietly().catch(() => {});
+    }
   }, [user?.id]);
 
   // Service worker → page bridge. When the user taps a push notification,
@@ -122,6 +135,22 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
     }
     navigator.serviceWorker.addEventListener("message", onMessage);
     return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, [router]);
+
+  // Native (Capacitor) notification tap → deep-link to the chat. push-native
+  // dispatches "4xbo:open-chat" with the chatId; route it the same way the
+  // service-worker bridge does for Web Push above. No-op on web/PWA (the event
+  // is only dispatched inside the native shell).
+  useEffect(() => {
+    function onOpenChat(e: Event) {
+      const chatId = (e as CustomEvent).detail?.chatId || "";
+      try {
+        router.push(`/whatsapp?chat=${encodeURIComponent(chatId)}`);
+      } catch {}
+    }
+    window.addEventListener("4xbo:open-chat", onOpenChat as EventListener);
+    return () =>
+      window.removeEventListener("4xbo:open-chat", onOpenChat as EventListener);
   }, [router]);
 
   useEffect(() => {
