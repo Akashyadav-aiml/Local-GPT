@@ -318,9 +318,29 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
     "message-update",
     (u) => {
       if (!u || u.chatId !== chatIdRef.current) return;
-      setMessages((cur) =>
-        cur.map((m) => {
+      // Edit events carry `text`/`editedAt`. Log the full lifecycle so an
+      // incoming-edit that fails to repaint can be diagnosed from the console
+      // alone. Outgoing and incoming edits take the IDENTICAL path here —
+      // matching is by message id only, with NO fromMe condition.
+      const isEdit = u.text !== undefined || u.editedAt !== undefined;
+      if (isEdit) {
+        // eslint-disable-next-line no-console
+        console.log(
+          `[EDIT_EVENT_RECEIVED] id=${u.id} chatId=${u.chatId} editedAt=${u.editedAt} text=${JSON.stringify(u.text)}`
+        );
+      }
+      setMessages((cur) => {
+        const found = cur.some((m) => m.id === u.id);
+        if (isEdit && !found) {
+          // eslint-disable-next-line no-console
+          console.warn(`[EDIT_MESSAGE_NOT_FOUND] id=${u.id} (not in current buffer)`);
+        }
+        return cur.map((m) => {
           if (m.id !== u.id) return m;
+          if (isEdit) {
+            // eslint-disable-next-line no-console
+            console.log(`[EDIT_MESSAGE_FOUND] id=${m.id} fromMe=${m.fromMe} oldText=${JSON.stringify(m.text)}`);
+          }
           // Edit idempotency: a late/out-of-order edit must not overwrite
           // a newer one already shown. Mirrors the WHERE-clause guard in
           // applyMessageEdit on the backend. Only gates the text/preview
@@ -355,9 +375,15 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
           if (u.text !== undefined) patched.text = u.text;
           if (u.preview !== undefined) patched.preview = u.preview;
           if (u.editedAt !== undefined) patched.editedAt = u.editedAt;
+          if (isEdit) {
+            // eslint-disable-next-line no-console
+            console.log(
+              `[EDIT_MESSAGE_UPDATED] id=${patched.id} fromMe=${patched.fromMe} newText=${JSON.stringify(patched.text)} editedAt=${patched.editedAt}`
+            );
+          }
           return patched;
-        })
-      );
+        });
+      });
     },
     []
   );

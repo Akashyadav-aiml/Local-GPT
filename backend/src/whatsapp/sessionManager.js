@@ -55,6 +55,8 @@ import {
   upsertContactPushName,
   applyReaction,
   applyMessageEdit,
+  saveMessageSecret,
+  getMessageSecret,
   resolveMentionsForText,
   pool,
 } from "../../db.js";
@@ -559,6 +561,10 @@ class WhatsAppSession {
         this._messageSecrets.delete(first);
       }
       this._messageSecrets.set(id, buf);
+      // Persist so an edit arriving after a backend restart can still decrypt
+      // (the in-memory map above dies with the process). Fire-and-forget;
+      // saveMessageSecret swallows its own errors and never blocks ingest.
+      saveMessageSecret(this.id, id, buf);
     } catch { /* never break ingest on cache failure */ }
   }
 
@@ -574,7 +580,15 @@ class WhatsAppSession {
   _extractEditedText(buf) {
     try {
       const msg = proto.Message.decode(buf);
-      const inner = unwrapMessage(msg);
+      // The decrypted payload is a full Message wrapping a protocolMessage
+      // (type MESSAGE_EDIT) whose `editedMessage` carries the new content.
+      // Older/alternate shapes may expose the edited content directly, so
+      // fall back through editedMessage -> message -> the message itself.
+      const edited =
+        msg?.protocolMessage?.editedMessage ||
+        msg?.editedMessage ||
+        msg;
+      const inner = unwrapMessage(edited?.message || edited);
       return (
         inner?.conversation ||
         inner?.extendedTextMessage?.text ||
@@ -596,67 +610,49 @@ class WhatsAppSession {
   // Baileys' poll/event-secret derivation, across plausible info-string +
   // AAD shapes). Returns { text, scheme } on success, else null.
   _decryptSecretEdit(secret, payload, iv, targetId, targetKey, rawMessage) {
-    const zeros = Buffer.alloc(32);
+    const key0 = crypto
+      .createHmac("sha256", Buffer.alloc(32))
+      .update(secret)
+      .digest();
     const k = rawMessage?.key || {};
-    const jidSet = new Set();
+    const authors = [];
+    const seen = new Set();
     for (const j of [
-      targetKey.remoteJid,
-      targetKey.participant,
       k.participant,
       k.participantAlt,
       k.remoteJid,
+      k.remoteJidAlt,
+      targetKey.participant,
+      targetKey.participantAlt,
+      targetKey.remoteJid,
       this.sock?.user?.id,
       this.sock?.user?.lid,
     ]) {
       if (!j) continue;
-      jidSet.add(j);
-      jidSet.add(this._bareJid(j));
-    }
-    const jids = [...jidSet];
-    const domains = [
-      "Message Edit",
-      "WhatsApp Message Edit",
-      "Message Edit Secret",
-      "Edit",
-      "Edited Message",
-      "Comment",
-      "Comment Secret",
-      "Poll Vote",
-      "Event Response",
-      "WhatsApp Secret Message",
-      "Secret Message",
-    ];
-    const infos = [];
-    for (const d of domains) {
-      infos.push(Buffer.from(targetId + d));
-      infos.push(Buffer.from(d));
-      for (const j of jids) {
-        infos.push(Buffer.from(targetId + j + d));
-        infos.push(Buffer.from(targetId + d + j));
-      }
-    }
-    const aads = [Buffer.alloc(0), Buffer.from(targetId)];
-    for (const j of jids) aads.push(Buffer.from(`${targetId} ${j}`));
-    for (const info of infos) {
-      let key;
-      try {
-        key = Buffer.from(crypto.hkdfSync("sha256", secret, zeros, info, 32));
-      } catch {
-        continue;
-      }
-      for (const aad of aads) {
-        try {
-          const pt = this._gcmDecrypt(payload, key, iv, aad);
-          const text = this._extractEditedText(pt);
-          if (text) {
-            return {
-              text,
-              scheme: `hkdf|info=${info.toString().slice(0, 48)}|aadlen=${aad.length}`,
-            };
-          }
-        } catch {
-          /* wrong combo — GCM tag mismatch; keep searching */
+      for (const form of [j, this._bareJid(j)]) {
+        if (!seen.has(form)) {
+          seen.add(form);
+          authors.push(form);
         }
+      }
+    }
+    for (const author of authors) {
+      const sign = Buffer.concat([
+        Buffer.from(targetId),
+        Buffer.from(author),
+        Buffer.from(author),
+        Buffer.from("Message Edit"),
+        Buffer.from([1]),
+      ]);
+      const decKey = crypto.createHmac("sha256", key0).update(sign).digest();
+      try {
+        const pt = this._gcmDecrypt(payload, decKey, iv, Buffer.alloc(0));
+        const text = this._extractEditedText(pt);
+        if (text) {
+          return { text, scheme: `msgsecret|author=${author}` };
+        }
+      } catch {
+        /* wrong author candidate; GCM tag mismatch, keep searching */
       }
     }
     return null;
@@ -666,16 +662,29 @@ class WhatsAppSession {
     const targetKey = secretEnv?.targetMessageKey || {};
     const targetId = targetKey.id;
     if (!targetId) return { applied: false, reason: "no_target" };
-    const secret = this._messageSecrets.get(targetId);
-    // No secret yet (edit raced ahead of original, or original predates
-    // this process) — don't mark seen so a later delivery can retry.
+    let secret = this._messageSecrets.get(targetId);
+    // Cold-cache fallback: after a restart the in-memory secret is gone, so
+    // read the persisted copy. Warm the cache on a hit so repeated edits to
+    // the same message don't re-query.
+    if (!secret) {
+      secret = await getMessageSecret(this.id, targetId).catch(() => null);
+      if (secret) this._messageSecrets.set(targetId, secret);
+    }
+    // No secret anywhere (edit raced ahead of the original, or the original
+    // predates secret persistence) — don't mark seen so a later delivery can
+    // retry.
     if (!secret) return { applied: false, reason: "no_secret" };
-    if (this._secretEditSeen.has(targetId))
-      return { applied: false, reason: "already_attempted" };
     const payload = this._toBuf(secretEnv.encPayload);
     const iv = this._toBuf(secretEnv.encIv);
     if (!payload || !iv) return { applied: false, reason: "no_payload" };
-    this._secretEditSeen.add(targetId);
+    // Dedup exact re-deliveries of the SAME edit (keyed by editedAt), while
+    // still allowing a LATER edit to the same message to be processed. The
+    // applyMessageEdit "newest editedAt wins" guard is the ordering backstop.
+    const editedAt = Number(rawMessage?.messageTimestamp) * 1000 || Date.now();
+    const seenKey = `${targetId}:${editedAt}`;
+    if (this._secretEditSeen.has(seenKey))
+      return { applied: false, reason: "already_attempted" };
+    this._secretEditSeen.add(seenKey);
     const decoded = this._decryptSecretEdit(
       secret,
       payload,
@@ -707,7 +716,6 @@ class WhatsAppSession {
       id: targetId,
       remoteJid: targetKey.remoteJid,
     });
-    const editedAt = Number(rawMessage?.messageTimestamp) * 1000 || Date.now();
     const applied = await applyMessageEdit(
       this.id,
       chatId,
