@@ -44,6 +44,8 @@ import {
 import { isNativeApp } from "@/lib/native/capacitor";
 import {
   getNativePushStatus,
+  getNativePushPermission,
+  hasLocalPushToken,
   enableNativePush,
   disableNativePush,
   sendTestNativePush,
@@ -553,15 +555,28 @@ function MobilePushSection() {
 // whether this device is registered, last token refresh, and a test button.
 function NativeMobilePush() {
   const [status, setStatus] = useState<NativePushStatus | null>(null);
+  // Fast local permission, set BEFORE the network status call so the panel never
+  // flashes the "Enable" button on remount when the OS permission is already
+  // granted (e.g. returning from a chat after the mic prompt).
+  const [perm, setPerm] = useState<NativePushStatus["permission"] | null>(null);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
   async function refresh() {
-    setStatus(await getNativePushStatus());
+    setPerm(await getNativePushPermission()); // instant, local — no network
+    setStatus(await getNativePushStatus()); // enriches with server config + device count
   }
   useEffect(() => {
     refresh();
+    // Re-validate when the screen becomes visible again. Navigating into a chat
+    // (and granting the mic permission) backgrounds/remounts this panel; without
+    // this it would reset to the "Enable" button until the next manual refresh.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
   }, []);
 
   async function onEnable() {
@@ -611,11 +626,16 @@ function NativeMobilePush() {
     }
   }
 
-  const granted = status?.permission === "granted";
-  const registered = granted && (status?.deviceCount ?? 0) > 0;
-  const headerDesc = !status
+  // Trust the authoritative server status once loaded; fall back to the fast
+  // local permission while it's still in flight so the Enable button never flashes.
+  const granted = (status?.permission ?? perm) === "granted";
+  // Don't regress a registered device to "Off" if /fcm/status lagged or failed —
+  // a remembered local token is a reliable optimistic signal.
+  const registered =
+    granted && ((status?.deviceCount ?? 0) > 0 || hasLocalPushToken());
+  const headerDesc = !status && perm === null
     ? "Checking…"
-    : !status.enabled
+    : status && !status.enabled
       ? "Server push (FCM) is not configured yet."
       : granted
         ? "You'll get notifications even when the app is closed."
@@ -644,7 +664,7 @@ function NativeMobilePush() {
           </dd>
           <dt className="text-text-tertiary">Permission</dt>
           <dd className="text-text-primary capitalize">
-            {status?.permission ?? "…"}
+            {status?.permission ?? perm ?? "…"}
           </dd>
           <dt className="text-text-tertiary">Device registered</dt>
           <dd className="text-text-primary">

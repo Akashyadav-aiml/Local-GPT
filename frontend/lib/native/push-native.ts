@@ -66,6 +66,32 @@ export function lastTokenRefresh(): number | null {
   }
 }
 
+/**
+ * Fast, LOCAL-ONLY permission check (no network). Used by the settings panel to
+ * render the correct enabled/disabled state immediately on (re)mount, instead of
+ * flashing the "Enable notifications" button while the slower /fcm/status network
+ * call in getNativePushStatus() is still in flight. Mirrors the synchronous
+ * permission seed the Web Push panel already has.
+ */
+export async function getNativePushPermission(): Promise<NativePushStatus["permission"]> {
+  if (!isNativeApp()) return "unsupported";
+  try {
+    const p = await PushNotifications.checkPermissions();
+    return p.receive as NativePushStatus["permission"];
+  } catch {
+    return "prompt";
+  }
+}
+
+/**
+ * Whether this device has a remembered FCM token. Optimistic "registered" hint
+ * so a slow or failed /fcm/status call (deviceCount falls back to 0) can't regress
+ * a genuinely-registered device's UI to "Off".
+ */
+export function hasLocalPushToken(): boolean {
+  return !!lastToken();
+}
+
 // Listeners are process-global and must be attached exactly once.
 let _listenersBound = false;
 
