@@ -177,17 +177,23 @@ export function Sidebar({
         <div className="h-14 flex items-center justify-between px-3 border-b border-border-subtle">
           {!collapsed ? (
             <div className="flex items-center gap-2 px-2">
-              <div className="w-7 h-7 rounded-md bg-text-accent flex items-center justify-center">
-                <span className="text-bg-base text-xs font-bold">4X</span>
-              </div>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/icons/icon.jpg"
+                alt="4XBO Support"
+                className="w-7 h-7 rounded-md object-cover"
+              />
               <div className="font-semibold text-text-primary text-sm tracking-tight">
-                4XBO Portal
+                4XBO Support
               </div>
             </div>
           ) : (
-            <div className="w-7 h-7 rounded-md bg-text-accent flex items-center justify-center mx-auto">
-              <span className="text-bg-base text-xs font-bold">4X</span>
-            </div>
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src="/icons/icon.jpg"
+              alt="4XBO Support"
+              className="w-7 h-7 rounded-md object-cover mx-auto"
+            />
           )}
           <button
             type="button"
@@ -222,11 +228,14 @@ export function Sidebar({
               className="md:hidden fixed inset-y-0 left-0 z-50 w-[260px] bg-bg-surface border-r border-border-subtle flex flex-col"
             >
               <div className="h-14 flex items-center gap-2 px-4 border-b border-border-subtle">
-                <div className="w-7 h-7 rounded-md bg-text-accent flex items-center justify-center">
-                  <span className="text-bg-base text-xs font-bold">4X</span>
-                </div>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src="/icons/icon.jpg"
+                  alt="4XBO Support"
+                  className="w-7 h-7 rounded-md object-cover"
+                />
                 <div className="font-semibold text-text-primary text-sm tracking-tight">
-                  4XBO Portal
+                  4XBO Support
                 </div>
               </div>
               <nav className="flex-1 px-2 py-4 space-y-1 overflow-y-auto">{renderItems}</nav>

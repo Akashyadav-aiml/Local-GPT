@@ -6,6 +6,7 @@ import { disconnectSocket } from "@/lib/socket";
 import { RealtimeProvider } from "@/lib/realtime";
 import { CompanySessionProvider } from "@/lib/company-session";
 import { NotificationProvider } from "@/lib/notification-context";
+import { BackButtonProvider } from "@/lib/native/back-button";
 import {
   registerServiceWorker,
   autoResubscribeIfGranted,
@@ -152,7 +153,11 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
     <AuthCtx.Provider value={{ user, reload }}>
       <RealtimeProvider enabled={!!user}>
         <CompanySessionProvider enabled={!!user}>
-          <NotificationProvider>{children}</NotificationProvider>
+          <NotificationProvider>
+            {/* Android hardware-back handling (Capacitor shell only; inert on
+                web/PWA). Inside the tree so chat/drawer state can intercept. */}
+            <BackButtonProvider>{children}</BackButtonProvider>
+          </NotificationProvider>
         </CompanySessionProvider>
       </RealtimeProvider>
     </AuthCtx.Provider>

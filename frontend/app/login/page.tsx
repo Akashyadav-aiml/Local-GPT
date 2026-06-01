@@ -80,10 +80,13 @@ export default function LoginPage() {
       >
         {/* Brand mark */}
         <div className="flex items-center justify-center gap-2 mb-6">
-          <div className="w-9 h-9 rounded-lg bg-text-accent flex items-center justify-center">
-            <span className="text-bg-base text-sm font-bold">4X</span>
-          </div>
-          <div className="text-lg font-semibold text-text-primary tracking-tight">4XBO Portal</div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/icons/icon.jpg"
+            alt="4XBO Support"
+            className="w-9 h-9 rounded-lg object-cover"
+          />
+          <div className="text-lg font-semibold text-text-primary tracking-tight">4XBO Support</div>
         </div>
 
         <form

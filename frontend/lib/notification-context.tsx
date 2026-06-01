@@ -10,7 +10,7 @@
  *                             `chat:update` socket payloads (+ a REST seed),
  *                             so the sidebar badge and tab title stay correct
  *                             from any page, with no manual increment guesswork.
- *   * Browser tab title     — `(N) 4XBO Portal` prefix while unread > 0.
+ *   * Browser tab title     — `(N) 4XBO Support` prefix while unread > 0.
  *
  * Why one provider owns all of it:
  *   - Exactly one `new_notification` listener exists (spec rule #5). The shared
@@ -82,7 +82,7 @@ type Ctx = {
 const NotificationCtx = createContext<Ctx | null>(null);
 
 const SETTINGS_PATH = "/api/notification-settings";
-const BASE_TITLE = "4XBO Portal";
+const BASE_TITLE = "4XBO Support";
 // A burst of messages from the same chat collapses into ONE desktop card
 // ("Rahul (4 new messages)"). The running count resets after this much quiet
 // so a later lone message shows the normal "Name: preview" form again.
