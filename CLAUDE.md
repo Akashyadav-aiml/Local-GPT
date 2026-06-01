@@ -100,6 +100,7 @@ Single-shot, phase-gated. Each phase must succeed or `process.exit(1)`:
 4. **Phase 4 — auto-resume paired WA sessions** (NOT optional): for each row in `whatsapp_sessions`, if `$AUTH_DIR/<id>/creds.json` exists → `sessionManager.start(s.id)` so Baileys reconnects on boot independently of any frontend. If creds missing but `status=connected`, reset row to `pending`. Plus background intervals:
    - `purgeUnsupportedMessages` (one-shot per session)
    - DLQ drain (one-shot 15s post-Phase-4, then every `DLQ_REPLAY_INTERVAL_MS` default 5min)
+   - outbox drain (one-shot 20s post-boot, then every `OUTBOX_DRAIN_INTERVAL_MS` default 30s — replays outbound sends queued during a reconnect; see Outbound send queue)
    - presence-log prune (hourly, 90-day retention)
    - `sweepExpiredLocks` (30s — emits `LOCK_RELEASED` for crashed agents)
    - `collabPruneActivity` (6h, 30-day retention)
@@ -126,6 +127,18 @@ Backend WhatsApp service is decoupled from frontend lifecycle. Baileys listeners
 ### Dead-letter queue (`backend/src/whatsapp/dlq.js`)
 
 Single-writer JSONL at `$DLQ_DIR/inbound.jsonl`. `_persistIncomingMessage` catches any persistence error (DB down, pool exhaustion) → `writeToDlq({sessionId, rawMessage, error})`. `writeToDlq` never throws back — a DLQ-write failure logs `dlq_write_failed_critical` but the Baileys event handler must not crash. `replayDlq(sessionManager)` runs once 15s post-Phase-4 and every `DLQ_REPLAY_INTERVAL_MS` (default 5min) — covers DB-recovers-after-boot. `scripts/dlq-recovery-test.mjs` exercises the path.
+
+### Outbound send queue (`backend/src/whatsapp/outbox.js`)
+
+The **outbound** counterpart to the DLQ — they never share state (DLQ = inbound-persistence failures; outbox = outbound sends that couldn't reach the Baileys socket). When `sessionManager.sendText` / `sendMedia` can't deliver now (session mid-reconnect, no live socket, or `sock.sendMessage` threw transiently), it calls `enqueueOutbox` **instead of throwing**: the PENDING `messages` row is already in PostgreSQL, and the outbox entry carries everything to re-issue the send with the **same message id** so the eventual WA echo dedups via the `(session_id, chat_id, id)` PK.
+
+- **Storage:** append-only JSONL at `$DLQ_DIR/outbox.jsonl` (dead-lettered to `outbox.dead.jsonl`); queued media buffers copied durably to `$UPLOAD_DIR/outbox/` so a media send survives a restart after the multer temp file is gone. Same atomic tmp-rename, single-writer discipline as `dlq.js`.
+- **Drain:** `drainOutbox(sessionManager)` → `manager._drainOutbox()` → per-entry `manager._executeQueuedSend` / `_failQueuedSend` (in `sessionManager.js`). A `connection:open` triggers a drain for that session; `server.js` runs `drainOutboxTick` as a backstop (one-shot 20s post-boot, then every `OUTBOX_DRAIN_INTERVAL_MS`, default 30s). Entries for a **disconnected** session are skipped without burning an attempt — a multi-hour outage must not exhaust the retry budget before a single real send was tried.
+- **Backoff + death:** connected-but-failed retries use exponential backoff with ±20% jitter (`OUTBOX_BASE_BACKOFF_MS` 2s → `OUTBOX_MAX_BACKOFF_MS` 60s, mirroring reconnect backoff). After `OUTBOX_MAX_ATTEMPTS` (8) connected failures or `OUTBOX_MAX_AGE_MS` (24h) in queue, the entry is archived and the row stamped `send_failed_at` so the UI shows a failed bubble with a retry affordance.
+
+### Voice notes / PTT (`backend/src/whatsapp/voice.js`)
+
+True WhatsApp push-to-talk requires **Opus-in-Ogg** (`audio/ogg; codecs=opus`); browsers (Chrome MediaRecorder) only produce **Opus-in-WebM**. Sending WebM bytes with an Ogg label is what triggers WhatsApp's "something is wrong with the audio file". `transcodeToWhatsAppVoice` (called from the company voice-send route in `company-routes.js`) remuxes WebM/Opus → Ogg/Opus (mono, ~24kbps, voip profile) via the bundled **`ffmpeg-static`** binary (no system install; ships a Linux binary for the VPS), and derives `seconds` + a 64-byte `waveform` so the bubble renders as a native voice note. Waveform/duration are best-effort — failure logs `voice_waveform_failed` / `voice_duration_failed` and WhatsApp draws generic bars. Scoped to the voice path only; touches no text/media/queue/session logic.
 
 ### Watchdog
 
@@ -269,6 +282,10 @@ These structured log keys (pino, via `this.log` in `WhatsAppSession` or top-leve
 | `dlq_write_failed_critical` | ERROR | `writeToDlq` itself failed (disk full / EACCES) | `err`, `sessionId` |
 | `dlq_drain_cycle` / `dlq_drain_failed` | INFO/ERROR | scheduled `replayDlq` tick | `pending`, `replayed`, `err` |
 | `socket_emit_success` | DEBUG | live emit after persist completed | `source`, `emit_latency_ms` |
+| `outbox_enqueued` | INFO | a send was queued (session mid-reconnect or inline send threw) | `sessionId`, `chatId`, `id`, `kind` |
+| `outbox_drain_cycle` / `outbox_send_retry` | INFO/WARN | scheduled `drainOutbox` tick / a connected retry failed and re-queued | `sent`, `retried`, `dead`, `remaining` / `id`, `attempt` |
+| `outbox_write_failed_critical` | ERROR | `enqueueOutbox` itself failed to append (disk full / EACCES) | `err`, `sessionId`, `id` |
+| `voice_duration_failed` / `voice_waveform_failed` | WARN | PTT transcode produced bytes but duration/waveform derivation failed (non-fatal) | `err` |
 
 Set `LOG_LEVEL=debug` in `backend/.env` to enable DEBUG rows. Default `info` keeps log volume bounded in prod.
 
@@ -338,6 +355,7 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - `HOST` (`::`) — listener bind address. Keep dual-stack on Windows.
 - `WA_WATCHDOG_INTERVAL_MS` (30_000), `WA_WATCHDOG_STALE_MS` (600_000) — half-open socket detection.
 - `DLQ_REPLAY_INTERVAL_MS` (300_000) — background DLQ drain cadence.
+- `OUTBOX_DRAIN_INTERVAL_MS` (30_000), `OUTBOX_MAX_ATTEMPTS` (8), `OUTBOX_MAX_AGE_MS` (86_400_000), `OUTBOX_BASE_BACKOFF_MS` (2_000), `OUTBOX_MAX_BACKOFF_MS` (60_000) — outbound send-queue drain + retry budget.
 - `SEND_RATE_CAPACITY` (20), `SEND_RATE_REFILL_PER_SEC` (5) — anti-ban send cap.
 - `JSON_BODY_LIMIT` (1mb), `UPLOAD_MAX_BYTES` (25 MiB), `TRUST_PROXY` (1).
 - `BCRYPT_COST` (12), `AUDIT_RETENTION_DAYS` (180), `AUTH_RECOVERY_SECRET` (optional).
@@ -367,7 +385,9 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - `backend/src/notifications/service.js` — `shouldNotify` rule + `buildNotificationPayload` + `maybeEmitNotification` (the only thing that fires `new_notification`)
 - `backend/src/whatsapp/media.js` — shared download / dedupe / concurrency / year-month layout helper
 - `backend/src/whatsapp/avatars.js` — profile-pic fetch / cache / 24h refresh / backfill
-- `backend/src/whatsapp/dlq.js` — append-only JSONL DLQ + `replayDlq`
+- `backend/src/whatsapp/dlq.js` — append-only JSONL DLQ + `replayDlq` (inbound-persistence failures)
+- `backend/src/whatsapp/outbox.js` — append-only JSONL outbound send queue + `enqueueOutbox` / `drainOutbox` (replay-on-reconnect, retry budget, dead-letter)
+- `backend/src/whatsapp/voice.js` — `transcodeToWhatsAppVoice` WebM/Opus → Ogg/Opus PTT remux (bundled `ffmpeg-static`) + waveform/duration
 - `backend/src/whatsapp/company-routes.js` — shared inbox REST (incl. `/connection-events`)
 - `backend/src/whatsapp/collab-routes.js` + `collab.js` — locks, notes, agent activity
 - `backend/src/whatsapp/maintenance-routes.js` — `/api/whatsapp/{resync,recover}` for non-admin self-service
