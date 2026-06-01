@@ -21,6 +21,7 @@
     "@capacitor/app": "^7.1.2",
     "@capacitor/cli": "^7.6.5",
     "@capacitor/core": "^7.6.5",
+    "@capacitor/push-notifications": "^7.0.6",
     "@capacitor/splash-screen": "^7.0.5",
     "@emoji-mart/data": "^1.2.1",
     "@emoji-mart/react": "^1.1.1",

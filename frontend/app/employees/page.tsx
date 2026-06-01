@@ -58,6 +58,8 @@ export default function EmployeesPage() {
   const [page, setPage] = useState(1);
   const [err, setErr] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  // Employee pending removal — drives the "Remove Employee" confirmation modal.
+  const [confirmEmp, setConfirmEmp] = useState<Employee | null>(null);
 
   async function reload() {
     setErr(null);
@@ -150,14 +152,17 @@ export default function EmployeesPage() {
     [data]
   );
 
-  async function handleDelete(emp: Employee) {
-    if (typeof window !== "undefined") {
-      const ok = window.confirm(
-        `Delete ${emp.name}? This will mark the employee as terminated and disable their login. ` +
-          `Past activity (chats, notes, audit) is preserved. Use "Show terminated" to view archived rows.`
-      );
-      if (!ok) return;
-    }
+  // Open the confirmation modal. The actual removal runs in confirmRemove().
+  function handleDelete(emp: Employee) {
+    setConfirmEmp(emp);
+  }
+
+  // Confirmed removal: soft-delete via /archive (marks terminated + disables
+  // login server-side). Preserves all history (chats, notes, audit, activity).
+  async function confirmRemove() {
+    const emp = confirmEmp;
+    if (!emp) return;
+    setConfirmEmp(null);
     setErr(null);
     setDeletingId(emp.id);
     try {
@@ -305,6 +310,48 @@ export default function EmployeesPage() {
           </div>
         )}
       </div>
+
+      {/* Remove-employee confirmation. Soft-delete only: marks terminated +
+          disables login; all history is preserved. */}
+      {confirmEmp && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--scrim)]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="remove-emp-title"
+          onClick={() => setConfirmEmp(null)}
+        >
+          <div
+            className="w-full max-w-md bg-bg-surface border border-border-subtle rounded-xl shadow-2xl p-5"
+            onClick={(ev) => ev.stopPropagation()}
+          >
+            <h2 id="remove-emp-title" className="text-lg font-semibold text-text-primary">
+              Remove Employee
+            </h2>
+            <p className="text-sm text-text-secondary mt-2 leading-relaxed">
+              Are you sure you want to remove{" "}
+              <span className="font-medium text-text-primary">{confirmEmp.name}</span>? The
+              employee will no longer appear in the active employee list.
+            </p>
+            <div className="flex justify-end gap-2 mt-5">
+              <button
+                type="button"
+                onClick={() => setConfirmEmp(null)}
+                className="px-4 py-2 rounded-lg text-sm font-medium border border-border-subtle text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmRemove}
+                className="px-4 py-2 rounded-lg text-sm font-semibold bg-status-offline text-text-primary hover:opacity-90 transition-opacity"
+              >
+                Remove
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {data && (
         <div className="flex items-center justify-between mt-4 text-sm text-text-tertiary">

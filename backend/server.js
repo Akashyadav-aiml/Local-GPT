@@ -66,6 +66,7 @@ import { initNotificationSchema } from "./src/notifications/db.js";
 import notificationRouter from "./src/notifications/routes.js";
 import pushRouter from "./src/notifications/push-routes.js";
 import { initPushSchema, validatePushBootEnv } from "./src/notifications/push.js";
+import { initFcmSchema, initFcm, validateFcmBootEnv } from "./src/notifications/fcm.js";
 import { bindRealtime } from "./src/realtime/presence-bridge.js";
 import waSessionsRouter, { requireSessionOwner } from "./src/whatsapp/routes.js";
 import waCompanyRouter from "./src/whatsapp/company-routes.js";
@@ -1054,6 +1055,10 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     await initPushSchema();
     logger.info("boot_push_schema_ready");
     validatePushBootEnv();
+    await initFcmSchema();
+    logger.info("boot_fcm_schema_ready");
+    initFcm();
+    validateFcmBootEnv();
   } catch (e) {
     logger.fatal({ err: e.message }, "boot_schema_failed");
     process.exit(1);

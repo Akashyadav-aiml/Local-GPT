@@ -38,7 +38,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     // collapses on scroll. `overflow-hidden` keeps body scroll locked to
     // the inner chat-thread scroll container — the WhatsApp panel must
     // never bubble its scroll up to the document.
-    <div className="flex h-[100dvh] overflow-hidden bg-bg-base">
+    <div className="app-safe-top flex h-[100dvh] overflow-hidden bg-bg-base">
       <Sidebar
         isAdmin={isAdmin}
         mobileOpen={mobileOpen}

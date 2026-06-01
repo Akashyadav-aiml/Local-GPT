@@ -124,6 +124,11 @@ export function maybeEmitNotification(session, norm, { source, type }) {
   // an enhancement, never load-bearing.
   fanOutWebPush(session, payload);
 
+  // Parallel fan-out: native FCM (Capacitor Android app). Separate channel,
+  // same trigger + same gate. Additive — the Web Push path above is untouched.
+  // No-op when FCM isn't configured (fcmEnabled() === false).
+  fanOutFcm(session, payload);
+
   return true;
 }
 
@@ -135,18 +140,21 @@ let _pushMod = null;
 let _pushDbMod = null;
 let _presenceMod = null;
 let _authPoolMod = null;
+let _fcmMod = null;
 async function lazyDeps() {
   if (!_pushMod) {
     _pushMod = await import("./push.js");
     _pushDbMod = await import("./db.js");
     _presenceMod = await import("../realtime/presence-bridge.js");
     _authPoolMod = await import("../../db.js");
+    _fcmMod = await import("./fcm.js");
   }
   return {
     push: _pushMod,
     pushDb: _pushDbMod,
     presence: _presenceMod,
     pool: _authPoolMod.pool,
+    fcm: _fcmMod,
   };
 }
 
@@ -291,6 +299,99 @@ async function fanOutWebPush(session, payload) {
         session.log.warn(
           { err: e?.message, userId, chatId: payload.chatId },
           "push_send_threw_unexpectedly"
+        );
+      }
+    })
+  );
+}
+
+/**
+ * Native FCM fan-out — sibling to fanOutWebPush for the Capacitor Android app.
+ *
+ * Intentionally mirrors fanOutWebPush's structure so it reuses the EXACT same
+ * gate primitives (getAudienceUserIds, isUserActivelyViewing,
+ * getOrCreateSettings, evaluatePushPolicy). Only the delivery transport and
+ * the payload shape differ. Keeping it a separate function leaves the Web Push
+ * path byte-for-byte unchanged (additive). No-op when FCM isn't configured.
+ *
+ * Payload shape (per spec):
+ *   title: "New Message"
+ *   body : "{Contact Name}: {Message Preview}"
+ *   data : { chatId, messageId, contactId }   (+ sessionId, url, ts)
+ */
+async function fanOutFcm(session, payload) {
+  let deps;
+  try {
+    deps = await lazyDeps();
+  } catch (e) {
+    session.log.warn({ err: e?.message }, "fcm_deps_load_failed");
+    return;
+  }
+  if (!deps.fcm.fcmEnabled()) return;
+
+  let userIds;
+  try {
+    userIds = await getAudienceUserIds(deps.pool);
+  } catch (e) {
+    session.log.warn({ err: e?.message }, "fcm_audience_failed");
+    return;
+  }
+  if (!userIds.length) return;
+
+  const name = payload.customerName || "WhatsApp";
+  const preview = payload.preview || "New message";
+  const fcmPayload = {
+    title: "New Message",
+    body: `${name}: ${preview}`,
+    chatId: payload.chatId,
+    messageId: payload.messageId,
+    contactId: payload.chatId, // contact identity == chat JID for this surface
+    sessionId: payload.sessionId,
+    ts: payload.ts,
+    url: `/whatsapp?chat=${encodeURIComponent(payload.chatId)}`,
+  };
+
+  // Per-chat mute lookup — same source of truth as the Web Push path.
+  let chatPrefsByUser;
+  try {
+    const { rows } = await deps.pool.query(
+      `SELECT user_id, muted_until FROM chat_user_prefs
+        WHERE session_id = $1 AND chat_id = $2 AND muted_until IS NOT NULL`,
+      [payload.sessionId, payload.chatId]
+    );
+    chatPrefsByUser = new Map(
+      rows.map((r) => [Number(r.user_id), { mutedUntil: Number(r.muted_until) }])
+    );
+  } catch {
+    chatPrefsByUser = new Map();
+  }
+
+  await Promise.all(
+    userIds.map(async (userId) => {
+      // Active-chat suppression — same rule as Web Push: a user already
+      // viewing this chat gets the in-app socket event, not an OS push.
+      if (deps.presence.isUserActivelyViewing(userId, payload.chatId)) {
+        return;
+      }
+      let settings;
+      try {
+        settings = await deps.pushDb.getOrCreateSettings(userId);
+      } catch {
+        settings = null;
+      }
+      const policy = evaluatePushPolicy(
+        settings,
+        chatPrefsByUser.get(userId) || null
+      );
+      if (!policy.deliver) return;
+      try {
+        await deps.fcm.sendFcmToUser(userId, fcmPayload, {
+          chatId: payload.chatId,
+        });
+      } catch (e) {
+        session.log.warn(
+          { err: e?.message, userId, chatId: payload.chatId },
+          "fcm_send_threw_unexpectedly"
         );
       }
     })

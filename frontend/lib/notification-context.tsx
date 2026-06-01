@@ -70,6 +70,8 @@ type Ctx = {
   settings: NotificationSettings | null;
   /** Live count summed across all chats (drives sidebar badge + tab title). */
   unreadTotal: number;
+  /** Per-employee unread count per chat (drives the per-chat list badge). */
+  unreadByChat: Map<string, number>;
   /** Current desktop-notification permission state. */
   desktopPermission: DesktopPermission;
   /** Prompt for desktop permission. Call from a click handler. */
@@ -114,6 +116,9 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
   const [settings, setSettings] = useState<NotificationSettings | null>(null);
   const [unreadTotal, setUnreadTotal] = useState(0);
+  // Reactive per-chat unread (per-employee). Mirrors unreadMapRef so the
+  // ChatList badge re-renders; the ref stays the hot-path source of truth.
+  const [unreadByChat, setUnreadByChat] = useState<Map<string, number>>(new Map());
   const [desktopPermission, setDesktopPermission] = useState<DesktopPermission>(
     notificationDesktop.permission
   );
@@ -204,6 +209,8 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     let total = 0;
     for (const n of unreadMapRef.current.values()) total += n > 0 ? n : 0;
     setUnreadTotal(total);
+    // Publish a fresh Map so per-chat badge consumers (ChatList) re-render.
+    setUnreadByChat(new Map(unreadMapRef.current));
     if (lastLoggedUnreadRef.current !== total) {
       lastLoggedUnreadRef.current = total;
       // eslint-disable-next-line no-console
@@ -211,39 +218,24 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     }
   }, []);
 
-  const ingestChats = useCallback(
-    (list: Chat[]) => {
-      const um = new Map<string, number>();
-      const am = avatarMapRef.current;
-      for (const c of list) {
-        if (!c?.id) continue;
-        um.set(c.id, c.unread || 0);
-        if ("avatarUrl" in c) am.set(c.id, c.avatarUrl ?? null);
-      }
-      unreadMapRef.current = um;
-      recomputeUnread();
-    },
-    [recomputeUnread]
-  );
+  // NOTE: unread is now PER-EMPLOYEE and is NOT derived from the shared
+  // `chats` / `chat:update` socket payloads (their `unread` is a single
+  // team-wide value and would clobber per-user counts). These ingest helpers
+  // therefore only harvest avatars for the popup; the per-user unread map is
+  // seeded from /chats/unread and kept live by the `new_notification` handler
+  // + setActiveChatId below.
+  const ingestChats = useCallback((list: Chat[]) => {
+    const am = avatarMapRef.current;
+    for (const c of list) {
+      if (!c?.id) continue;
+      if ("avatarUrl" in c) am.set(c.id, c.avatarUrl ?? null);
+    }
+  }, []);
 
-  const ingestChatDelta = useCallback(
-    (c: Chat) => {
-      if (!c?.id) return;
-      // A delta may omit `unread` (e.g. an avatar-only patch). Only overwrite
-      // when the field is present, otherwise keep the last known count.
-      if (typeof c.unread === "number") {
-        unreadMapRef.current.set(c.id, c.unread);
-        // Read elsewhere (or marked read on open) → drop any pending popup
-        // tally so the next inbound starts a fresh "Name: preview" card.
-        if (c.unread === 0) clearAggregate(c.id);
-      } else if (!unreadMapRef.current.has(c.id)) {
-        unreadMapRef.current.set(c.id, 0);
-      }
-      if ("avatarUrl" in c) avatarMapRef.current.set(c.id, c.avatarUrl ?? null);
-      recomputeUnread();
-    },
-    [recomputeUnread, clearAggregate]
-  );
+  const ingestChatDelta = useCallback((c: Chat) => {
+    if (!c?.id) return;
+    if ("avatarUrl" in c) avatarMapRef.current.set(c.id, c.avatarUrl ?? null);
+  }, []);
 
   // Seed from REST whenever the company session is connected. The backend is
   // the source of truth for unread counts; socket deltas keep it live after.
@@ -252,15 +244,27 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       unreadMapRef.current = new Map();
       avatarMapRef.current = new Map();
       setUnreadTotal(0);
+      setUnreadByChat(new Map());
       return;
     }
     try {
-      const list = await getJSON<Chat[]>("/api/wa/company/chats");
-      ingestChats(list);
+      // Per-employee unread counts — authoritative seed. The backend computes
+      // these per requesting user (cookie-scoped); socket increments keep them
+      // live after. Source of truth on every mount / reconnect / refocus.
+      const r = await getJSON<{ counts: Record<string, number>; total: number }>(
+        "/api/wa/company/chats/unread",
+        { noStore: true }
+      );
+      const um = new Map<string, number>();
+      for (const [chatId, n] of Object.entries(r?.counts || {})) {
+        um.set(chatId, Number(n) || 0);
+      }
+      unreadMapRef.current = um;
+      recomputeUnread();
     } catch {
-      // Socket `chats` broadcast will repopulate.
+      // Leave the existing map; the next reconnect / refocus seed corrects it.
     }
-  }, [connected, ingestChats]);
+  }, [connected, recomputeUnread]);
 
   useEffect(() => {
     seedUnread();
@@ -310,6 +314,18 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     const reading = isReadingNow(activeChatRef.current, payload.chatId, visibleRef.current);
     const muted = isMuted(s);
     const quiet = inQuietHours(s.quietHoursStart, s.quietHoursEnd);
+
+    // Per-employee unread bump. Count this message for THIS user's badge unless
+    // they're actively reading the chat (active + tab visible). Independent of
+    // mute / quiet hours / sound: a muted chat still accrues an unread badge,
+    // it just doesn't chime or pop. `new_notification` fires exactly once per
+    // genuinely-new inbound message (server-gated: live, type=notify, !fromMe),
+    // so this never double-counts history sync / reconnect replay.
+    if (!reading) {
+      const cur = unreadMapRef.current.get(payload.chatId) || 0;
+      unreadMapRef.current.set(payload.chatId, cur + 1);
+      recomputeUnread();
+    }
 
     // Sound — suppressed when reading the same chat (visible), muted, in quiet
     // hours, or the user disabled it.
@@ -374,8 +390,17 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const setActiveChatId = useCallback(
     (id: string | null) => {
       activeChatRef.current = id;
-      // Opening a chat = the user is now reading it; reset its popup tally.
-      if (id) clearAggregate(id);
+      // Opening a chat = the user is now reading it; reset its popup tally and
+      // clear its per-employee unread immediately (ChatPanel also POSTs
+      // /read/:chatId, which persists this user's last_read_ts server-side so
+      // the count stays cleared across reloads / the next reconnect seed).
+      if (id) {
+        clearAggregate(id);
+        if ((unreadMapRef.current.get(id) || 0) !== 0) {
+          unreadMapRef.current.set(id, 0);
+          recomputeUnread();
+        }
+      }
       // Tell the backend which chat this tab is reading so the push fan-out
       // can suppress redundant lock-screen pushes for it (the socket emit
       // still fires, which produces the in-app sound and popup if the user
@@ -384,7 +409,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         rt?.socket?.emit?.("presence:active_chat", id);
       } catch {}
     },
-    [clearAggregate, rt?.socket]
+    [clearAggregate, recomputeUnread, rt?.socket]
   );
 
   // Re-broadcast active chat after socket reconnect so a transient outage
@@ -411,6 +436,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     () => ({
       settings,
       unreadTotal,
+      unreadByChat,
       desktopPermission,
       requestDesktopPermission,
       setActiveChatId,
@@ -420,6 +446,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     [
       settings,
       unreadTotal,
+      unreadByChat,
       desktopPermission,
       requestDesktopPermission,
       setActiveChatId,

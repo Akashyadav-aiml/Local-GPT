@@ -235,6 +235,62 @@ router.get(
   })
 );
 
+// Per-employee unread counts (additive surface; does NOT touch getAllChats or
+// the shared chats/chat:update broadcasts). Returns only chats with unread > 0
+// for the requesting user. unread(chat) = inbound messages whose ts is newer
+// than max(this user's per-chat last_read_ts, this user's global baseline).
+// The client seeds its per-user unread map from here and keeps it live via the
+// existing `new_notification` socket event.
+router.get(
+  "/chats/unread",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess) return res.json({ counts: {}, total: 0 });
+    const userId = req.user.id;
+    // Per-user baseline floor. If the settings row doesn't exist yet, treat
+    // "now" as the floor (nothing counts as unread until the user acts) — safe
+    // default; the row is created with this same baseline on first settings load.
+    let baseline = Date.now();
+    try {
+      const { rows } = await pool.query(
+        `SELECT unread_baseline_ts FROM notification_settings WHERE user_id = $1`,
+        [userId]
+      );
+      if (rows[0]?.unread_baseline_ts != null) baseline = Number(rows[0].unread_baseline_ts);
+    } catch {}
+    let counts = {};
+    let total = 0;
+    try {
+      const { rows } = await pool.query(
+        `SELECT m.chat_id, COUNT(*)::int AS unread
+           FROM messages m
+           LEFT JOIN chat_user_prefs cup
+             ON cup.session_id = m.session_id
+            AND cup.chat_id    = m.chat_id
+            AND cup.user_id    = $2
+          WHERE m.session_id = $1
+            AND m.from_me = FALSE
+            AND m.ts > GREATEST(COALESCE(cup.last_read_ts, 0), $3)
+          GROUP BY m.chat_id`,
+        [sess.id, userId, baseline]
+      );
+      for (const r of rows) {
+        if (isStatusJid(r.chat_id)) continue;
+        const n = Number(r.unread) || 0;
+        if (n > 0) {
+          counts[r.chat_id] = n;
+          total += n;
+        }
+      }
+    } catch (e) {
+      logger.error({ err: e?.message, sessionId: sess.id, userId }, "per_user_unread_failed");
+    }
+    res.json({ counts, total });
+  })
+);
+
 router.get(
   "/messages/:chatId",
   requireAuth(),
@@ -315,6 +371,22 @@ router.post(
         await sessionManager.readMessages(sess.id, keys);
       }
     } catch {}
+    // Per-employee read marker (additive). Stamps THIS agent's last_read_ts so
+    // their personal unread (GET /chats/unread) clears, without touching any
+    // other agent's count. The shared clearUnread() above is preserved as-is.
+    try {
+      const now = Date.now();
+      await pool.query(
+        `INSERT INTO chat_user_prefs (session_id, chat_id, user_id, last_read_ts, updated_at)
+         VALUES ($1, $2, $3, $4, $4)
+         ON CONFLICT (session_id, chat_id, user_id) DO UPDATE
+           SET last_read_ts = GREATEST(chat_user_prefs.last_read_ts, EXCLUDED.last_read_ts),
+               updated_at   = EXCLUDED.updated_at`,
+        [sess.id, chatId, req.user.id, now]
+      );
+    } catch (e) {
+      logger.error({ err: e?.message, sessionId: sess.id, chatId }, "per_user_read_mark_failed");
+    }
     res.json({ ok: true });
   })
 );

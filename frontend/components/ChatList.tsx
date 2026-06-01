@@ -5,6 +5,7 @@ import type { Chat, ChatStatus } from "@/lib/types";
 import { formatMessageTime } from "@/lib/datetime";
 import { prettyChatName, chatInitials, formatMessagePreview } from "@/lib/sender";
 import { useViewingByChat } from "@/lib/hooks/useViewingByChat";
+import { useNotifications } from "@/lib/hooks/useNotifications";
 import Avatar from "./Avatar";
 
 function PreviewTick({ status }: { status?: number }) {
@@ -73,6 +74,9 @@ export default function ChatList({
   onToggleSelect?: (id: string) => void;
 }) {
   const { viewersFor } = useViewingByChat();
+  // Per-employee unread (from NotificationProvider). Replaces the shared
+  // chats.unread for the badge so each agent sees their own count.
+  const { unreadByChat } = useNotifications();
   return (
     <div className="flex-1 overflow-y-auto bg-wa-panel">
       {chats.length === 0 && (
@@ -84,6 +88,9 @@ export default function ChatList({
           const viewers = viewersFor(c.id);
           const selected = !!selectedIds?.has(c.id);
           const status = (c.status || "open") as ChatStatus;
+          // Per-employee unread for this chat (falls back to the shared count
+          // only if the per-user map hasn't seeded yet).
+          const unread = unreadByChat.get(c.id) ?? c.unread ?? 0;
           return (
             <li key={c.id}>
               <button
@@ -138,7 +145,7 @@ export default function ChatList({
                       <span
                         className={clsx(
                           "text-[12px] shrink-0",
-                          c.unread ? "text-status-online font-semibold" : "text-wa-text-muted"
+                          unread ? "text-status-online font-semibold" : "text-wa-text-muted"
                         )}
                       >
                         {formatTime(c.lastTs)}
@@ -162,9 +169,9 @@ export default function ChatList({
                           {viewers.length}
                         </span>
                       )}
-                      {c.unread ? (
+                      {unread ? (
                         <span className="ml-1 bg-status-online text-wa-text text-[11px] font-semibold rounded-full px-1.5 py-0.5 min-w-[20px] h-5 inline-flex items-center justify-center">
-                          {c.unread > 99 ? "99+" : c.unread}
+                          {unread > 99 ? "99+" : unread}
                         </span>
                       ) : null}
                     </div>
