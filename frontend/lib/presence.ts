@@ -5,6 +5,9 @@ export type PresenceStatus = "online" | "away" | "offline";
 export type MyPresence = {
   user_id: number;
   status: PresenceStatus;
+  /** Last MANUAL toggle choice (null = never toggled). Independent of the
+   * socket-driven `status`. Drives the toggle button + notification gate. */
+  manual_status: PresenceStatus | null;
   since: number | null;
   last_seen: number | null;
   updated_at: number | null;
@@ -44,6 +47,8 @@ export type PresenceBroadcast = {
   status: PresenceStatus;
   since: number | null;
   last_seen: number | null;
+  /** "manual" only on a deliberate toggle; absent on socket-connect/disconnect. */
+  source?: string;
 };
 
 export async function getMyPresence() {

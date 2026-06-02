@@ -2,6 +2,7 @@ import express from "express";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { requireCsrf } from "../middleware/requireCsrf.js";
 import { requireRole } from "../middleware/requireRole.js";
+import { logger } from "../util/logger.js";
 import {
   isValidStatus,
   setStatus,
@@ -22,6 +23,10 @@ function broadcastUpdate(req, row) {
     status: row.status,
     since: row.since,
     last_seen: row.last_seen,
+    // Tag manual toggles so clients can tell a deliberate Online/Offline choice
+    // apart from automatic socket-connect/disconnect broadcasts (which carry no
+    // source). The notification gate + toggle buttons only react to "manual".
+    source: "manual",
   });
 }
 
@@ -41,6 +46,12 @@ router.post("/me", requireAuth(), requireCsrf(), async (req, res) => {
   }
   try {
     const row = await setStatus(req.user.id, status, "manual");
+    // The Online/Offline button now gates notification delivery (FCM, Web
+    // Push, in-app). Log the toggle so the gate is auditable in ops dashboards.
+    logger.info(
+      { userId: req.user.id, status },
+      status === "offline" ? "[Presence] User offline" : "[Presence] User online"
+    );
     broadcastUpdate(req, row);
     res.json(row);
   } catch (e) {

@@ -23,7 +23,9 @@ export default function PresenceIndicator() {
     if (!user) return;
     let alive = true;
     getMyPresence()
-      .then((p) => alive && setStatus(p.status))
+      // Reflect the MANUAL toggle choice; fall back to live status only when
+      // the user has never toggled. The button no longer tracks socket churn.
+      .then((p) => alive && setStatus(p.manual_status ?? p.status))
       .catch(() => {});
     return () => {
       alive = false;
@@ -34,7 +36,8 @@ export default function PresenceIndicator() {
     if (!user) return;
     const s = getSocket();
     const onUpdate = (p: PresenceBroadcast) => {
-      if (p.user_id === user.id) setStatus(p.status);
+      // Only a deliberate toggle moves the switch; ignore socket-connect/disconnect.
+      if (p.user_id === user.id && p.source === "manual") setStatus(p.status);
     };
     s.on("presence:update", onUpdate);
     return () => {

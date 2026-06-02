@@ -40,7 +40,9 @@ export default function PresenceCard() {
     getMyPresence()
       .then((p) => {
         if (!alive) return;
-        setStatus(p.status);
+        // Reflect the MANUAL toggle choice; fall back to live status only when
+        // the user has never toggled. The card no longer tracks socket churn.
+        setStatus(p.manual_status ?? p.status);
         setSince(p.since);
       })
       .catch(() => {});
@@ -53,7 +55,8 @@ export default function PresenceCard() {
     if (!user) return;
     const s = getSocket();
     const onUpdate = (p: PresenceBroadcast) => {
-      if (p.user_id !== user.id) return;
+      // Only a deliberate toggle moves the card; ignore socket-connect/disconnect.
+      if (p.user_id !== user.id || p.source !== "manual") return;
       setStatus(p.status);
       setSince(p.since);
     };

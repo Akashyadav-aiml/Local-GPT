@@ -126,11 +126,16 @@ export async function getMyPresence(userId) {
        FROM user_presence WHERE user_id = $1`,
     [userId]
   );
+  // The deliberate Online/Offline choice (toggle only) — drives the toggle
+  // button's displayed state and the notification gate, independent of the
+  // socket-driven `status` above. null when the user has never toggled.
+  const manual_status = await getManualStatus(userId);
   const r = rows[0];
   if (!r) {
     return {
       user_id: userId,
       status: "offline",
+      manual_status,
       since: null,
       last_seen: null,
       updated_at: null,
@@ -139,10 +144,73 @@ export async function getMyPresence(userId) {
   return {
     user_id: r.user_id,
     status: r.status,
+    manual_status,
     since: Number(r.since),
     last_seen: Number(r.last_seen),
     updated_at: Number(r.updated_at),
   };
+}
+
+/**
+ * The user's last MANUAL Online/Offline choice — the toggle button only
+ * (`POST /api/presence/me` → setStatus(…, "manual")). Read from the audit log
+ * so it is completely independent of automatic socket-connect / socket-disconnect
+ * presence churn: those events update `user_presence.status` for the IM-style
+ * "who's connected" display, but they must NOT influence notification delivery.
+ *
+ * `source LIKE '%manual%'` is the exact predicate already used by getAllPresence's
+ * `last_manual` CTE (it also matches a 'manual:server-restart'-suffixed row left
+ * by a boot, so a restart never erases the choice).
+ *
+ *   returns "online" | "offline" | "away"  — the latest manual toggle status
+ *   returns null                           — the user has never toggled
+ *
+ * @param {number} userId
+ * @returns {Promise<"online"|"offline"|"away"|null>}
+ */
+export async function getManualStatus(userId) {
+  if (!userId) return null;
+  try {
+    const { rows } = await getPool().query(
+      `SELECT status FROM user_presence_log
+        WHERE user_id = $1 AND source LIKE '%manual%'
+        ORDER BY started_at DESC
+        LIMIT 1`,
+      [userId]
+    );
+    return rows[0]?.status || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Notification-eligibility gate — the single decision point for "is this user
+ * allowed to receive ANY notification right now?".
+ *
+ * Driven ONLY by the employee's manual Online/Offline toggle (via
+ * getManualStatus). Socket-connect / socket-disconnect are ignored entirely, so:
+ *   • an employee who toggled "online" receives FCM + Web Push even when the
+ *     app is fully closed (a socket-disconnect can't silence them), and
+ *   • an employee who toggled "offline" receives nothing regardless of app
+ *     state (a socket reconnect can't re-enable them).
+ *
+ *   manual "offline"            → false  (block FCM, Web Push, in-app alert)
+ *   manual "online"/"away"      → true
+ *   never toggled (null)        → true   (eligible by default — online)
+ *
+ * No caching: reads the live log so a toggle takes effect on the very next
+ * message. Fails OPEN (returns true) on a DB error — a transient blip must
+ * never silently swallow a real alert (degraded > silent), matching the rest
+ * of the notification fan-out.
+ *
+ * @param {number} userId
+ * @returns {Promise<boolean>}
+ */
+export async function canReceiveNotifications(userId) {
+  if (!userId) return false;
+  const manual = await getManualStatus(userId);
+  return manual !== "offline"; // null (never toggled) or online/away → eligible
 }
 
 /**

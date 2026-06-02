@@ -139,6 +139,7 @@ export function maybeEmitNotification(session, norm, { source, type }) {
 let _pushMod = null;
 let _pushDbMod = null;
 let _presenceMod = null;
+let _presenceDbMod = null;
 let _authPoolMod = null;
 let _fcmMod = null;
 async function lazyDeps() {
@@ -146,6 +147,9 @@ async function lazyDeps() {
     _pushMod = await import("./push.js");
     _pushDbMod = await import("./db.js");
     _presenceMod = await import("../realtime/presence-bridge.js");
+    // Presence DB — source of truth for the Online/Offline button. Used to
+    // gate every per-user push so an "offline" employee receives nothing.
+    _presenceDbMod = await import("../presence/db.js");
     _authPoolMod = await import("../../db.js");
     _fcmMod = await import("./fcm.js");
   }
@@ -153,6 +157,7 @@ async function lazyDeps() {
     push: _pushMod,
     pushDb: _pushDbMod,
     presence: _presenceMod,
+    presenceDb: _presenceDbMod,
     pool: _authPoolMod.pool,
     fcm: _fcmMod,
   };
@@ -265,6 +270,19 @@ async function fanOutWebPush(session, payload) {
 
   await Promise.all(
     userIds.map(async (userId) => {
+      // Presence gate — the Online/Offline button is the single source of
+      // truth. An offline employee receives no Web Push at all.
+      if (!(await deps.presenceDb.canReceiveNotifications(userId))) {
+        session.log.debug(
+          { userId, chatId: payload.chatId },
+          "[Notifications] Blocked because user offline"
+        );
+        return;
+      }
+      session.log.debug(
+        { userId, chatId: payload.chatId, channel: "web_push" },
+        "[Notifications] Allowed for user"
+      );
       // Active-chat suppression — user already looking at this chat on web.
       if (deps.presence.isUserActivelyViewing(userId, payload.chatId)) {
         session.log.debug(
@@ -368,6 +386,19 @@ async function fanOutFcm(session, payload) {
 
   await Promise.all(
     userIds.map(async (userId) => {
+      // Presence gate — same single source of truth as Web Push. An offline
+      // employee receives no Android FCM at all.
+      if (!(await deps.presenceDb.canReceiveNotifications(userId))) {
+        session.log.debug(
+          { userId, chatId: payload.chatId },
+          "[Notifications] Blocked because user offline"
+        );
+        return;
+      }
+      session.log.debug(
+        { userId, chatId: payload.chatId, channel: "fcm" },
+        "[Notifications] Allowed for user"
+      );
       // Active-chat suppression — same rule as Web Push: a user already
       // viewing this chat gets the in-app socket event, not an OS push.
       if (deps.presence.isUserActivelyViewing(userId, payload.chatId)) {

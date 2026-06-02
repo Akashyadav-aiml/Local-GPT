@@ -42,6 +42,7 @@ import {
 } from "@/lib/notification-desktop";
 import { useCompanySession } from "@/lib/company-session";
 import { useAuth } from "@/components/AuthGate";
+import { getMyPresence, type PresenceStatus, type PresenceBroadcast } from "@/lib/presence";
 import type { Chat } from "@/lib/types";
 
 export type NotificationSettings = {
@@ -127,6 +128,11 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const settingsRef = useRef<NotificationSettings | null>(null);
   const activeChatRef = useRef<string | null>(null);
   const visibleRef = useRef<boolean>(true);
+  // This user's own Online/Offline state (the presence toggle). Source of
+  // truth for in-app alert suppression: when "offline" the chime + popup are
+  // skipped, mirroring the backend push gate. Defaults to "online" so a slow
+  // initial fetch never silences a legit alert (fail-open, matching backend).
+  const presenceStatusRef = useRef<PresenceStatus>("online");
   // chatId → unread count. Source of truth for the global badge; rebuilt from
   // the `chats` full-list broadcast, patched by `chat:update` deltas.
   const unreadMapRef = useRef<Map<string, number>>(new Map());
@@ -203,6 +209,40 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   useEffect(() => {
     refreshSettings();
   }, [refreshSettings]);
+
+  // ---- own MANUAL presence (Online/Offline toggle) → in-app alert gate ----
+  // Seeded from `manual_status` (the deliberate toggle choice, null = never
+  // toggled → eligible) and kept live ONLY by manual-sourced `presence:update`
+  // broadcasts. Automatic socket-connect/disconnect updates are ignored, so the
+  // gate matches the backend exactly: a toggle takes effect on the very next
+  // message — no refresh, no re-login — while opening/closing the app does not.
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    getMyPresence()
+      .then((p) => {
+        if (cancelled) return;
+        // null (never toggled) → "online" (eligible), mirroring the backend default.
+        presenceStatusRef.current = p?.manual_status ?? "online";
+      })
+      .catch(() => {
+        // Endpoint unreachable — stay fail-open ("online") so alerts still fire.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
+
+  useSocketEvent<PresenceBroadcast>("presence:update", (b) => {
+    if (!user || !b || b.user_id !== user.id) return;
+    // Only a deliberate toggle moves the notification gate; ignore socket churn.
+    if (b.source !== "manual") return;
+    presenceStatusRef.current = b.status;
+    // eslint-disable-next-line no-console
+    console.info(
+      b.status === "offline" ? "[Presence] User offline" : "[Presence] User online"
+    );
+  });
 
   // ---- global unread total ----
   const recomputeUnread = useCallback(() => {
@@ -314,6 +354,18 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     const reading = isReadingNow(activeChatRef.current, payload.chatId, visibleRef.current);
     const muted = isMuted(s);
     const quiet = inQuietHours(s.quietHoursStart, s.quietHoursEnd);
+    // Online/Offline toggle gate. When the employee has set themselves offline,
+    // suppress every in-app alert (sound + popup) — mirroring the backend push
+    // gate. The unread badge still updates below so the chat list stays live
+    // ("chats continue to update normally"); only the alerting is silenced.
+    const offline = presenceStatusRef.current === "offline";
+    if (offline) {
+      // eslint-disable-next-line no-console
+      console.info("[Notifications] Blocked because user offline", {
+        messageId: payload.messageId,
+        chatId: payload.chatId,
+      });
+    }
 
     // Per-employee unread bump. Count this message for THIS user's badge unless
     // they're actively reading the chat (active + tab visible). Independent of
@@ -327,14 +379,22 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       recomputeUnread();
     }
 
-    // Sound — suppressed when reading the same chat (visible), muted, in quiet
-    // hours, or the user disabled it.
-    if (!s.soundEnabled || muted || quiet || reading) {
+    // Sound — suppressed when offline, reading the same chat (visible), muted,
+    // in quiet hours, or the user disabled it.
+    if (offline || !s.soundEnabled || muted || quiet || reading) {
       // eslint-disable-next-line no-console
       console.info("[NOTIFICATION_SKIPPED]", {
         channel: "sound",
         messageId: payload.messageId,
-        reason: !s.soundEnabled ? "disabled" : muted ? "muted" : quiet ? "quiet_hours" : "reading",
+        reason: offline
+          ? "offline"
+          : !s.soundEnabled
+            ? "disabled"
+            : muted
+              ? "muted"
+              : quiet
+                ? "quiet_hours"
+                : "reading",
       });
     } else {
       notificationSound.play();
@@ -342,6 +402,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
     // Desktop popup — same do-not-disturb policy, plus permission + opt-in.
     const canPopup =
+      !offline &&
       s.desktopEnabled &&
       notificationDesktop.permission === "granted" &&
       !muted &&
@@ -352,15 +413,17 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       console.info("[NOTIFICATION_SKIPPED]", {
         channel: "desktop",
         messageId: payload.messageId,
-        reason: !s.desktopEnabled
-          ? "disabled"
-          : notificationDesktop.permission !== "granted"
-            ? "no_permission"
-            : muted
-              ? "muted"
-              : quiet
-                ? "quiet_hours"
-                : "reading",
+        reason: offline
+          ? "offline"
+          : !s.desktopEnabled
+            ? "disabled"
+            : notificationDesktop.permission !== "granted"
+              ? "no_permission"
+              : muted
+                ? "muted"
+                : quiet
+                  ? "quiet_hours"
+                  : "reading",
       });
       return;
     }
