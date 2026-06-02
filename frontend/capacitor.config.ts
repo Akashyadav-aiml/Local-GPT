@@ -16,7 +16,7 @@ const config: CapacitorConfig = {
     allowMixedContent: false, // HTTPS-only; no cleartext content
   },
   server: {
-    url: "https://151-243-101-134.nip.io",
+    url: "https://chat.4xbo.com",
     cleartext: false, // refuse plain HTTP
     androidScheme: "https",
     // On a load failure (offline / TLS error) Capacitor falls back to the

@@ -1,7 +1,7 @@
 # 4XBO Android App — Capacitor Wrapper
 
 > Native Android APK that wraps the **live production portal** at
-> `https://151-243-101-134.nip.io`. No second frontend, no second repo, no
+> `https://chat.4xbo.com`. No second frontend, no second repo, no
 > backend changes. The APK is a thin native shell around the same website
 > employees already use; deploying new frontend/backend code to the VPS updates
 > the app with **no APK rebuild**.
@@ -50,7 +50,7 @@ JDK **21**, target SDK from the Capacitor template.
 
 ```
 Android launcher → Capacitor native shell → fullscreen WebView
-  → loads https://151-243-101-134.nip.io
+  → loads https://chat.4xbo.com
   → cookies/session/socket/media all first-party to the prod domain
   → in-app realtime via the SAME Socket.IO server
 ```
@@ -171,7 +171,7 @@ const config: CapacitorConfig = {
     allowMixedContent: false, // HTTPS-only; no cleartext
   },
   server: {
-    url: "https://151-243-101-134.nip.io",
+    url: "https://chat.4xbo.com",
     cleartext: false,         // refuse plain HTTP
     androidScheme: "https",   // WebView origin scheme
     // errorPath defaults to index.html in webDir → our offline fallback page
@@ -483,7 +483,7 @@ SAF cover file picking via the WebView), Bluetooth. None are needed.
    then build APK.** — *Mitigation:* documented; the APK itself rarely changes.
 2. **No background/closed push** (Phase 1). — *Mitigation:* in-app socket alerts
    cover foreground; FCM is the Phase-2 path.
-3. **TLS cert must be valid for `151-243-101-134.nip.io`.** A self-signed/expired
+3. **TLS cert must be valid for `chat.4xbo.com`.** A self-signed/expired
    cert makes the WebView show a blank/error screen (stricter than desktop
    Chrome). — *Mitigation:* verify a real (e.g. Let's Encrypt) cert; do **not**
    enable `cleartext`/ignore-TLS as a workaround.
