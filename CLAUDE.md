@@ -53,6 +53,14 @@ npm --prefix backend  run dev     # node --watch server.js
 npm --prefix backend  run start   # node server.js (no watch; what PM2 runs)
 ```
 
+Android (Capacitor) — see `ANDROID_CAPACITOR.md` for the full build/sign/release runbook:
+
+```bash
+npm --prefix frontend run cap:sync    # cap sync android — copy web assets + native plugins into android/
+npm --prefix frontend run cap:open    # open the android/ project in Android Studio
+npm --prefix frontend run cap:icons   # regenerate launcher icons from the brand asset
+```
+
 Uploads sweep (cron-friendly, no Baileys/Express):
 
 ```bash
@@ -95,7 +103,7 @@ On VPS deploy, mount persistent volumes and point these envs at them. Code never
 Single-shot, phase-gated. Each phase must succeed or `process.exit(1)`:
 
 1. **Phase 1 — auth + HR** (`mountAuthAndHr(app)` in `backend/src/index.js`): `validateBootEnv` → `initAuthSchema` → `initHrSchema` → `initActivitySchema` → `initPresenceSchema` → `ensureAvatarDir` → `bootstrapAdmin` → mount `/api/auth`, `/api/users`, `/api/system`, `/api/employees`, `/api/departments`, `/api/presence`.
-2. **Phase 2 — WhatsApp + collab + events + notifications + push schemas, in order**: `initWhatsAppSessionSchema` → `initSchema` (chats/messages FK whatsapp_sessions; chats picks up `claimed_by_user_id`, `claimed_at`, `status`, `resolved_at`, `resolved_by_user_id`, `muted_until`, `mute_reason` for the support-CRM surface) → `initCollabSchema` (locks/notes/activity FK whatsapp_sessions; adds `replied_by_user_id` to messages) → `initWaEventsSchema` (`wa_connection_events` audit) → `initNotificationSchema` (`notification_settings` per-user prefs) → `initPushSchema` (`push_subscriptions` per-endpoint web-push rows). Phase 2A/2B/2C also create `chat_tags` + `tags`, `canned_replies`, `customer_profiles`, and `agent_sla_daily` — all `CREATE TABLE IF NOT EXISTS` inside their respective router modules at first import. Order is load-bearing. `validatePushBootEnv()` runs alongside Phase 2 and exits 1 in prod if `VAPID_PUBLIC` / `VAPID_PRIVATE` / `VAPID_SUBJECT` are missing.
+2. **Phase 2 — WhatsApp + collab + events + notifications + push schemas, in order**: `initWhatsAppSessionSchema` → `initSchema` (chats/messages FK whatsapp_sessions; chats picks up `claimed_by_user_id`, `claimed_at`, `status`, `resolved_at`, `resolved_by_user_id`, `muted_until`, `mute_reason` for the support-CRM surface) → `initCollabSchema` (locks/notes/activity FK whatsapp_sessions; adds `replied_by_user_id` to messages) → `initWaEventsSchema` (`wa_connection_events` audit) → `initNotificationSchema` (`notification_settings` per-user prefs) → `initPushSchema` (`push_subscriptions` per-endpoint web-push rows) → `initFcmSchema` (`device_push_tokens` per-install Android FCM rows, `boot_fcm_schema_ready`). Phase 2A/2B/2C also create `chat_tags` + `tags`, `canned_replies`, `customer_profiles`, and `agent_sla_daily` — all `CREATE TABLE IF NOT EXISTS` inside their respective router modules at first import. Order is load-bearing. `validatePushBootEnv()` runs alongside Phase 2 and exits 1 in prod if `VAPID_PUBLIC` / `VAPID_PRIVATE` / `VAPID_SUBJECT` are missing. `validateFcmBootEnv()` runs too but is **non-fatal** — missing Firebase creds just leaves FCM a no-op (logs `fcm_not_configured`), exactly like the web-push gate.
 3. **Phase 3 — bind port**: `app.use(jsonErrorFallback)` registered last before `httpServer.listen(PORT, HOST)`. Default `HOST=::` (dual-stack v6+v4) — on Windows, `localhost` resolves to `::1` first, so a v4-only `0.0.0.0` listener eats ~200ms TCP-fallback per request. Don't change to `0.0.0.0` without a reason.
 4. **Phase 4 — auto-resume paired WA sessions** (NOT optional): for each row in `whatsapp_sessions`, if `$AUTH_DIR/<id>/creds.json` exists → `sessionManager.start(s.id)` so Baileys reconnects on boot independently of any frontend. If creds missing but `status=connected`, reset row to `pending`. Plus background intervals:
    - `purgeUnsupportedMessages` (one-shot per session)
@@ -170,6 +178,23 @@ In `sessionManager.js`. Checks every `WA_WATCHDOG_INTERVAL_MS` (default 30s). If
 - Boot gate: `validatePushBootEnv()` exits 1 in prod when any of `VAPID_PUBLIC` / `VAPID_PRIVATE` / `VAPID_SUBJECT` are missing.
 - Frontend: `frontend/lib/push.ts` (registers `/sw.js`, subscribes after user gesture, detects iOS standalone-PWA requirement) + `frontend/public/sw.js` (service worker — handles `push` event → `showNotification`, focuses or opens the chat on click) + `frontend/public/manifest.webmanifest` + `frontend/public/icons/*`. Permission prompt is **only** fired from the Mobile Push settings panel — never automatically.
 - Verification: `pwsh scripts\verify-push.ps1` walks the subscribe → send → receive path locally.
+
+### Native Android push (FCM)
+
+`src/notifications/fcm.js` + the FCM routes in `push-routes.js` — the **third** fan-out channel, a sibling of Web Push for the Capacitor Android app (the Android WebView can't run the Web Push API). Documented in full in `FCM_PUSH.md`. The single integration seam is `fanOutFcm(session, payload)` in `service.js`, called once right after `fanOutWebPush` inside `maybeEmitNotification`. It **reuses the exact same gate helpers** (`getAudienceUserIds`, `isUserActivelyViewing`, `getOrCreateSettings`, `evaluatePushPolicy`) so mute / quiet-hours / per-chat-mute / active-chat suppression are decided once and apply identically across socket, web push, and FCM — the same "gate lives once" rule, extended. The web-push path is byte-for-byte unchanged.
+
+- Storage: `device_push_tokens` (one row per app install, `token` UNIQUE; `fail_count` drives dead-token purge after ≥5 failures or an FCM `unregistered` response). **New table only — no existing schema altered.**
+- Routes (additive, under `/api/push`): `GET /fcm/status`, `POST /fcm/register` (auth+csrf, upsert token), `DELETE /fcm/register` (auth+csrf), `GET /fcm/devices`, `POST /fcm/test` (auth+csrf).
+- Gate: **no-op until a Firebase service account is configured** (`FIREBASE_SERVICE_ACCOUNT_JSON` inline / `FIREBASE_SERVICE_ACCOUNT` file path / `GOOGLE_APPLICATION_CREDENTIALS`). Missing → `fcm_not_configured`, push still works for web/socket. `firebase-admin` is the sender SDK. Treat the service-account key as `AUTH_PEPPER`-level.
+- Frontend: `frontend/lib/native/push-native.ts` (FCM lifecycle, all gated on `isNativeApp()`); `AuthGate` binds listeners + `registerNativePushQuietly()` on native login (re-registers if already granted — **never prompts**) and listens for the `4xbo:open-chat` window event for tap deep-linking to `/whatsapp?chat=<chatId>`. Permission is requested once, only from the Settings "Enable notifications" gesture. Notification channel id `4xbo_messages`, importance HIGH.
+- Log keys: `fcm_configured` / `fcm_not_configured`, `boot_fcm_schema_ready`, `fcm_token_registered`, `[FCM_SENT]`, `[FCM_SEND_FAILED]`, `[FCM_TOKEN_PURGED]`, `fcm_throttled`.
+
+### Native Android app (Capacitor)
+
+`frontend/capacitor.config.ts` + `frontend/android/` — an installable Android APK that is a **thin native shell** around the live production portal. Capacitor's `server.url` points the WebView at the prod HTTPS host, so auth, Socket.IO, media, routing, and notifications all run against prod exactly as the browser does — **a new VPS deploy updates the app with no APK rebuild**. The only bundled web asset is `frontend/capacitor-fallback/index.html` (a tiny offline page shown on load failure). There is no second frontend, embedded DB, or offline clone. `appId` `com.fourxbo.portal`, `appName` `4XBO Support`. Full build/sign/release runbook: `ANDROID_CAPACITOR.md`.
+
+- Native-only client glue lives in `frontend/lib/native/`: `capacitor.ts` (`isNativeApp()` guard), `back-button.tsx` (hardware-back interceptor registry — chat view is React state not a route, so a plain `history.back()` isn't enough: Chat → Inbox → Exit), `push-native.ts` (FCM, above). Everything is `isNativeApp()`-gated so the same bundle runs unchanged in a plain browser.
+- The APK loads code from `server.url`, so client changes (e.g. the back-button hook) reach the app only **after** the frontend is deployed to the VPS. A native-config change (e.g. adding `google-services.json`) is the only thing that needs an APK rebuild + `cap:sync`.
 
 ### Realtime presence bridge
 
@@ -367,6 +392,7 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - `BACKUP_DIR`, `BACKUP_RETENTION_DAYS` (14) — used by `scripts/backup.sh`.
 - `SKIP_DB=1` — in-memory chat-only dev mode; auth still needs Postgres; prod boot refuses.
 - `VAPID_PUBLIC`, `VAPID_PRIVATE`, `VAPID_SUBJECT` — Web Push keys. Generate once with `npx web-push generate-vapid-keys`. **Long-lived** — rotating invalidates every existing browser subscription (each agent re-enables push). Treat as `AUTH_PEPPER`-level secret. Prod boot refuses without all three; dev runs with push as a no-op.
+- `FIREBASE_SERVICE_ACCOUNT_JSON` (inline JSON) / `FIREBASE_SERVICE_ACCOUNT` (file path) / `GOOGLE_APPLICATION_CREDENTIALS` — pick ONE; the FCM sender credential. Treat as `AUTH_PEPPER`-level. Missing/blank → FCM is a clean no-op (boot does NOT refuse, unlike VAPID). See `FCM_PUSH.md`.
 - `WA_LONG_DISCONNECT_MS` (900_000) — threshold the admin banner / `wa_alert` socket emit fires at.
 
 ## Gotchas
@@ -376,6 +402,8 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - **No migration tool.** All schema changes go through `CREATE TABLE IF NOT EXISTS` + `ALTER TABLE … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema` function. Don't introduce a runtime migration without re-architecting boot.
 - **`/media/*` requires auth.** It is NOT a public static mount — frontend `<img src="/media/...">` works only because `next.config.js` forwards cookies on the `/media/:path*` rewrite. Hot-linking from outside the portal will 401.
 - **Constitution + render.yaml + DEPLOY.md + .vercelignore + `baileys Readme doc.md`** are absent from this repo and not in the single-commit git history — they cannot be fetched, only re-supplied. Current deploy notes live in `docs/deploy.md` + `docs/backup-restore.md`.
+- **Capacitor `android/local.properties` MUST use forward slashes** for `sdk.dir`. The Java `.properties` parser treats `\` as an escape char, so a Windows path with single backslashes mangles to a nonexistent dir and Gradle fails (`IOException: The filename, directory name, or volume label syntax is incorrect`) during `compileDebugJavaWithJavac`. The file is git-ignored and regenerated per machine — fix it the same way on any new build host. See `ANDROID_CAPACITOR.md`.
+- **`google-services.json` is git-ignored and per-Firebase-project.** It lives at `frontend/android/app/google-services.json`; `android/app/build.gradle` conditionally applies the google-services plugin only when the file is present, so the APK builds without it. Adding it is a native-config change → needs `cap:sync` + an APK rebuild (the one rebuild FCM activation requires).
 
 ## Key paths
 
@@ -405,12 +433,15 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - `backend/src/whatsapp/db.js` — `whatsapp_sessions`, `wa_sync_logs`, `contacts`
 - `backend/src/routes/system.js` — `/api/system/{health,realtime,stats}` admin observability
 - `backend/src/notifications/{db,routes}.js` — per-user notification preferences
-- `backend/src/notifications/push.js` + `push-routes.js` — Web Push (VAPID, `push_subscriptions`, `sendPushToUser`, 410/404 cleanup)
+- `backend/src/notifications/push.js` + `push-routes.js` — Web Push (VAPID, `push_subscriptions`, `sendPushToUser`, 410/404 cleanup) + the additive `/api/push/fcm/*` routes
+- `backend/src/notifications/fcm.js` — FCM sender (`initFcmSchema`/`validateFcmBootEnv`/`fanOutFcm`, `device_push_tokens`, `firebase-admin`, dead-token purge); see `FCM_PUSH.md`
 - `backend/scripts/media-cleanup.js` — standalone uploads sweep; realpath-gates writes under `uploads/`, allow-lists extensions, nulls matching `messages.media_url` rows. Safe to cron next to live backend; no Baileys/Socket.IO/Express deps.
 - `backend/db.js` — `chats`, `messages`, helpers (`getAllChats`, `getMessages`, `getMessageRaw`, `markMediaDownloaded`, `safeText`, `purgeUnsupportedMessages`)
 - `backend/src/auth/config.js` — env validation, cookie name, prod gates
 - `frontend/lib/realtime.tsx` + `frontend/lib/company-session.tsx` + `frontend/lib/notification-context.tsx` — socket, session, notification contexts
 - `frontend/lib/push.ts` + `frontend/public/sw.js` + `frontend/public/manifest.webmanifest` — Web Push client + service worker + PWA manifest
+- `frontend/lib/native/{capacitor,back-button,push-native}.ts(x)` — Capacitor-only client glue (`isNativeApp()` guard, hardware-back interceptor, FCM lifecycle); all no-ops in a plain browser
+- `frontend/capacitor.config.ts` + `frontend/android/` + `frontend/capacitor-fallback/` — native Android wrapper (`server.url` → live prod) + offline fallback page; runbook in `ANDROID_CAPACITOR.md`
 - `frontend/lib/hooks/{useChatLock,useTypingIndicator,useViewingByChat}.ts` — collab-lock heartbeat + typing-indicator fan-in + per-chat viewing-state hooks
 - `frontend/app/whatsapp/page.tsx` — `/whatsapp` route host for the inline `WhatsAppWidget`
 - `frontend/next.config.js` — backend proxy rewrites + security headers
@@ -419,6 +450,7 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - `scripts/verify-push.ps1` — Web Push smoke harness (subscribe → send → receive)
 - `ARCHITECTURE.md` — full system-architecture writeup (backend boot, WA engine, persistence, data schema, realtime, frontend, deploy); deepest single doc, companion to this file
 - `docs/deploy.md`, `docs/backup-restore.md` — deployment + recovery runbooks
+- `ANDROID_CAPACITOR.md` — native Android (Capacitor) build/sign/release runbook; `FCM_PUSH.md` — Firebase Cloud Messaging setup + integration seam (companion to the notification pipeline)
 - `docs/runbook.md` — one-page operator playbook (first-time setup, daily ops, incident triage, VAPID key handling)
 - `docs/PROJECT_OVERVIEW.md` — product/architecture writeup (companion to `project.md` + `README.md`); `docs/notification-testing.md` — manual notification acceptance pass
 - `IMPLEMENTATION_PLAN.md` — north star for current 002 branch work
