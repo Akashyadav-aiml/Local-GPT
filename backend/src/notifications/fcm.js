@@ -279,7 +279,7 @@ export async function sendFcmToUser(userId, payload, opts = {}) {
     android: {
       priority: "high",
       notification: {
-        channelId: "4xbo_messages",
+        channelId: "4xbo_messages_v2",
         sound: "default",
         defaultSound: true,
         priority: "high",

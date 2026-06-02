@@ -155,9 +155,15 @@ Data payload sent with every push: `chatId`, `messageId`, `contactId`
 - **Android 13+ runtime permission** (`POST_NOTIFICATIONS`): declared in the
   manifest (added during the Capacitor setup) and requested via
   `PushNotifications.requestPermissions()` from the Settings button.
-- **Notification channel** created on enable: id **`4xbo_messages`**, name
+- **Notification channel** created on enable: id **`4xbo_messages_v2`**, name
   **"4XBO Messages"**, **importance HIGH** (5 → heads-up), **sound default**,
   lock-screen visible, vibration on. FCM messages target this channel.
+  > The id was bumped from `4xbo_messages` → `4xbo_messages_v2` because Android
+  > notification channels are **immutable after creation** — devices that first
+  > created `4xbo_messages` without a sound would ignore a later `sound:"default"`
+  > on the same id. A new id forces a fresh sound-enabled channel on next launch
+  > (users update the APK; no uninstall). Keep `push-native.ts` `CHANNEL_ID` and
+  > the `fcm.js` `channelId` identical.
 - No other permissions added. (`RECORD_AUDIO` etc. are unrelated, from the voice
   feature.)
 

@@ -22,7 +22,11 @@ import { PushNotifications } from "@capacitor/push-notifications";
 import { getJSON, postJSON, API } from "../api";
 import { isNativeApp, nativePlatform } from "./capacitor";
 
-const CHANNEL_ID = "4xbo_messages";
+// v2: the original "4xbo_messages" channel was created on some devices without
+// a sound. Android channels are immutable after creation, so changing sound on
+// the same id is ignored. Bumping the id forces a fresh channel (sound+vibrate)
+// on next launch — users just update the APK, no uninstall needed.
+const CHANNEL_ID = "4xbo_messages_v2";
 const CSRF_COOKIE = "portal_csrf";
 const LAST_TOKEN_KEY = "4xbo_fcm_token";
 
