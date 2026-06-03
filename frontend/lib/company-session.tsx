@@ -46,6 +46,13 @@ const initial: CompanySessionState = {
 type Ctx = {
   state: CompanySessionState;
   loading: boolean;
+  /**
+   * True once the first GET /api/wa/company has resolved (success or failure).
+   * Presentation-only signal so the UI can avoid flashing the pairing/QR
+   * screen before the real paired/connected state is known. Does not affect
+   * any data flow — `state` and `loading` are unchanged.
+   */
+  initialized: boolean;
   refresh: () => Promise<void>;
   connect: () => Promise<void>;
   refreshQR: () => Promise<void>;
@@ -73,6 +80,7 @@ export function CompanySessionProvider({
 }) {
   const [state, setState] = useState<CompanySessionState>(initial);
   const [loading, setLoading] = useState(false);
+  const [initialized, setInitialized] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!enabled) return;
@@ -84,12 +92,14 @@ export function CompanySessionProvider({
       // Leave previous state visible on transient errors.
     } finally {
       setLoading(false);
+      setInitialized(true);
     }
   }, [enabled]);
 
   useEffect(() => {
     if (!enabled) {
       setState(initial);
+      setInitialized(false);
       return;
     }
     refresh();
@@ -156,8 +166,8 @@ export function CompanySessionProvider({
   }, [refresh]);
 
   const value = useMemo<Ctx>(
-    () => ({ state, loading, refresh, connect, refreshQR, disconnect }),
-    [state, loading, refresh, connect, refreshQR, disconnect]
+    () => ({ state, loading, initialized, refresh, connect, refreshQR, disconnect }),
+    [state, loading, initialized, refresh, connect, refreshQR, disconnect]
   );
 
   return <CompanyCtx.Provider value={value}>{children}</CompanyCtx.Provider>;
@@ -169,6 +179,7 @@ export function useCompanySession(): Ctx {
     return {
       state: initial,
       loading: false,
+      initialized: false,
       refresh: async () => {},
       connect: async () => {},
       refreshQR: async () => {},

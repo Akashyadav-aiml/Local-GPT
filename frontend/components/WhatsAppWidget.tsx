@@ -18,6 +18,7 @@ import FilterBar, {
 } from "./inbox/FilterBar";
 import BulkActionBar from "./inbox/BulkActionBar";
 import QRLogin from "./QRLogin";
+import { BrandedLoader } from "./ui/AppBootScreen";
 import ChatList from "./ChatList";
 import ChatPanel from "./ChatPanel";
 import ChatHeaderMenu from "./ChatHeaderMenu";
@@ -54,7 +55,7 @@ export default function WhatsAppWidget() {
   const { user } = useAuth();
   const connection = useConnectionState();
   const rt = useRealtime();
-  const { state: company, connect, refreshQR } = useCompanySession();
+  const { state: company, connect, refreshQR, initialized: companyInitialized } = useCompanySession();
   const isAdmin = user?.role === "admin";
 
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
@@ -308,7 +309,12 @@ export default function WhatsAppWidget() {
 
   return (
     <div className="h-full w-full flex bg-wa-panel text-wa-text">
-      {pairing ? (
+      {!companyInitialized ? (
+          // Until the first GET /api/wa/company resolves we don't yet know
+          // whether the inbox is paired/connected. Show the branded loader so
+          // the QR/pairing screen never flashes before the real state is known.
+          <BrandedLoader label="Connecting 4XBO…" className="flex-1" />
+        ) : pairing ? (
           <PairingView
             isAdmin={isAdmin}
             company={company}

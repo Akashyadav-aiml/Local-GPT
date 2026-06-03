@@ -16,6 +16,7 @@ import {
   initNativePushListeners,
 } from "@/lib/native/push-native";
 import { isNativeApp } from "@/lib/native/capacitor";
+import AppBootScreen from "@/components/ui/AppBootScreen";
 
 type Ctx = {
   user: SessionUser | null;
@@ -167,11 +168,7 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
   }, [ready, user, path, router]);
 
   if (!ready) {
-    return (
-      <div className="h-screen w-screen flex items-center justify-center bg-bg-base text-text-tertiary text-sm">
-        Loading…
-      </div>
-    );
+    return <AppBootScreen />;
   }
 
   if (!DISABLE_AUTH && !user && !PUBLIC_PATHS.has(path || "")) {
