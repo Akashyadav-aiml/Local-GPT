@@ -29,6 +29,7 @@ import {
   AlertCircle,
 } from "lucide-react";
 import type { Chat, Message } from "@/lib/types";
+import { linkify } from "@/lib/linkify";
 import { getJSON, postJSON, postForm, mediaUrl, lazyMediaUrl } from "@/lib/api";
 import { notify } from "@/lib/notify";
 import { useMessages } from "@/lib/hooks/useMessages";
@@ -2164,7 +2165,7 @@ function MessageBodyText({
   let key = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) nodes.push(text.slice(last, m.index));
+    if (m.index > last) nodes.push(...linkify(text.slice(last, m.index), `lk-${last}`));
     const digits = m[1];
     if (digits.startsWith("120363")) {
       nodes.push(m[0]);
@@ -2183,7 +2184,7 @@ function MessageBodyText({
     }
     last = re.lastIndex;
   }
-  if (last < text.length) nodes.push(text.slice(last));
+  if (last < text.length) nodes.push(...linkify(text.slice(last), `lk-${last}`));
   return <>{nodes}</>;
 }
 
