@@ -4,6 +4,7 @@ import { useParams, useRouter } from "next/navigation";
 import { useAuth } from "@/components/AuthGate";
 import { API, getJSON, patchJSON, postJSON } from "@/lib/api";
 import type { Department, Employee } from "@/lib/types";
+import { Skeleton } from "@/components/ui/Skeleton";
 
 export default function EmployeeDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -42,7 +43,33 @@ export default function EmployeeDetailPage() {
   }, [id]);
 
   if (err && !emp) return <Wrap><div className="text-text-accent">{err}</div></Wrap>;
-  if (!emp) return <Wrap><div className="text-text-tertiary">Loading…</div></Wrap>;
+  if (!emp)
+    return (
+      <Wrap>
+        {/* Skeleton mirrors the loaded layout: avatar + identity header, then
+            the two-column field grid. */}
+        <div className="flex items-center gap-4 mb-6">
+          <Skeleton className="w-16 h-16 rounded-full shrink-0" />
+          <div className="space-y-2">
+            <Skeleton className="h-6 w-40" />
+            <Skeleton className="h-4 w-56" />
+            <Skeleton className="h-3 w-44" />
+          </div>
+        </div>
+        <div className="bg-bg-surface rounded-lg border border-border-subtle p-6 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-5">
+          {Array.from({ length: 8 }).map((_, i) => (
+            <div key={i} className="space-y-1.5">
+              <Skeleton className="h-3 w-20" />
+              <Skeleton className="h-4 w-32" />
+            </div>
+          ))}
+          <div className="md:col-span-2 space-y-1.5">
+            <Skeleton className="h-3 w-16" />
+            <Skeleton className="h-16 w-full" />
+          </div>
+        </div>
+      </Wrap>
+    );
 
   const isAdmin = user?.role === "admin";
 

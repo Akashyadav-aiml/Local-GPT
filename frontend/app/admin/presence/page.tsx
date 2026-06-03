@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import clsx from "clsx";
 import { useAuth } from "@/components/AuthGate";
+import { Skeleton } from "@/components/ui/Skeleton";
 import { getSocket } from "@/lib/socket";
 import {
   listPresence,
@@ -262,13 +263,23 @@ export default function AdminPresencePage() {
             </tr>
           </thead>
           <tbody>
-            {loading && (
-              <tr>
-                <td colSpan={7} className="text-center py-8 text-text-tertiary">
-                  Loading…
-                </td>
-              </tr>
-            )}
+            {loading &&
+              Array.from({ length: 6 }).map((_, i) => (
+                <tr key={`sk-${i}`} className="border-t border-border-subtle">
+                  <td className="px-4 py-3">
+                    <div className="flex items-center gap-3">
+                      <Skeleton className="h-8 w-8 rounded-full shrink-0" />
+                      <Skeleton className="h-3.5 w-28" />
+                    </div>
+                  </td>
+                  <td className="px-4 py-3"><Skeleton className="h-3 w-16" /></td>
+                  <td className="px-4 py-3"><Skeleton className="h-3 w-24" /></td>
+                  <td className="px-4 py-3"><Skeleton className="h-5 w-16 rounded-full" /></td>
+                  <td className="px-4 py-3"><Skeleton className="h-3 w-20" /></td>
+                  <td className="px-4 py-3"><Skeleton className="h-3 w-20" /></td>
+                  <td className="px-4 py-3" />
+                </tr>
+              ))}
             {!loading && visible.length === 0 && (
               <tr>
                 <td colSpan={7} className="text-center py-8 text-text-tertiary">
@@ -418,7 +429,14 @@ function HistoryDrawer({
             </div>
           )}
           {!log && !err && (
-            <div className="text-sm text-text-tertiary">Loading…</div>
+            <ol className="space-y-3">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <li key={i} className="flex items-center gap-2">
+                  <Skeleton className="h-2 w-2 rounded-full shrink-0" />
+                  <Skeleton className="h-3 flex-1" />
+                </li>
+              ))}
+            </ol>
           )}
           {log && log.length === 0 && (
             <div className="text-sm text-text-tertiary">No history yet.</div>

@@ -16,6 +16,7 @@ import {
   RefreshCcw,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
+import { Skeleton } from "@/components/ui/Skeleton";
 import { getJSON } from "@/lib/api";
 import { getSocket } from "@/lib/socket";
 import type { Employee, EmployeePage } from "@/lib/types";
@@ -280,8 +281,26 @@ export default function AdminActivityPage() {
 
         <main className="min-w-0">
           {!data && loading && (
-            <div className="bg-bg-surface border border-border-subtle rounded-lg p-12 text-center text-text-tertiary">
-              Loading…
+            <div className="space-y-4">
+              {/* Skeleton mirrors the Detail layout: identity card + aggregate
+                  tiles, then the events list. */}
+              <div className="bg-bg-surface border border-border-subtle rounded-lg p-5 space-y-3">
+                <Skeleton className="h-6 w-48" />
+                <Skeleton className="h-3 w-32" />
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+                  {Array.from({ length: 4 }).map((_, i) => (
+                    <Skeleton key={i} className="h-16 w-full rounded-md" />
+                  ))}
+                </div>
+              </div>
+              <div className="bg-bg-surface border border-border-subtle rounded-lg divide-y divide-border-subtle overflow-hidden">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div key={i} className="flex items-center gap-3 px-4 py-3">
+                    <Skeleton className="h-3.5 flex-1" />
+                    <Skeleton className="h-3 w-24 shrink-0" />
+                  </div>
+                ))}
+              </div>
             </div>
           )}
           {!data && !loading && (

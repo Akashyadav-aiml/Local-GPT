@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { useNotifications } from "@/lib/hooks/useNotifications";
 import { useNotificationSound } from "@/lib/notification-context";
+import { Skeleton } from "@/components/ui/Skeleton";
 import { notificationDesktop } from "@/lib/notification-desktop";
 import {
   isPushSupported,
@@ -82,8 +83,21 @@ export default function NotificationSettings() {
   const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
 
   if (!settings) {
+    // Skeleton mirrors the settings rows (icon tile + title/description +
+    // trailing control) inside the same bordered, divided card.
     return (
-      <div className="text-sm text-text-tertiary">Loading notification settings…</div>
+      <div className="bg-bg-surface rounded-lg border border-border-subtle divide-y divide-border-subtle">
+        {Array.from({ length: 5 }).map((_, i) => (
+          <div key={i} className="px-5 py-4 flex items-start gap-3">
+            <Skeleton className="w-9 h-9 rounded-md shrink-0" />
+            <div className="flex-1 min-w-0 space-y-2">
+              <Skeleton className="h-4 w-40" />
+              <Skeleton className="h-3 w-full max-w-[260px]" />
+            </div>
+            <Skeleton className="h-6 w-11 rounded-full shrink-0" />
+          </div>
+        ))}
+      </div>
     );
   }
 

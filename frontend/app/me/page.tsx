@@ -5,6 +5,7 @@ import { useAuth } from "@/components/AuthGate";
 import PresenceCard from "@/components/PresenceCard";
 import { API, getJSON, patchJSON, postForm } from "@/lib/api";
 import type { Employee } from "@/lib/types";
+import { Skeleton } from "@/components/ui/Skeleton";
 
 export default function MyProfilePage() {
   const { user } = useAuth();
@@ -87,7 +88,38 @@ export default function MyProfilePage() {
     );
   }
 
-  if (!user || !emp) return <div className="max-w-2xl mx-auto px-6 py-8 text-text-tertiary">Loading…</div>;
+  if (!user || !emp)
+    return (
+      <div className="max-w-2xl mx-auto px-6 py-8 space-y-4">
+        {/* Skeleton mirrors the profile layout: title, presence card, then the
+            avatar + form card. */}
+        <Skeleton className="h-8 w-40" />
+        <Skeleton className="h-20 w-full rounded-lg" />
+        <div className="bg-bg-surface rounded-lg border border-border-subtle p-6 space-y-6">
+          <div className="flex items-center gap-4">
+            <Skeleton className="w-16 h-16 rounded-full shrink-0" />
+            <div className="flex-1 space-y-2">
+              <Skeleton className="h-4 w-40" />
+              <Skeleton className="h-3 w-56" />
+              <Skeleton className="h-3 w-24" />
+            </div>
+          </div>
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              <Skeleton className="h-3 w-16" />
+              <Skeleton className="h-9 w-full" />
+            </div>
+            <div className="space-y-1.5">
+              <Skeleton className="h-3 w-12" />
+              <Skeleton className="h-24 w-full" />
+            </div>
+            <div className="flex justify-end">
+              <Skeleton className="h-9 w-28" />
+            </div>
+          </div>
+        </div>
+      </div>
+    );
 
   return (
     <div className="max-w-2xl mx-auto px-6 py-8 space-y-4">

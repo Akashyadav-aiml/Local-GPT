@@ -42,6 +42,7 @@ import { useSocketEvent } from "@/lib/realtime";
 import { senderDisplayLabel, chatInitials } from "@/lib/sender";
 import { useAuth } from "./AuthGate";
 import Avatar from "./Avatar";
+import { Skeleton } from "./ui/Skeleton";
 
 type InternalNote = {
   id: number;
@@ -455,9 +456,17 @@ export default function ContactInfoPanel({
                     />
                   </div>
                   {groupInfo === null && (
-                    <div className="text-[12px] text-wa-text-muted py-2">
-                      Loading members…
-                    </div>
+                    <ul className="space-y-1 py-1">
+                      {Array.from({ length: 5 }).map((_, i) => (
+                        <li key={i} className="flex items-center gap-2 px-1 py-1">
+                          <Skeleton className="w-8 h-8 rounded-full shrink-0" />
+                          <div className="flex-1 min-w-0 space-y-1">
+                            <Skeleton className="h-3 w-28" />
+                            <Skeleton className="h-2.5 w-20" />
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
                   )}
                   {groupInfo && (
                     <ul className="space-y-0.5">
@@ -581,8 +590,9 @@ export default function ContactInfoPanel({
               {!isGroup && <CollabActivity chatId={chatId} />}
 
               {loading && (
-                <div className="px-4 py-2 text-[12px] text-wa-text-muted">
-                  Loading…
+                <div className="px-4 py-2 space-y-2">
+                  <Skeleton className="h-3 w-32" />
+                  <Skeleton className="h-3 w-24" />
                 </div>
               )}
             </div>
