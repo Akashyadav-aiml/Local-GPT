@@ -14,6 +14,7 @@ import {
 import { getSocket } from "@/lib/socket";
 import { SkeletonRow } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
+import EmployeeDetailsDrawer from "@/components/EmployeeDetailsDrawer";
 
 const STATUS_LABEL: Record<string, string> = {
   active: "Active",
@@ -60,6 +61,9 @@ export default function EmployeesPage() {
   const [deletingId, setDeletingId] = useState<number | null>(null);
   // Employee pending removal — drives the "Remove Employee" confirmation modal.
   const [confirmEmp, setConfirmEmp] = useState<Employee | null>(null);
+  // Employee shown in the read-only details drawer (admin tap). Presentation
+  // only — uses the row data already loaded, no fetch/mutation.
+  const [detailsEmp, setDetailsEmp] = useState<Employee | null>(null);
 
   async function reload() {
     setErr(null);
@@ -250,14 +254,21 @@ export default function EmployeesPage() {
 
       {err && <div className="text-sm text-text-accent bg-[var(--gold-hover)] border border-border-subtle rounded-md p-3 mb-4">{err}</div>}
 
-      <div className="bg-bg-surface rounded-lg border border-border-subtle overflow-x-auto">
+      {/* Desktop / tablet: table view. Hidden below md so it never forces
+          horizontal scrolling on phones (the card list below takes over).
+          Admins see all columns; employees see the simplified set. */}
+      <div className="hidden md:block bg-bg-surface rounded-lg border border-border-subtle overflow-x-auto">
         <table className="w-full text-sm min-w-[640px]">
           <thead className="bg-bg-elevated">
             <tr>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Name</th>
-              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Title</th>
-              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Department</th>
-              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Manager</th>
+              {isAdmin && (
+                <>
+                  <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Title</th>
+                  <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Department</th>
+                  <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Manager</th>
+                </>
+              )}
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Status</th>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Presence</th>
               {isAdmin && (
@@ -270,8 +281,8 @@ export default function EmployeesPage() {
               <>
                 {[0, 1, 2, 3, 4].map((i) => (
                   <tr key={i}>
-                    <td colSpan={isAdmin ? 7 : 6}>
-                      <SkeletonRow cols={isAdmin ? 7 : 6} />
+                    <td colSpan={isAdmin ? 7 : 3}>
+                      <SkeletonRow cols={isAdmin ? 7 : 3} />
                     </td>
                   </tr>
                 ))}
@@ -284,32 +295,63 @@ export default function EmployeesPage() {
                 presence={presence.get(e.user_id) || null}
                 showPresence
                 isAdmin={isAdmin}
+                onOpen={isAdmin ? setDetailsEmp : undefined}
                 onDelete={isAdmin ? handleDelete : undefined}
                 deleting={deletingId === e.id}
               />
             ))}
           </tbody>
         </table>
-        {data && data.items.length === 0 && (
-          <div className="p-6">
-            <EmptyState
-              icon={UserX}
-              title="No employees match"
-              description={filter ? "Try clearing the search or changing the department filter." : "Add the first employee to populate the directory."}
-              action={
-                user?.role === "admin" && !filter ? (
-                  <Link
-                    href="/employees/new"
-                    className="inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm transition-opacity"
-                  >
-                    <Plus size={14} /> Add employee
-                  </Link>
-                ) : null
-              }
-            />
-          </div>
-        )}
       </div>
+
+      {/* Mobile: card list. No table, no horizontal scroll. Same data,
+          presence and handlers as the desktop rows. */}
+      <div className="md:hidden space-y-3">
+        {!data &&
+          [0, 1, 2, 3, 4].map((i) => (
+            <div
+              key={i}
+              className="bg-bg-surface rounded-lg border border-border-subtle p-4 animate-pulse"
+            >
+              <div className="h-4 w-32 rounded bg-bg-elevated" />
+              <div className="mt-2 h-3 w-44 rounded bg-bg-elevated" />
+              <div className="mt-3 h-3 w-24 rounded bg-bg-elevated" />
+            </div>
+          ))}
+        {data?.items.map((e) => (
+          <EmployeeCard
+            key={e.id}
+            e={e}
+            presence={presence.get(e.user_id) || null}
+            isAdmin={isAdmin}
+            onOpen={isAdmin ? setDetailsEmp : undefined}
+            onDelete={isAdmin ? handleDelete : undefined}
+            deleting={deletingId === e.id}
+          />
+        ))}
+      </div>
+
+      {/* Shared empty state — only one of the two views above is visible at a
+          time, so this renders once regardless of viewport. */}
+      {data && data.items.length === 0 && (
+        <div className="bg-bg-surface rounded-lg border border-border-subtle p-6">
+          <EmptyState
+            icon={UserX}
+            title="No employees match"
+            description={filter ? "Try clearing the search or changing the department filter." : "Add the first employee to populate the directory."}
+            action={
+              user?.role === "admin" && !filter ? (
+                <Link
+                  href="/employees/new"
+                  className="inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm transition-opacity"
+                >
+                  <Plus size={14} /> Add employee
+                </Link>
+              ) : null
+            }
+          />
+        </div>
+      )}
 
       {/* Remove-employee confirmation. Soft-delete only: marks terminated +
           disables login; all history is preserved. */}
@@ -353,6 +395,10 @@ export default function EmployeesPage() {
         </div>
       )}
 
+      {/* Read-only employee details — opens when an admin taps a row/card.
+          Presentation only; closes via scrim, X, or Esc. */}
+      <EmployeeDetailsDrawer employee={detailsEmp} onClose={() => setDetailsEmp(null)} />
+
       {data && (
         <div className="flex items-center justify-between mt-4 text-sm text-text-tertiary">
           <div className="tabular-nums">{data.total} total · page {data.page} of {totalPages}</div>
@@ -383,6 +429,7 @@ function EmployeeRow({
   presence,
   showPresence,
   isAdmin,
+  onOpen,
   onDelete,
   deleting,
 }: {
@@ -390,6 +437,7 @@ function EmployeeRow({
   presence: PresenceRow | null;
   showPresence: boolean;
   isAdmin: boolean;
+  onOpen?: (e: Employee) => void;
   onDelete?: (e: Employee) => void;
   deleting?: boolean;
 }) {
@@ -398,14 +446,26 @@ function EmployeeRow({
   return (
     <tr className="border-t border-border-subtle hover:bg-bg-elevated transition-colors">
       <td className="px-4 py-2.5">
-        <Link href={`/employees/${e.id}`} className="font-medium text-text-primary hover:text-text-accent transition-colors">
-          {e.name}
-        </Link>
+        {isAdmin ? (
+          <button
+            type="button"
+            onClick={() => onOpen?.(e)}
+            className="font-medium text-text-primary hover:text-text-accent transition-colors text-left"
+          >
+            {e.name}
+          </button>
+        ) : (
+          <span className="font-medium text-text-primary">{e.name}</span>
+        )}
         <div className="text-xs text-text-tertiary mt-0.5">{e.email}</div>
       </td>
-      <td className="px-4 py-2.5 text-text-secondary font-medium">{e.job_title || <span className="text-text-disabled">—</span>}</td>
-      <td className="px-4 py-2.5 text-text-secondary font-medium">{e.department_name || <span className="text-text-disabled">—</span>}</td>
-      <td className="px-4 py-2.5 text-text-secondary font-medium">{e.manager_name || <span className="text-text-disabled">—</span>}</td>
+      {isAdmin && (
+        <>
+          <td className="px-4 py-2.5 text-text-secondary font-medium">{e.job_title || <span className="text-text-disabled">—</span>}</td>
+          <td className="px-4 py-2.5 text-text-secondary font-medium">{e.department_name || <span className="text-text-disabled">—</span>}</td>
+          <td className="px-4 py-2.5 text-text-secondary font-medium">{e.manager_name || <span className="text-text-disabled">—</span>}</td>
+        </>
+      )}
       <td className="px-4 py-2.5">
         <StatusPill status={e.employment_status} />
       </td>
@@ -435,6 +495,98 @@ function EmployeeRow({
         </td>
       )}
     </tr>
+  );
+}
+
+// Mobile counterpart to EmployeeRow. Same data, presence and handlers — only
+// the presentation differs (card instead of a table row) so phones never need
+// horizontal scrolling. Admins get the tap-to-detail link, the admin-only
+// Title/Department line, and the delete action; employees get the simplified
+// directory card (name, email, status, presence) with no detail link or
+// controls — mirroring the role gating used in the desktop table.
+function EmployeeCard({
+  e,
+  presence,
+  isAdmin,
+  onOpen,
+  onDelete,
+  deleting,
+}: {
+  e: Employee;
+  presence: PresenceRow | null;
+  isAdmin: boolean;
+  onOpen?: (e: Employee) => void;
+  onDelete?: (e: Employee) => void;
+  deleting?: boolean;
+}) {
+  const status: PresenceStatus = presence?.status ?? "offline";
+  const alreadyTerminated = e.employment_status === "terminated";
+  // Admins: the whole card is the tap target that opens the read-only details
+  // drawer. Employees: a plain, non-interactive card (simplified directory).
+  const cardInteractive = isAdmin
+    ? {
+        role: "button" as const,
+        tabIndex: 0,
+        onClick: () => onOpen?.(e),
+        onKeyDown: (ev: React.KeyboardEvent) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            onOpen?.(e);
+          }
+        },
+      }
+    : {};
+  return (
+    <div
+      {...cardInteractive}
+      className={`bg-bg-surface rounded-lg border border-border-subtle p-4 ${
+        isAdmin ? "cursor-pointer hover:bg-bg-elevated transition-colors" : ""
+      }`}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <span className="font-medium text-text-primary break-words">{e.name}</span>
+          <div className="text-xs text-text-tertiary mt-0.5 break-all">{e.email}</div>
+        </div>
+        <div className="shrink-0">
+          <StatusPill status={e.employment_status} />
+        </div>
+      </div>
+
+      {isAdmin && (e.job_title || e.department_name) && (
+        <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-text-secondary">
+          {e.job_title && <span className="break-words">{e.job_title}</span>}
+          {e.job_title && e.department_name && <span className="text-text-disabled">·</span>}
+          {e.department_name && <span className="break-words">{e.department_name}</span>}
+        </div>
+      )}
+
+      <div className="mt-3 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs min-w-0">
+          <span className={`w-2 h-2 rounded-full shrink-0 ${PRESENCE_DOT[status]}`} />
+          <span className="text-text-secondary font-medium">{PRESENCE_LABEL[status]}</span>
+          <span className="text-text-tertiary truncate">
+            {status === "online" ? "now" : relativeTime(presence?.last_seen ?? null)}
+          </span>
+        </div>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={(ev) => {
+              // Don't let the card's open-drawer click fire too.
+              ev.stopPropagation();
+              onDelete?.(e);
+            }}
+            disabled={alreadyTerminated || deleting}
+            title={alreadyTerminated ? "Already terminated" : "Delete employee (mark terminated, disable login)"}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-text-secondary hover:text-text-accent hover:bg-bg-base border border-transparent hover:border-border-subtle transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-text-secondary disabled:hover:bg-transparent disabled:hover:border-transparent shrink-0"
+          >
+            <Trash2 size={14} />
+            {deleting ? "Deleting…" : "Delete"}
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
