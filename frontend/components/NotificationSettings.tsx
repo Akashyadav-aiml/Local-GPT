@@ -279,7 +279,10 @@ export default function NotificationSettings() {
 
       {/* Quiet hours */}
       <Row icon={<Moon size={18} />} title="Quiet hours" desc="No sound or popups during this daily window (wraps past midnight, e.g. 10 PM → 7 AM).">
-        <div className="flex items-center gap-2">
+        {/* Mobile (<768px): stack the From/To dropdowns vertically, each
+            full-width, so they never crowd the description. Desktop (md+):
+            md:flex-row + the selects' md:w-auto restore the original inline row. */}
+        <div className="flex flex-col gap-2 md:flex-row md:items-center">
           <HourSelect
             value={settings.quietHoursStart}
             disabled={busy}
@@ -998,8 +1001,14 @@ function Row({
   desc: string;
   children: React.ReactNode;
 }) {
+  // Mobile (<768px): allow the row to wrap so a wide control (e.g. Quiet
+  // Hours' two dropdowns) drops to its own full-width line below the text
+  // instead of crushing the description into a narrow vertical column. The
+  // control aligns under the text (pl-12 clears the w-9 icon + gap-3).
+  // Desktop (md+): flex-nowrap + md: overrides restore the original single-row
+  // layout exactly — no visual change at >=768px.
   return (
-    <div className="px-5 py-4 flex items-start gap-3">
+    <div className="px-5 py-4 flex items-start gap-3 flex-wrap md:flex-nowrap">
       <div className="shrink-0 w-9 h-9 rounded-md bg-bg-elevated border border-border-subtle flex items-center justify-center text-text-accent">
         {icon}
       </div>
@@ -1007,7 +1016,7 @@ function Row({
         <div className="text-sm font-semibold text-text-primary">{title}</div>
         <div className="text-xs text-text-tertiary mt-0.5 leading-relaxed">{desc}</div>
       </div>
-      <div className="shrink-0 pt-0.5">{children}</div>
+      <div className="shrink-0 w-full pl-12 md:w-auto md:pl-0 md:pt-0.5">{children}</div>
     </div>
   );
 }
@@ -1057,7 +1066,7 @@ function HourSelect({
       disabled={disabled}
       value={value === null ? "" : String(value)}
       onChange={(e) => onChange(e.target.value === "" ? null : Number(e.target.value))}
-      className="text-sm rounded-md border border-border-subtle bg-bg-base text-text-primary px-2 py-1.5 outline-none focus:border-text-accent"
+      className="text-sm rounded-md border border-border-subtle bg-bg-base text-text-primary px-2 py-1.5 outline-none focus:border-text-accent w-full md:w-auto"
       aria-label="Hour"
     >
       <option value="">Off</option>
