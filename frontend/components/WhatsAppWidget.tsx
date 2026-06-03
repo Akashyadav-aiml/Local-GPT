@@ -331,7 +331,7 @@ export default function WhatsAppWidget() {
                 so the thread fills the viewport. */}
             <div
               className={clsx(
-                "flex-col min-h-0 border-r border-wa-divider",
+                "flex-col min-h-0 min-w-0 border-r border-wa-divider",
                 activeChat
                   ? "hidden md:flex md:w-[320px] md:shrink-0"
                   : "flex flex-1"

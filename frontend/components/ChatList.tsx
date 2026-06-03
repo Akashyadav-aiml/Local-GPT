@@ -78,7 +78,7 @@ export default function ChatList({
   // chats.unread for the badge so each agent sees their own count.
   const { unreadByChat } = useNotifications();
   return (
-    <div className="flex-1 overflow-y-auto bg-wa-panel">
+    <div className="flex-1 overflow-y-auto overflow-x-hidden bg-wa-panel">
       {chats.length === 0 && (
         <div className="p-8 text-center text-wa-text-muted text-sm">No chats yet</div>
       )}
@@ -99,7 +99,7 @@ export default function ChatList({
                   else onSelect(c.id);
                 }}
                 className={clsx(
-                  "w-full text-left pl-4 pr-3 py-2.5 min-h-[68px] flex items-center gap-3 transition-colors active:bg-wa-hover",
+                  "w-full text-left pl-4 pr-3 py-2.5 min-h-[68px] flex items-center gap-3 overflow-hidden transition-colors active:bg-wa-hover",
                   "hover:bg-wa-hover",
                   active && !selectMode ? "bg-wa-header" : "bg-transparent",
                   selectMode && selected && "bg-text-accent/10"
@@ -127,7 +127,7 @@ export default function ChatList({
                 />
                 <div className="flex-1 min-w-0 border-b border-wa-divider py-2 -my-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-[15px] truncate text-wa-text flex items-center gap-1.5">
+                    <span className="font-medium text-[15px] min-w-0 truncate text-wa-text flex items-center gap-1.5">
                       {/* Status dot only when not "open" so we don't pollute
                           every row's identity line. */}
                       {status !== "open" && (
