@@ -816,6 +816,25 @@ router.get(
       contactsByJid = new Map(rows.map((r) => [r.jid, r]));
     }
 
+    // Most-recent WhatsApp pushName per participant, harvested from this group's
+    // messages. This is where the real names live for LID-only participants that
+    // have no saved contact row — without it they resolve to "Unknown". Read-only;
+    // does not change membership, schema, or the response shape.
+    let pushNameByJid = new Map();
+    if (jids.length && pool) {
+      const placeholders = jids.map((_, i) => `$${i + 3}`).join(",");
+      const { rows } = await pool.query(
+        `SELECT DISTINCT ON (sender) sender AS jid, push_name
+           FROM messages
+          WHERE session_id = $1 AND chat_id = $2
+            AND sender IN (${placeholders})
+            AND push_name IS NOT NULL AND push_name <> ''
+          ORDER BY sender, ts DESC`,
+        [sess.id, groupId, ...jids]
+      );
+      pushNameByJid = new Map(rows.map((r) => [r.jid, r.push_name]));
+    }
+
     const participants = meta.participants.map((p) => {
       const pnJid = pnJidOf(p);
       const c =
@@ -829,12 +848,19 @@ router.get(
       // line; the member still has the LID-keyed contact row for any
       // future PN backfill.
       const phoneLocal = pnJid ? String(pnJid).split("@")[0] : null;
+      // Latest pushName this participant used in the group (either JID form).
+      const msgPushName =
+        pushNameByJid.get(p.jid) || (pnJid ? pushNameByJid.get(pnJid) : null);
       return {
         jid: p.jid,
         phoneNumber: c.phone || phoneLocal,
-        // contacts chain first, then the names Baileys attached to the member.
+        // Resolution order: saved contact name -> contact pushName -> message
+        // pushName (the reliable source for LID-only members) -> verified/notify
+        // -> Baileys-attached member names -> null (UI then falls back to phone,
+        // and only "Unknown" when there is genuinely no identity at all).
         displayName:
-          c.custom_name || c.name || c.push_name || c.verified_name || c.notify ||
+          c.custom_name || c.name || c.push_name || msgPushName ||
+          c.verified_name || c.notify ||
           p.name || p.notify || p.verifiedName || null,
         profilePhotoUrl: c.avatar_url || null,
         isAdmin: !!p.isAdmin,
