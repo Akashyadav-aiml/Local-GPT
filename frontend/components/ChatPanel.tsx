@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import type { Chat, Message } from "@/lib/types";
 import { linkify } from "@/lib/linkify";
+import { isNativeApp } from "@/lib/native/capacitor";
 import { getJSON, postJSON, postForm, mediaUrl, lazyMediaUrl } from "@/lib/api";
 import { notify } from "@/lib/notify";
 import { useMessages } from "@/lib/hooks/useMessages";
@@ -1177,6 +1178,12 @@ export default function ChatPanel({
             }}
             onBlur={() => notifyTyping(false)}
             onKeyDown={(e) => {
+              // Native Android shell (Capacitor): Enter must insert a newline,
+              // never send — WhatsApp-style multi-line composing; the Send
+              // button is the only way to send. Letting the event fall through
+              // keeps the textarea's default newline behaviour. Web/PWA is
+              // unchanged: Enter sends, Shift+Enter newlines.
+              if (isNativeApp()) return;
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 sendText();
