@@ -863,7 +863,7 @@ function WebMobilePush() {
             className="flex items-center gap-1.5 text-text-accent hover:underline font-medium"
           >
             <Info size={12} />
-            iPhone setup — required for push to work
+            Setup — required for push to work
             {iosOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           </button>
           {iosOpen && (
