@@ -47,6 +47,7 @@ import {
   getChatById,
   getSenderProfile,
   getContactInfo,
+  getChatWaSenders,
   setContactMeta,
   setDeletedForMe,
 } from "../../db.js";
@@ -425,12 +426,56 @@ router.post(
               : null,
           }
         : null;
+    // Optional `mentions: [{ jid, name }]` — WhatsApp participants picked from
+    // the composer mention dropdown. Sanitized to well-formed JIDs; sendText
+    // turns each `@name` in the text into the `@<number>` token WhatsApp needs
+    // and attaches contextInfo.mentionedJid so the participant is really tagged.
+    const mentions = Array.isArray(req.body?.mentions)
+      ? req.body.mentions
+          .slice(0, 50)
+          .map((m) => ({
+            jid: String(m?.jid || "").slice(0, 200),
+            name: String(m?.name || "").slice(0, 200),
+          }))
+          .filter(
+            (m) => /@(s\.whatsapp\.net|lid|c\.us)$/.test(m.jid) && m.name
+          )
+      : [];
+    // ---- [Mention][Trace] stage: BACKEND RECEIVE (logging only) ----
+    // Fires for any "@"-bearing send so we can see exactly what arrived, plus a
+    // per-mention membership check against the chat's real senders.
+    if ((typeof text === "string" && text.includes("@")) || mentions.length) {
+      let memberCheck = [];
+      try {
+        const members = await getChatWaSenders(sess.id, chatId);
+        const memberJids = new Set(members.map((m) => m.jid));
+        memberCheck = mentions.map((m) => ({
+          jid: m.jid,
+          name: m.name,
+          includes: memberJids.has(m.jid),
+        }));
+      } catch (e) {
+        memberCheck = [{ error: e?.message }];
+      }
+      logger.info(
+        {
+          stage: "BACKEND_RECEIVE",
+          groupJid: chatId,
+          finalText: text,
+          rawMentions: req.body?.mentions ?? null,
+          sanitizedMentions: mentions,
+          memberCheck,
+        },
+        "[Mention][Trace] backend receive + membership"
+      );
+    }
     const result = await sessionManager.sendText(
       sess.id,
       chatId,
       text,
       senderProfile,
-      quoted && quoted.id ? quoted : null
+      quoted && quoted.id ? quoted : null,
+      mentions.length ? mentions : null
     );
     if (result?.id) {
       // Belt-and-braces UPDATE for the rare case where insertMessage saw the
@@ -683,6 +728,32 @@ router.get(
 // missing. Open to any authenticated portal user.
 
 const GROUP_REFRESH_MS = 6 * 60 * 60 * 1000;
+
+// Mention-able members for a group — sourced from the chat's actual message
+// senders (reliable name + JID), used to populate the composer @mention picker.
+// Additive + read-only; does NOT touch the /groups/:groupId/info drawer route.
+router.get(
+  "/groups/:groupId/mention-members",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    const groupId = req.params.groupId;
+    // Mentions only make sense in groups → empty for 1-to-1 chats.
+    if (!groupId.endsWith("@g.us")) return res.json([]);
+    const senders = await getChatWaSenders(sess.id, groupId);
+    res.json(
+      senders
+        .filter((s) => s.jid && s.displayName)
+        .map((s) => ({
+          jid: s.jid,
+          displayName: s.displayName,
+          phoneNumber: s.phone || (s.jid.includes("@s.whatsapp.net") ? s.jid.split("@")[0] : null),
+          profilePhotoUrl: s.avatarUrl,
+        }))
+    );
+  })
+);
 
 router.get(
   "/groups/:groupId/info",

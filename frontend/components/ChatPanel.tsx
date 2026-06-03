@@ -45,12 +45,29 @@ import {
 } from "@/lib/datetime";
 import { senderDisplayLabel, senderSingleLine, chatInitials, renderMentionedText, formatPhoneNumber, prettifyMediaMarker } from "@/lib/sender";
 import { useChatLock } from "@/lib/hooks/useChatLock";
+import {
+  getActiveMentionQuery,
+  applyMention,
+  reconcileMentions,
+  escapeRegExp,
+  type MentionUser,
+} from "@/lib/mentions";
+import { useGroupParticipants } from "@/lib/hooks/useGroupParticipants";
+import type { MentionCandidate } from "@/lib/hooks/useMentionableUsers";
 import Avatar from "./Avatar";
+import MentionDropdown from "./mentions/MentionDropdown";
+import MentionInputOverlay from "./mentions/MentionInputOverlay";
 import { useAuth } from "./AuthGate";
 import ChatHeaderMenu from "./ChatHeaderMenu";
 import { MediaViewerProvider, useMediaViewer } from "./MediaViewer";
 
 const SUPPORTED_TYPES = new Set(["text", "image", "document"]);
+
+// Shared typography/box metrics for the composer textarea AND its mention
+// highlight overlay. They MUST be byte-identical or the highlighted text drifts
+// out of alignment with the caret.
+const COMPOSER_TYPO = "px-3 sm:px-4 py-2 text-base md:text-[15px] leading-5";
+const COMPOSER_MENTION_LISTBOX = "composer-mentions";
 
 const ACCEPT_FILES =
   "image/png,image/jpeg,image/webp,image/gif," +
@@ -479,6 +496,78 @@ export default function ChatPanel({
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
 
+  // ----- teammate @mention picker (composer) -----
+  // Reuses the same roster + helpers as the Internal Notes picker. The dropdown
+  // opens on an `@token` before the caret; selecting inserts `@DisplayName` and
+  // records the { userId } so the post-send notify (and overlay highlight) know
+  // it's a real mention, not plain text. The WhatsApp send itself is unchanged.
+  // WhatsApp-style mentions: picker lists the current GROUP's participants.
+  // Empty for 1-to-1 chats (no dropdown shown there). `memberByDigits` lets the
+  // bubble resolve an "@<number>" wire token back to the member's name.
+  const {
+    filter: filterMentions,
+    nameSet: teamNameSet,
+    byDigits: memberByDigits,
+  } = useGroupParticipants(chat.id);
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const [mentionTok, setMentionTok] = useState<{ query: string; start: number } | null>(
+    null
+  );
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionTracked, setMentionTracked] = useState<MentionUser[]>([]);
+
+  const mentionCandidates = useMemo(
+    () => (mentionTok ? filterMentions(mentionTok.query, 10) : []),
+    [mentionTok, filterMentions]
+  );
+  const mentionOpen = mentionCandidates.length > 0;
+
+  const syncMention = useCallback((el: HTMLTextAreaElement | null) => {
+    if (!el) {
+      setMentionTok(null);
+      return;
+    }
+    const tok = getActiveMentionQuery(el.value, el.selectionStart ?? el.value.length);
+    setMentionTok(tok);
+    setMentionIndex(0);
+  }, []);
+
+  const selectMention = useCallback(
+    (c: MentionCandidate) => {
+      const el = taRef.current;
+      if (!el || !mentionTok) return;
+      const caret = el.selectionStart ?? el.value.length;
+      const { text: nextText, caret: newCaret } = applyMention(
+        el.value,
+        { start: mentionTok.start, caret },
+        { userId: c.userId, displayName: c.displayName }
+      );
+      setText(nextText);
+      // eslint-disable-next-line no-console
+      console.info("[Mention] Selected participant", {
+        displayName: c.displayName,
+        jid: c.mentionJid ?? null,
+      });
+      setMentionTracked((cur) =>
+        cur.some((m) => m.displayName === c.displayName)
+          ? cur
+          : [
+              ...cur,
+              { userId: c.userId, displayName: c.displayName, jid: c.mentionJid },
+            ]
+      );
+      setMentionTok(null);
+      requestAnimationFrame(() => {
+        const node = taRef.current;
+        if (!node) return;
+        node.focus();
+        const pos = Math.min(newCaret, node.value.length);
+        node.setSelectionRange(pos, pos);
+      });
+    },
+    [mentionTok]
+  );
+
   // Clear unread on open. Fire-and-forget — UI doesn't block on it.
   // 403 (viewer role) is silently ignored so viewers can still open chats.
   useEffect(() => {
@@ -680,9 +769,41 @@ export default function ChatPanel({
         : null,
     };
     optimisticAdd(optimistic);
+    // Snapshot the picked mentions before clearing composer state; reconcile
+    // against the actual sent body so a deleted @name is not transmitted.
+    const reconciledMentions = reconcileMentions(body, mentionTracked);
+    // WhatsApp mention metadata — participant mentions carry a JID. Sent to the
+    // backend so the outbound WAMessage tags the participant for real.
+    const waMentions = reconciledMentions
+      .filter((m) => !!m.jid)
+      .map((m) => ({ jid: m.jid as string, name: m.displayName }));
+    if (waMentions.length) {
+      // eslint-disable-next-line no-console
+      console.info("[Mention] Mention JIDs attached", waMentions);
+    }
+    // [Mention][Trace] stages 1-4: picker output → tracked objects →
+    // serialization → API payload. Fires for any "@"-bearing send so we can see
+    // whether the dropdown selection actually produced a JID.
+    if (body.includes("@")) {
+      // eslint-disable-next-line no-console
+      console.info("[Mention][Trace] serialization", {
+        finalText: body,
+        chatId: chat.id,
+        trackedMentions: mentionTracked,
+        waMentions,
+        willSendMentions: waMentions.length > 0,
+      });
+    }
+    // Only PORTAL-user mentions (with a userId) trigger an in-app teammate
+    // alert — WhatsApp participants have no portal account.
+    const mentionsToNotify = reconciledMentions
+      .filter((m) => typeof m.userId === "number")
+      .map((m) => ({ userId: m.userId as number }));
     setText("");
     setReplyTo(null);
     setEmojiOpen(false);
+    setMentionTracked([]);
+    setMentionTok(null);
     try {
       const resp = await postJSON<{ ok: boolean; id?: string | null }>(
         `/api/wa/company/send/text`,
@@ -696,11 +817,24 @@ export default function ChatPanel({
                 sender: replyingTo.sender || null,
               }
             : null,
+          // Additive: real WhatsApp mention metadata. Omitted when no
+          // participant was @-picked, so plain sends are byte-identical.
+          ...(waMentions.length ? { mentions: waMentions } : {}),
         }
       );
       // Adopt the Baileys-assigned id so the upsert echo dedupes cleanly
       // instead of producing a duplicate bubble.
       if (resp?.id) reconcileId(tempId, resp.id);
+      // Additive teammate-mention alert — fired AFTER the send above, never
+      // touching it. Only notifies users actually picked from the dropdown.
+      if (resp?.id && mentionsToNotify.length) {
+        postJSON(`/api/wa/company/collab/mention-notify`, {
+          chatId: chat.id,
+          messageId: resp.id,
+          mentions: mentionsToNotify,
+          preview: body,
+        }).catch(() => {});
+      }
     } catch (e: any) {
       // The POST itself errored (backend unreachable / rejected) — the send
       // did not reach the queue. Keep the bubble but flag it failed so the
@@ -940,6 +1074,8 @@ export default function ChatPanel({
                   grouped={grouped}
                   myUserId={user?.id ?? null}
                   isAdmin={user?.role === "admin"}
+                  teamNames={teamNameSet}
+                  memberByDigits={memberByDigits}
                   onReply={() => setReplyTo(m)}
                   onReact={(emoji) =>
                     postJSON(
@@ -1165,39 +1301,120 @@ export default function ChatPanel({
             </button>
           </div>
         ) : (
-          <textarea
-            ref={taRef}
-            value={text}
-            onChange={(e) => {
-              const next = e.target.value;
-              setText(next);
-              // Emit typing only when there's actual content. Clearing the
-              // box (or never typing more than whitespace) sends false so
-              // other agents don't see a phantom typing indicator.
-              notifyTyping(next.trim().length > 0);
-            }}
-            onBlur={() => notifyTyping(false)}
-            onKeyDown={(e) => {
-              // Native Android shell (Capacitor): Enter must insert a newline,
-              // never send — WhatsApp-style multi-line composing; the Send
-              // button is the only way to send. Letting the event fall through
-              // keeps the textarea's default newline behaviour. Web/PWA is
-              // unchanged: Enter sends, Shift+Enter newlines.
-              if (isNativeApp()) return;
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                sendText();
+          // Box now wraps the textarea + a mention-highlight overlay. The
+          // visible chrome (bg / border / radius) lives on the wrapper so the
+          // overlay shows through the transparent-text textarea; the textarea
+          // keeps its exact value/onChange/send contract.
+          <div className="relative flex-1 min-w-0 bg-wa-panel rounded-lg border border-wa-divider focus-within:border-wa-out">
+            <MentionInputOverlay
+              ref={overlayRef}
+              text={text}
+              mentions={mentionTracked}
+              className={clsx("absolute inset-0 z-0", COMPOSER_TYPO)}
+            />
+            <textarea
+              ref={taRef}
+              value={text}
+              onChange={(e) => {
+                const next = e.target.value;
+                setText(next);
+                // Emit typing only when there's actual content. Clearing the
+                // box (or never typing more than whitespace) sends false so
+                // other agents don't see a phantom typing indicator.
+                notifyTyping(next.trim().length > 0);
+                syncMention(e.target);
+              }}
+              onBlur={() => {
+                notifyTyping(false);
+                setMentionTok(null);
+              }}
+              onClick={(e) => syncMention(e.currentTarget)}
+              onKeyUp={(e) => {
+                // Caret moved without an edit — re-evaluate the @token, but
+                // don't fight the open-dropdown navigation keys.
+                if (
+                  mentionOpen &&
+                  ["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)
+                )
+                  return;
+                syncMention(e.currentTarget);
+              }}
+              onScroll={(e) => {
+                // Keep the highlight backdrop locked to the textarea's scroll.
+                if (overlayRef.current)
+                  overlayRef.current.scrollTop = e.currentTarget.scrollTop;
+              }}
+              onKeyDown={(e) => {
+                // Mention dropdown takes keyboard priority (before the native
+                // gate + Enter-to-send) so Enter/Tab pick a member instead of
+                // sending or inserting a newline. When the dropdown is closed,
+                // the original behaviour runs untouched.
+                if (mentionOpen) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setMentionIndex((i) => (i + 1) % mentionCandidates.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setMentionIndex(
+                      (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length
+                    );
+                    return;
+                  }
+                  if (e.key === "Enter" || e.key === "Tab") {
+                    e.preventDefault();
+                    const pick = mentionCandidates[mentionIndex];
+                    if (pick) selectMention(pick);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setMentionTok(null);
+                    return;
+                  }
+                }
+                // Native Android shell (Capacitor): Enter must insert a newline,
+                // never send — WhatsApp-style multi-line composing; the Send
+                // button is the only way to send. Letting the event fall through
+                // keeps the textarea's default newline behaviour. Web/PWA is
+                // unchanged: Enter sends, Shift+Enter newlines.
+                if (isNativeApp()) return;
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  sendText();
+                }
+              }}
+              rows={1}
+              placeholder="Type a message"
+              aria-label="message"
+              role="textbox"
+              aria-autocomplete="list"
+              aria-expanded={mentionOpen}
+              aria-controls={mentionOpen ? COMPOSER_MENTION_LISTBOX : undefined}
+              aria-activedescendant={
+                mentionOpen && mentionCandidates[mentionIndex]
+                  ? `${COMPOSER_MENTION_LISTBOX}-opt-${mentionCandidates[mentionIndex].key}`
+                  : undefined
               }
-            }}
-            rows={1}
-            placeholder="Type a message"
-            aria-label="message"
-            // globals.css forces 16px on small viewports so iOS doesn't
-            // auto-zoom; the `md:text-[15px]` override restores the compact
-            // desktop density. min-h-11 keeps the resting height aligned
-            // with the icon-button row.
-            className="flex-1 resize-none bg-wa-panel rounded-lg px-3 sm:px-4 py-2 text-base md:text-[15px] leading-5 outline-none text-wa-text placeholder:text-wa-text-muted border border-wa-divider focus:border-wa-out min-h-11 max-h-[120px]"
-          />
+              // Text is transparent so the highlight overlay shows through; the
+              // caret stays visible via caret-wa-text. globals.css forces 16px
+              // on small viewports so iOS doesn't auto-zoom; `md:text-[15px]`
+              // restores compact desktop density. min-h-11 keeps the resting
+              // height aligned with the icon-button row.
+              className={clsx(
+                "relative z-[1] w-full resize-none bg-transparent outline-none text-transparent caret-wa-text placeholder:text-wa-text-muted min-h-11 max-h-[120px]",
+                COMPOSER_TYPO
+              )}
+            />
+            <MentionDropdown
+              listboxId={COMPOSER_MENTION_LISTBOX}
+              candidates={mentionCandidates}
+              activeIndex={mentionIndex}
+              onSelect={selectMention}
+              onHover={setMentionIndex}
+            />
+          </div>
         )}
         {/* Phase 3A — mic button replaces send when no text. Click toggles
             recording; while recording, click sends (stop & upload). */}
@@ -1734,6 +1951,8 @@ function Bubble({
   onUndoDelete,
   onForward,
   onRetry,
+  teamNames,
+  memberByDigits,
 }: {
   sessionId: string;
   m: Message;
@@ -1747,6 +1966,8 @@ function Bubble({
   onUndoDelete?: () => void;
   onForward?: () => void;
   onRetry?: () => void;
+  teamNames?: Set<string>;
+  memberByDigits?: Map<string, string>;
 }) {
   const me = m.fromMe;
   const time = formatMessageTime(m.ts);
@@ -2089,7 +2310,12 @@ function Bubble({
         <MediaSlot sessionId={sessionId} m={m} me={me} />
         {m.text && (
           <div className={clsx("pr-14", isMedia && "px-1.5 pb-0.5")}>
-            <MessageBodyText text={m.text} mentions={m.mentions} />
+            <MessageBodyText
+              text={m.text}
+              mentions={m.mentions}
+              teamNames={teamNames}
+              memberByDigits={memberByDigits}
+            />
           </div>
         )}
         {/* Caption-less media bubbles: render the meta row as a flex
@@ -2158,12 +2384,55 @@ function Bubble({
  * hook/context. The contacts map is shipped to us by the server (db.js
  * getMessages SQL + sessionManager socket emit) on `message.mentions`.
  */
+/**
+ * Render a plain-text segment (one that is NOT a WhatsApp `@<digits>` mention),
+ * highlighting any teammate `@<DisplayName>` tokens from the live roster, then
+ * linkifying whatever remains. With no `teamNames` (or no match) this is exactly
+ * `linkify(segment, keyPrefix)` — the pre-existing behaviour is untouched.
+ */
+function renderTextSegment(
+  segment: string,
+  keyPrefix: string,
+  teamNames?: Set<string>
+): React.ReactNode[] {
+  if (!segment) return [];
+  if (!teamNames || teamNames.size === 0) return linkify(segment, keyPrefix);
+  const names = Array.from(teamNames)
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  if (names.length === 0) return linkify(segment, keyPrefix);
+  const re = new RegExp(`@(${names.map(escapeRegExp).join("|")})`, "g");
+  const out: React.ReactNode[] = [];
+  let last = 0;
+  let key = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(segment)) !== null) {
+    if (m.index > last)
+      out.push(...linkify(segment.slice(last, m.index), `${keyPrefix}-t${key}`));
+    out.push(
+      <span key={`${keyPrefix}-tm${key++}`} className="font-semibold text-wa-out-tick">
+        {m[0]}
+      </span>
+    );
+    last = re.lastIndex;
+  }
+  if (last < segment.length)
+    out.push(...linkify(segment.slice(last), `${keyPrefix}-t${key}`));
+  return out;
+}
+
 function MessageBodyText({
   text,
   mentions,
+  teamNames,
+  memberByDigits,
 }: {
   text: string;
   mentions?: Message["mentions"];
+  teamNames?: Set<string>;
+  /** digits → group-member display name; resolves "@<number>" wire tokens to
+   *  names so a mention never renders as a raw phone number. Display-only. */
+  memberByDigits?: Map<string, string>;
 }) {
   if (!text) return null;
   const nodes: React.ReactNode[] = [];
@@ -2172,14 +2441,18 @@ function MessageBodyText({
   let key = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) nodes.push(...linkify(text.slice(last, m.index), `lk-${last}`));
+    if (m.index > last)
+      nodes.push(...renderTextSegment(text.slice(last, m.index), `lk-${last}`, teamNames));
     const digits = m[1];
     if (digits.startsWith("120363")) {
       nodes.push(m[0]);
     } else {
       const resolved = mentions?.find((x) => x.digits === digits);
+      // Name first (contact/participant via REST, then group-member map), then
+      // phone forms — so a real name always wins over a raw number.
       const display =
         resolved?.name ||
+        memberByDigits?.get(digits) ||
         resolved?.phone ||
         formatPhoneNumber(digits) ||
         `+${digits}`;
@@ -2191,7 +2464,8 @@ function MessageBodyText({
     }
     last = re.lastIndex;
   }
-  if (last < text.length) nodes.push(...linkify(text.slice(last), `lk-${last}`));
+  if (last < text.length)
+    nodes.push(...renderTextSegment(text.slice(last), `lk-${last}`, teamNames));
   return <>{nodes}</>;
 }
 

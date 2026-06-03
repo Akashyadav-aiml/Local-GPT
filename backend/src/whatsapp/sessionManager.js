@@ -58,6 +58,7 @@ import {
   saveMessageSecret,
   getMessageSecret,
   resolveMentionsForText,
+  getChatWaSenders,
   pool,
 } from "../../db.js";
 import {
@@ -3289,7 +3290,14 @@ class SessionManager {
    * caller can write attribution against the resulting messages row when
    * `messages.upsert` lands.
    */
-  async sendText(sessionId, chatId, text, senderProfile = null, quoted = null) {
+  async sendText(
+    sessionId,
+    chatId,
+    text,
+    senderProfile = null,
+    quoted = null,
+    mentions = null
+  ) {
     const sess = this.sessions.get(sessionId);
     // NOTE: no early "session not connected" throw any more. When the socket
     // is offline (mid-reconnect) the send is queued to the outbox and flushed
@@ -3345,6 +3353,69 @@ class SessionManager {
       }
     }
 
+    // Resolve mentions → WhatsApp wire text BEFORE building the pending row so
+    // the row stores the SAME text WhatsApp will echo back. Otherwise the
+    // pending holds "@Akash" and the echo holds "@<number>", and
+    // insertMessage's same-id-different-text rule mistakes the echo for a user
+    // EDIT → a false "edited" tag. Storing the wire form makes the echo an exact
+    // dup (no edit). The portal still shows the NAME because MessageBodyText
+    // resolves the "@<number>" token back to the display name.
+    let wireText = text;
+    const mentionedJid = [];
+    if (typeof text === "string" && text.includes("@")) {
+      const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const candidates = [];
+      if (Array.isArray(mentions)) {
+        for (const m of mentions) {
+          if (m && m.jid && m.name) candidates.push({ jid: m.jid, name: String(m.name) });
+        }
+      }
+      // Group members as fallback candidates (only relevant for group chats).
+      if (chatId.endsWith("@g.us")) {
+        try {
+          const members = await getChatWaSenders(sessionId, chatId);
+          for (const mem of members) {
+            if (mem.jid && mem.displayName)
+              candidates.push({ jid: mem.jid, name: String(mem.displayName) });
+          }
+        } catch (e) {
+          appLogger.warn({ err: e?.message, chatId }, "[Mention] member lookup failed");
+        }
+      }
+      appLogger.info(
+        { chatId, candidateCount: candidates.length, candidates: candidates.slice(0, 20) },
+        "[Mention] Serialized mentions (candidates)"
+      );
+      // De-dup by name; longest name first so "@Ann Marie" wins over "@Ann".
+      const seenName = new Set();
+      const ordered = candidates
+        .filter((c) => {
+          const k = c.name.toLowerCase();
+          if (seenName.has(k)) return false;
+          seenName.add(k);
+          return true;
+        })
+        .sort((a, b) => b.name.length - a.name.length);
+      for (const c of ordered) {
+        const digits = String(c.jid).split("@")[0];
+        if (!digits) continue;
+        const next = wireText.replace(new RegExp("@" + esc(c.name), "g"), "@" + digits);
+        if (next !== wireText) {
+          wireText = next;
+          if (!mentionedJid.includes(c.jid)) {
+            mentionedJid.push(c.jid);
+            appLogger.info({ name: c.name, jid: c.jid }, "[Mention] WhatsApp JID resolved");
+          }
+        }
+      }
+      if (mentionedJid.length) {
+        appLogger.info({ chatId, mentionedJid }, "[Mention] Mention JIDs attached");
+      }
+    }
+    // The text the pending row stores = the wire form when there are mentions,
+    // so the WhatsApp echo is an exact dup (prevents the false "edited" flag).
+    const storedText = mentionedJid.length ? wireText : text;
+
     const pending = {
       id,
       chatId,
@@ -3353,11 +3424,11 @@ class SessionManager {
       pushName: null,
       ts,
       type: "text",
-      text,
+      text: storedText,
       mediaUrl: null,
       mimetype: null,
       filename: null,
-      preview: text,
+      preview: storedText,
       status: 0,
       rawMessage: null,
       mediaDownloaded: false,
@@ -3384,13 +3455,40 @@ class SessionManager {
 
     // The exact Baileys send payload — captured once so the live path and the
     // outbox replay path issue an identical send with the same message id.
-    const messageBody = { text };
+    // wireText / mentionedJid were resolved above (before the pending insert).
+    const messageBody = { text: mentionedJid.length ? wireText : text };
     if (quotedMessageProto && quoted?.id) {
       messageBody.contextInfo = {
         stanzaId: quoted.id,
         participant: quoted.sender || me,
         quotedMessage: quotedMessageProto,
       };
+    }
+    if (mentionedJid.length) {
+      // Merge with any quoted contextInfo so reply-with-mention works too.
+      messageBody.contextInfo = {
+        ...(messageBody.contextInfo || {}),
+        mentionedJid,
+      };
+      appLogger.info(
+        { chatId, id, text: wireText, mentionedJid },
+        "[Mention] Outbound payload"
+      );
+    }
+
+    // ---- [Mention][Trace] stage: EXACT sendMessage PAYLOAD (logging only) ----
+    if ((Array.isArray(mentions) && mentions.length) || mentionedJid.length) {
+      appLogger.info(
+        {
+          stage: "BAILEYS_SENDMESSAGE",
+          groupJid: chatId,
+          mentionsParam: mentions,
+          finalText: messageBody.text,
+          finalMentionedJid: messageBody.contextInfo?.mentionedJid ?? null,
+          exactPayload: messageBody,
+        },
+        "[Mention][Trace] exact sendMessage payload"
+      );
     }
 
     if (sess?.sock && sess.connected) {
@@ -3401,6 +3499,12 @@ class SessionManager {
         // frontend StatusTick treats as the single-tick state).
         const ok = await updateMessageStatus(sessionId, chatId, id, 2);
         if (ok) sess.emit("message-update", { id, chatId, status: 2, failed: false });
+        if (mentionedJid.length) {
+          appLogger.info(
+            { chatId, id, mentionedJid },
+            "[Mention] WhatsApp send success"
+          );
+        }
         return { id };
       } catch (e) {
         // Transient send failure (network blip, XMPP error). Instead of

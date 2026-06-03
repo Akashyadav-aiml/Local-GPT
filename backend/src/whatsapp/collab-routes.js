@@ -32,6 +32,8 @@ import {
   addNote,
   listNotes,
   deleteNote,
+  resolveMentionableUsers,
+  getActiveChatAgents,
   LOCK_TTL_MS,
   LOCK_HEARTBEAT_MS,
 } from "./collab.js";
@@ -160,6 +162,30 @@ router.delete(
   })
 );
 
+// ---------- chat members (mention scope) ----------
+//
+// Returns the portal teammates who have actually worked THIS conversation, so
+// the @mention picker is scoped to the chat instead of the whole directory.
+// Read-only; any authed agent may read (matches the notes GET + /api/presence).
+router.get(
+  "/chat-members/:chatId",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const rows = await getActiveChatAgents(req.companySession.id, req.params.chatId);
+    res.json(
+      rows.map((r) => ({
+        userId: Number(r.id),
+        displayName: r.name || r.username || `User ${r.id}`,
+        username: r.username,
+        role: r.role,
+        photoUrl: r.photo_url || null,
+        status: r.status || "offline",
+      }))
+    );
+  })
+);
+
 // ---------- internal notes ----------
 
 router.get(
@@ -175,6 +201,7 @@ router.get(
         userId: n.user_id,
         userName: n.user_name || n.email || null,
         body: n.body,
+        mentions: Array.isArray(n.mentions) ? n.mentions : null,
         createdAt: Number(n.created_at),
         updatedAt: Number(n.updated_at),
       }))
@@ -194,10 +221,43 @@ router.post(
     if (body.length > 4000) return res.status(413).json({ error: "body too long" });
 
     const sess = req.companySession;
-    const note = await addNote(sess.id, req.params.chatId, req.user.id, body);
+
+    // Optional teammate @mentions (additive). The client sends candidate
+    // { userId } objects; we re-validate every id against the enabled-user
+    // audience and rebuild the displayName server-side, so a client can't
+    // mention disabled / nonexistent / outside-workspace users or inject a
+    // fake label. Absent / empty / all-invalid → mentions stays null and the
+    // route behaves exactly as before.
+    const rawMentions = Array.isArray(req.body?.mentions)
+      ? req.body.mentions.slice(0, 50)
+      : [];
+    const candidateIds = rawMentions
+      .map((m) => Number(m?.userId))
+      .filter(Number.isInteger);
+    const resolved =
+      candidateIds.length > 0 ? await resolveMentionableUsers(candidateIds) : new Map();
+    // Preserve the order the user inserted them, de-duped, only valid ids.
+    const seen = new Set();
+    const mentions = [];
+    for (const id of candidateIds) {
+      if (seen.has(id) || !resolved.has(id)) continue;
+      seen.add(id);
+      const r = resolved.get(id);
+      mentions.push({ userId: r.userId, displayName: r.displayName });
+    }
+    const mentionsForStore = mentions.length ? mentions : null;
+
+    const note = await addNote(
+      sess.id,
+      req.params.chatId,
+      req.user.id,
+      body,
+      mentionsForStore
+    );
     if (!note) return res.status(500).json({ error: "insert_failed" });
     await recordActivity(sess.id, req.params.chatId, req.user.id, "note_added", {
       noteId: Number(note.id),
+      ...(mentions.length ? { mentionedUserIds: mentions.map((m) => m.userId) } : {}),
     }).catch(() => {});
     const payload = {
       id: Number(note.id),
@@ -205,11 +265,29 @@ router.post(
       userId: note.user_id,
       userName: req.user.name || req.user.email || null,
       body: note.body,
+      mentions: mentionsForStore,
       createdAt: Number(note.created_at),
       updatedAt: Number(note.updated_at),
     };
     const io = req.app.get("io");
-    if (io) io.to(`wa:${sess.id}`).emit("NOTE_ADDED", payload);
+    if (io) {
+      io.to(`wa:${sess.id}`).emit("NOTE_ADDED", payload);
+      // Targeted mention alert — a NEW event delivered only to each mentioned
+      // teammate's personal room. Independent of the existing new_notification
+      // pipeline (service.js / push / fcm are untouched). Never notify self.
+      for (const m of mentions) {
+        if (m.userId === req.user.id) continue;
+        io.to(`user:${m.userId}`).emit("note:mention", {
+          sessionId: sess.id,
+          chatId: note.chat_id,
+          noteId: Number(note.id),
+          fromUserId: req.user.id,
+          fromUserName: payload.userName,
+          preview: body.length > 140 ? `${body.slice(0, 140)}…` : body,
+          ts: Number(note.created_at),
+        });
+      }
+    }
     res.json(payload);
   })
 );
@@ -238,6 +316,70 @@ router.delete(
       });
     }
     res.json({ ok: true });
+  })
+);
+
+// ---------- message @mention notify (additive) ----------
+//
+// Fired by the composer AFTER a message has already been sent through the
+// existing /api/wa/company/send/text path. This route does NOT send, persist,
+// or modify any message — it only fans out a realtime "you were mentioned"
+// alert to the personal room of each teammate the sender picked from the
+// mention dropdown. Every id is re-validated server-side (enabled users only),
+// so a tampered client can't notify arbitrary users.
+router.post(
+  "/mention-notify",
+  requireAuth(),
+  requireRole("admin", "operator"),
+  requireCsrf(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const chatId = String(req.body?.chatId || "").trim();
+    if (!chatId) return res.status(400).json({ error: "chatId required" });
+    const messageId = req.body?.messageId ? String(req.body.messageId) : null;
+
+    const rawMentions = Array.isArray(req.body?.mentions)
+      ? req.body.mentions.slice(0, 50)
+      : [];
+    const candidateIds = rawMentions
+      .map((m) => Number(m?.userId))
+      .filter(Number.isInteger);
+    if (candidateIds.length === 0) return res.json({ notified: [] });
+
+    const resolved = await resolveMentionableUsers(candidateIds);
+    const previewRaw = String(req.body?.preview || "").trim();
+    const preview =
+      previewRaw.length > 140 ? `${previewRaw.slice(0, 140)}…` : previewRaw;
+    const sess = req.companySession;
+    const fromUserName = req.user.name || req.user.email || null;
+    const io = req.app.get("io");
+    const ts = Date.now();
+
+    const notified = [];
+    const seen = new Set();
+    for (const id of candidateIds) {
+      if (seen.has(id) || !resolved.has(id) || id === req.user.id) continue;
+      seen.add(id);
+      notified.push(id);
+      if (io) {
+        io.to(`user:${id}`).emit("chat:mention", {
+          sessionId: sess.id,
+          chatId,
+          messageId,
+          fromUserId: req.user.id,
+          fromUserName,
+          preview,
+          ts,
+        });
+      }
+    }
+    if (notified.length) {
+      await recordActivity(sess.id, chatId, req.user.id, "message_mention", {
+        messageId,
+        mentionedUserIds: notified,
+      }).catch(() => {});
+    }
+    res.json({ notified });
   })
 );
 

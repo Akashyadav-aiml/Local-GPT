@@ -153,6 +153,13 @@ export async function initCollabSchema() {
     CREATE INDEX IF NOT EXISTS idx_notes_chat_created
       ON internal_notes (session_id, chat_id, created_at DESC);
 
+    -- Structured teammate @mentions for a note (additive, nullable). Holds a
+    -- JSON array of { userId, displayName } resolved + sanitized server-side at
+    -- write time. Pre-existing notes stay NULL and render as plain text. Never
+    -- read by the WhatsApp pipeline — internal-notes surface only.
+    ALTER TABLE internal_notes
+      ADD COLUMN IF NOT EXISTS mentions JSONB;
+
     -- Per-user-per-chat preferences. Lets each agent independently mute /
     -- pin / archive a chat without affecting how other agents see the
     -- shared inbox. The push fan-out reads muted_until per user to
@@ -471,14 +478,19 @@ export async function pruneActivity(now = Date.now()) {
   return rowCount;
 }
 
-export async function addNote(sessionId, chatId, userId, body) {
+export async function addNote(sessionId, chatId, userId, body, mentions = null) {
   if (SKIP_DB) return null;
   const now = Date.now();
+  // `mentions` is an optional pre-sanitized array of { userId, displayName }.
+  // Stored as JSONB; NULL when the note has no teammate mentions (keeps
+  // pre-existing call shape intact — back-compat for any caller passing four args).
+  const mentionsJson =
+    Array.isArray(mentions) && mentions.length ? JSON.stringify(mentions) : null;
   const { rows } = await pool.query(
-    `INSERT INTO internal_notes (session_id, chat_id, user_id, body, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $5)
-     RETURNING id, session_id, chat_id, user_id, body, created_at, updated_at`,
-    [sessionId, chatId, userId, body, now]
+    `INSERT INTO internal_notes (session_id, chat_id, user_id, body, mentions, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $6)
+     RETURNING id, session_id, chat_id, user_id, body, mentions, created_at, updated_at`,
+    [sessionId, chatId, userId, body, mentionsJson, now]
   );
   return rows[0] || null;
 }
@@ -486,7 +498,7 @@ export async function addNote(sessionId, chatId, userId, body) {
 export async function listNotes(sessionId, chatId, limit = 100) {
   if (SKIP_DB) return [];
   const { rows } = await pool.query(
-    `SELECT n.id, n.session_id, n.chat_id, n.user_id, n.body,
+    `SELECT n.id, n.session_id, n.chat_id, n.user_id, n.body, n.mentions,
             n.created_at, n.updated_at,
             COALESCE(e.name, u.username) AS user_name,
             e.email
@@ -499,6 +511,39 @@ export async function listNotes(sessionId, chatId, limit = 100) {
     [sessionId, chatId, Math.min(Math.max(Number(limit) || 100, 1), 500)]
   );
   return rows;
+}
+
+/**
+ * Resolve a set of candidate user ids to the subset that may actually be
+ * @mentioned, with the canonical display name + role re-derived from the DB.
+ * Used by the note-create route to validate + sanitize client-supplied mentions:
+ * unknown / disabled / outside-workspace ids are dropped, and the displayName is
+ * rebuilt server-side (never trust the client's label). Mirrors the audience set
+ * used by the notification fan-out (enabled auth_users).
+ *
+ * Returns a Map<userId(number), { userId, displayName, role }>.
+ */
+export async function resolveMentionableUsers(userIds) {
+  const ids = Array.from(
+    new Set((Array.isArray(userIds) ? userIds : []).map((n) => Number(n)).filter(Number.isInteger))
+  );
+  if (SKIP_DB || ids.length === 0) return new Map();
+  const { rows } = await pool.query(
+    `SELECT u.id, u.role, COALESCE(e.name, u.username) AS name
+       FROM auth_users u
+       LEFT JOIN hr_employees e ON e.user_id = u.id
+      WHERE u.enabled = TRUE AND u.id = ANY($1::int[])`,
+    [ids]
+  );
+  const out = new Map();
+  for (const r of rows) {
+    out.set(Number(r.id), {
+      userId: Number(r.id),
+      displayName: r.name || `User ${r.id}`,
+      role: r.role || null,
+    });
+  }
+  return out;
 }
 
 /**
@@ -542,6 +587,47 @@ export async function attributeOutgoingMessage(sessionId, chatId, msgId, profile
   await new Promise((res) => setTimeout(res, 1500));
   r = await attempt();
   return r.rowCount > 0;
+}
+
+/**
+ * Portal users who are "members" of a chat — i.e. agents who have actually
+ * worked THIS conversation: replied in it (`messages.replied_by_user_id`), left
+ * an internal note, recorded any collab activity (claim / lock / send / note via
+ * `agent_activity`), or currently own the claim (`chats.claimed_by_user_id`).
+ * Used to scope the @mention picker to the conversation instead of the whole
+ * portal directory. Read-only union over existing tables — no schema change.
+ *
+ * Returns rows shaped for the mention dropdown: id, role, name, username,
+ * photo_url, status (presence). Only enabled users; deduped; name-sorted.
+ */
+export async function getActiveChatAgents(sessionId, chatId) {
+  if (SKIP_DB || !chatId) return [];
+  const { rows } = await pool.query(
+    `WITH active AS (
+       SELECT replied_by_user_id AS uid
+         FROM messages
+        WHERE session_id = $1 AND chat_id = $2 AND replied_by_user_id IS NOT NULL
+       UNION
+       SELECT user_id FROM internal_notes WHERE session_id = $1 AND chat_id = $2
+       UNION
+       SELECT user_id FROM agent_activity
+        WHERE session_id = $1 AND chat_id = $2 AND user_id IS NOT NULL
+       UNION
+       SELECT claimed_by_user_id
+         FROM chats
+        WHERE session_id = $1 AND id = $2 AND claimed_by_user_id IS NOT NULL
+     )
+     SELECT u.id, u.role, COALESCE(e.name, u.username) AS name, u.username,
+            e.photo_url, COALESCE(p.status, 'offline') AS status
+       FROM active a
+       JOIN auth_users u ON u.id = a.uid AND u.enabled = TRUE
+       LEFT JOIN hr_employees e ON e.user_id = u.id
+       LEFT JOIN user_presence p ON p.user_id = u.id
+      WHERE a.uid IS NOT NULL
+      ORDER BY name`,
+    [sessionId, chatId]
+  );
+  return rows;
 }
 
 export async function deleteNote(sessionId, chatId, noteId, userId, isAdmin) {

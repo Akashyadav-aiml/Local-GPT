@@ -19,7 +19,7 @@
  *   7. Live updates via contact_updated + NOTE_ADDED / NOTE_DELETED
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   X,
@@ -40,8 +40,19 @@ import {
 import { getJSON, postJSON, putJSON, mediaUrl } from "@/lib/api";
 import { useSocketEvent } from "@/lib/realtime";
 import { senderDisplayLabel, chatInitials } from "@/lib/sender";
+import {
+  getActiveMentionQuery,
+  applyMention,
+  reconcileMentions,
+  type MentionUser,
+} from "@/lib/mentions";
+import { type MentionCandidate } from "@/lib/hooks/useMentionableUsers";
+import { useChatMembers } from "@/lib/hooks/useChatMembers";
+import { useNotification } from "@/lib/notification-context";
 import { useAuth } from "./AuthGate";
 import Avatar from "./Avatar";
+import MentionDropdown from "./mentions/MentionDropdown";
+import MentionRenderer from "./mentions/MentionRenderer";
 import { Skeleton } from "./ui/Skeleton";
 
 type InternalNote = {
@@ -50,6 +61,7 @@ type InternalNote = {
   userId: number;
   userName: string | null;
   body: string;
+  mentions?: MentionUser[] | null;
   createdAt: number;
   updatedAt: number;
 };
@@ -609,12 +621,94 @@ export default function ContactInfoPanel({
 // events broadcast by collab-routes.js. Backend stack: requireAuth +
 // requireRole("admin","operator") + requireCsrf.
 
+const NOTE_MENTION_LISTBOX = "note-mentions";
+
 function CollabNotes({ chatId }: { chatId: string | null }) {
   const { user } = useAuth();
   const [notes, setNotes] = useState<InternalNote[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const canWrite = user?.role === "admin" || user?.role === "operator";
+
+  // Unseen @mentions for this chat (from the note:mention socket channel).
+  const { mentionUnreadByChat, clearMentionUnread } = useNotification();
+  const mentionUnread = chatId ? mentionUnreadByChat.get(chatId) || 0 : 0;
+
+  // ----- @mention picker state (Internal Notes only) -----
+  const taRef = useRef<HTMLTextAreaElement>(null);
+  const { filter: filterMentions } = useChatMembers(chatId);
+  // The active `@token` (query + start offset) immediately before the caret.
+  const [mentionTok, setMentionTok] = useState<{ query: string; start: number } | null>(
+    null
+  );
+  const [mentionIndex, setMentionIndex] = useState(0);
+  // Teammates inserted while composing — reconciled against the final text on
+  // submit so a deleted @name drops out of the metadata.
+  const [tracked, setTracked] = useState<MentionUser[]>([]);
+
+  const mentionCandidates = useMemo<MentionCandidate[]>(
+    () => (mentionTok ? filterMentions(mentionTok.query, 10) : []),
+    [mentionTok, filterMentions]
+  );
+  const mentionOpen = mentionCandidates.length > 0;
+
+  const syncMention = useCallback((el: HTMLTextAreaElement | null) => {
+    if (!el) {
+      setMentionTok(null);
+      return;
+    }
+    const tok = getActiveMentionQuery(el.value, el.selectionStart ?? el.value.length);
+    setMentionTok(tok);
+    setMentionIndex(0);
+  }, []);
+
+  const selectMention = useCallback(
+    (c: MentionCandidate) => {
+      const el = taRef.current;
+      if (!el || !mentionTok) return;
+      const caret = el.selectionStart ?? el.value.length;
+      const { text, caret: newCaret } = applyMention(
+        el.value,
+        { start: mentionTok.start, caret },
+        { userId: c.userId, displayName: c.displayName }
+      );
+      const clipped = text.slice(0, 4000);
+      setDraft(clipped);
+      setTracked((cur) =>
+        cur.some((m) => m.userId === c.userId)
+          ? cur
+          : [...cur, { userId: c.userId, displayName: c.displayName }]
+      );
+      setMentionTok(null);
+      // Restore focus + caret after React commits the new value.
+      requestAnimationFrame(() => {
+        const node = taRef.current;
+        if (!node) return;
+        node.focus();
+        const pos = Math.min(newCaret, node.value.length);
+        node.setSelectionRange(pos, pos);
+      });
+    },
+    [mentionTok]
+  );
+
+  function onNoteKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (!mentionOpen) return; // dropdown closed → textarea behaves exactly as before
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setMentionIndex((i) => (i + 1) % mentionCandidates.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
+    } else if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      const pick = mentionCandidates[mentionIndex];
+      if (pick) selectMention(pick);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      setMentionTok(null);
+    }
+  }
 
   // Load on chat change.
   useEffect(() => {
@@ -646,9 +740,13 @@ function CollabNotes({ chatId }: { chatId: string | null }) {
     if (!chatId || !draft.trim() || busy) return;
     setBusy(true);
     try {
+      const body = draft.trim();
+      // Keep only mentions whose @name still survives in the final text; the
+      // backend re-validates every id and rebuilds the display name anyway.
+      const mentions = reconcileMentions(body, tracked);
       const created = await postJSON<InternalNote>(
         `/api/wa/company/collab/notes/${encodeURIComponent(chatId)}`,
-        { body: draft.trim() }
+        mentions.length ? { body, mentions } : { body }
       );
       // Optimistic insert — the NOTE_ADDED socket echo dedup is already
       // guarded by id check.
@@ -656,6 +754,8 @@ function CollabNotes({ chatId }: { chatId: string | null }) {
         cur.some((x) => x.id === created.id) ? cur : [created, ...cur]
       );
       setDraft("");
+      setTracked([]);
+      setMentionTok(null);
     } catch {
       // swallow; the user can retry
     } finally {
@@ -693,19 +793,68 @@ function CollabNotes({ chatId }: { chatId: string | null }) {
         <div className="text-[13px] font-semibold text-wa-text">
           Internal notes
         </div>
+        {mentionUnread > 0 && chatId && (
+          <button
+            type="button"
+            onClick={() => clearMentionUnread(chatId)}
+            title="Dismiss mention alert"
+            className="ml-2 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-wa-hover text-wa-out-tick"
+          >
+            @ you · {mentionUnread}
+          </button>
+        )}
         <span className="text-[11px] text-wa-text-muted ml-auto">
           {notes.length} {notes.length === 1 ? "note" : "notes"}
         </span>
       </div>
       {canWrite && (
         <div className="flex gap-2 mb-3">
-          <textarea
-            value={draft}
-            onChange={(e) => setDraft(e.target.value.slice(0, 4000))}
-            rows={2}
-            placeholder="Leave a note for the next agent…"
-            className="flex-1 text-[13px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 resize-y outline-none focus:border-text-accent"
-          />
+          <div className="relative flex-1">
+            <textarea
+              ref={taRef}
+              value={draft}
+              onChange={(e) => {
+                setDraft(e.target.value.slice(0, 4000));
+                syncMention(e.target);
+              }}
+              onKeyDown={onNoteKeyDown}
+              onClick={(e) => syncMention(e.currentTarget)}
+              onFocus={() => {
+                // Engaging with the notes counts as seeing the mention.
+                if (chatId) clearMentionUnread(chatId);
+              }}
+              onKeyUp={(e) => {
+                // Caret moved without an edit (arrow/home/end) — re-evaluate the
+                // active @token, but don't fight the open-dropdown navigation.
+                if (
+                  mentionOpen &&
+                  ["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)
+                )
+                  return;
+                syncMention(e.currentTarget);
+              }}
+              onBlur={() => setMentionTok(null)}
+              rows={2}
+              placeholder="Leave a note… type @ to mention a teammate"
+              role="textbox"
+              aria-autocomplete="list"
+              aria-expanded={mentionOpen}
+              aria-controls={mentionOpen ? NOTE_MENTION_LISTBOX : undefined}
+              aria-activedescendant={
+                mentionOpen && mentionCandidates[mentionIndex]
+                  ? `${NOTE_MENTION_LISTBOX}-opt-${mentionCandidates[mentionIndex].key}`
+                  : undefined
+              }
+              className="w-full text-[13px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 resize-y outline-none focus:border-text-accent"
+            />
+            <MentionDropdown
+              listboxId={NOTE_MENTION_LISTBOX}
+              candidates={mentionCandidates}
+              activeIndex={mentionIndex}
+              onSelect={selectMention}
+              onHover={setMentionIndex}
+            />
+          </div>
           <button
             type="button"
             disabled={busy || !draft.trim()}
@@ -740,7 +889,7 @@ function CollabNotes({ chatId }: { chatId: string | null }) {
                   </span>
                 </div>
                 <div className="text-[13px] text-text-primary whitespace-pre-wrap break-words">
-                  {n.body}
+                  <MentionRenderer body={n.body} mentions={n.mentions} />
                 </div>
                 {canDelete && (
                   <button

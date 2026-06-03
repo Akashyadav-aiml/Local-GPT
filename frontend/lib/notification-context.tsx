@@ -67,12 +67,42 @@ type NotificationPayload = {
   incoming: boolean;
 };
 
+// Teammate @mention inside an Internal Note. A NEW, additive socket event
+// delivered only to the mentioned user's personal room (see collab-routes.js).
+// Entirely independent of the `new_notification` pipeline above.
+type NoteMentionPayload = {
+  sessionId?: string;
+  chatId: string;
+  noteId: number;
+  fromUserId: number;
+  fromUserName: string | null;
+  preview: string;
+  ts: number;
+};
+
+// Teammate @mention inside a sent WhatsApp message (composer picker). Sibling of
+// NoteMentionPayload — fired by the additive /collab/mention-notify route to the
+// mentioned user's room only. Independent of the send + new_notification paths.
+type ChatMentionPayload = {
+  sessionId?: string;
+  chatId: string;
+  messageId: string | null;
+  fromUserId: number;
+  fromUserName: string | null;
+  preview: string;
+  ts: number;
+};
+
 type Ctx = {
   settings: NotificationSettings | null;
   /** Live count summed across all chats (drives sidebar badge + tab title). */
   unreadTotal: number;
   /** Per-employee unread count per chat (drives the per-chat list badge). */
   unreadByChat: Map<string, number>;
+  /** Per-chat count of unseen teammate @mentions in Internal Notes. */
+  mentionUnreadByChat: Map<string, number>;
+  /** Clear the mention indicator for a chat (called when its notes are viewed). */
+  clearMentionUnread: (chatId: string) => void;
   /** Current desktop-notification permission state. */
   desktopPermission: DesktopPermission;
   /** Prompt for desktop permission. Call from a click handler. */
@@ -123,6 +153,13 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const [desktopPermission, setDesktopPermission] = useState<DesktopPermission>(
     notificationDesktop.permission
   );
+  // Per-chat count of unseen teammate @mentions in Internal Notes. Separate
+  // from the WhatsApp message unread above — driven only by the additive
+  // `note:mention` socket event.
+  const [mentionUnreadByChat, setMentionUnreadByChat] = useState<Map<string, number>>(
+    new Map()
+  );
+  const mentionUnreadRef = useRef<Map<string, number>>(new Map());
 
   // Refs — read inside socket handlers, never trigger re-subscription.
   const settingsRef = useRef<NotificationSettings | null>(null);
@@ -450,6 +487,116 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     });
   });
 
+  const clearMentionUnread = useCallback((chatId: string) => {
+    if (!chatId) return;
+    if ((mentionUnreadRef.current.get(chatId) || 0) !== 0) {
+      mentionUnreadRef.current.delete(chatId);
+      setMentionUnreadByChat(new Map(mentionUnreadRef.current));
+    }
+  }, []);
+
+  // ---- teammate @mention in an Internal Note (additive; separate channel) ----
+  // The backend emits this ONLY to the mentioned user's room, so every event
+  // received here is for the current user. Reuses the same do-not-disturb policy
+  // as the message chime (offline / mute / quiet hours / actively-reading) but
+  // is otherwise fully independent of the `new_notification` handler above.
+  useSocketEvent<NoteMentionPayload>("note:mention", (payload) => {
+    if (!payload || !user) return;
+    const s = settingsRef.current;
+    if (!s) return;
+
+    const reading = isReadingNow(activeChatRef.current, payload.chatId, visibleRef.current);
+    const muted = isMuted(s);
+    const quiet = inQuietHours(s.quietHoursStart, s.quietHoursEnd);
+    const offline = presenceStatusRef.current === "offline";
+
+    // In-app unread indicator — bump unless the user is already reading the
+    // chat. Independent of mute/quiet/offline so the badge stays truthful.
+    if (!reading) {
+      const cur = mentionUnreadRef.current.get(payload.chatId) || 0;
+      mentionUnreadRef.current.set(payload.chatId, cur + 1);
+      setMentionUnreadByChat(new Map(mentionUnreadRef.current));
+    }
+
+    const from = payload.fromUserName || "A teammate";
+
+    // Sound — same suppression policy as the message chime.
+    if (!(offline || !s.soundEnabled || muted || quiet || reading)) {
+      notificationSound.play();
+    }
+
+    // Desktop popup — same policy + permission + opt-in. Distinct tag so a
+    // mention card never collapses into a customer-message card.
+    const canPopup =
+      !offline &&
+      s.desktopEnabled &&
+      notificationDesktop.permission === "granted" &&
+      !muted &&
+      !quiet &&
+      !reading;
+    if (canPopup) {
+      notificationDesktop.show({
+        title: "You were mentioned",
+        body: `${from}: ${payload.preview || ""}`.trim(),
+        tag: `mention:${payload.chatId}`,
+        onClick: () => {
+          router.push(`/whatsapp?chat=${encodeURIComponent(payload.chatId)}`);
+        },
+      });
+    }
+    // eslint-disable-next-line no-console
+    console.info("[MENTION_NOTIFICATION]", {
+      chatId: payload.chatId,
+      noteId: payload.noteId,
+      suppressed: offline || muted || quiet || reading,
+    });
+  });
+
+  // ----- teammate @mention in a SENT message (composer picker) -----
+  // Same do-not-disturb policy as the message chime + note mention; fires only
+  // for the user the sender picked from the dropdown. No notes-unread pill —
+  // this channel is about the chat thread, so the alert + deep-link suffice.
+  useSocketEvent<ChatMentionPayload>("chat:mention", (payload) => {
+    if (!payload || !user) return;
+    const s = settingsRef.current;
+    if (!s) return;
+
+    const reading = isReadingNow(activeChatRef.current, payload.chatId, visibleRef.current);
+    const muted = isMuted(s);
+    const quiet = inQuietHours(s.quietHoursStart, s.quietHoursEnd);
+    const offline = presenceStatusRef.current === "offline";
+    const from = payload.fromUserName || "A teammate";
+
+    if (!(offline || !s.soundEnabled || muted || quiet || reading)) {
+      notificationSound.play();
+    }
+
+    const canPopup =
+      !offline &&
+      s.desktopEnabled &&
+      notificationDesktop.permission === "granted" &&
+      !muted &&
+      !quiet &&
+      !reading;
+    if (canPopup) {
+      notificationDesktop.show({
+        title: "You were mentioned",
+        body: `${from}: ${payload.preview || ""}`.trim(),
+        tag: `mention:${payload.chatId}`,
+        onClick: () => {
+          router.push(`/whatsapp?chat=${encodeURIComponent(payload.chatId)}`);
+        },
+      });
+    }
+    // eslint-disable-next-line no-console
+    console.info("[MENTION_NOTIFICATION]", {
+      channel: "chat",
+      chatId: payload.chatId,
+      messageId: payload.messageId,
+      suppressed: offline || muted || quiet || reading,
+    });
+  });
+
   const setActiveChatId = useCallback(
     (id: string | null) => {
       activeChatRef.current = id;
@@ -500,6 +647,8 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       settings,
       unreadTotal,
       unreadByChat,
+      mentionUnreadByChat,
+      clearMentionUnread,
       desktopPermission,
       requestDesktopPermission,
       setActiveChatId,
@@ -510,6 +659,8 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       settings,
       unreadTotal,
       unreadByChat,
+      mentionUnreadByChat,
+      clearMentionUnread,
       desktopPermission,
       requestDesktopPermission,
       setActiveChatId,
