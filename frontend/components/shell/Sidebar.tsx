@@ -15,6 +15,7 @@ import {
   Building2,
   ShieldCheck,
   Bell,
+  CircleDot,
   PanelLeftClose,
   PanelLeftOpen,
   BarChart3,
@@ -35,10 +36,11 @@ type NavItem = {
 // The routes, pages, APIs, DB tables, and permissions are all left intact and
 // still reachable by URL; this is a navigation-visibility change only.
 const MENU: NavItem[] = [
-  { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
-  { href: "/admin/agent-performance", label: "Agent Performance", icon: BarChart3, adminOnly: true },
   { href: "/employees", label: "Employees", icon: Users },
   { href: "/settings/notifications", label: "Notifications", icon: Bell },
+  { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
+  { href: "/admin/agent-performance", label: "Agent Performance", icon: BarChart3, adminOnly: true },
+  { href: "/issues", label: "Issues", icon: CircleDot },
 ];
 const NAV: NavItem[] = [];
 const ADMIN_NAV: NavItem[] = [];
@@ -90,8 +92,8 @@ export function Sidebar({
       <Link
         href="/whatsapp"
         onClick={onMobileClose}
-        title={collapsed ? "WhatsApp" : undefined}
-        aria-label="WhatsApp"
+        title={collapsed ? "4XBO Chat" : undefined}
+        aria-label="4XBO Chat"
         className={clsx(
           "group w-full flex items-center gap-3 px-3 py-2 rounded-lg transition-colors text-sm font-medium",
           waActive
@@ -115,7 +117,7 @@ export function Sidebar({
             </span>
           )}
         </span>
-        {!collapsed && <span className="truncate">WhatsApp</span>}
+        {!collapsed && <span className="truncate">4XBO Chat</span>}
         {!collapsed && unreadTotal > 0 && (
           <span className="ml-auto min-w-[20px] h-5 px-1.5 rounded-full bg-status-online text-bg-base text-[11px] font-bold inline-flex items-center justify-center shrink-0">
             {unreadLabel}

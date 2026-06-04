@@ -1,1 +1,1 @@
-export { FormSkeleton as default } from "@/components/ui/PageSkeletons";
+export { default } from "@/components/ui/RouteLoader";

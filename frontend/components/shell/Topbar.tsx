@@ -25,7 +25,7 @@ import PresenceIndicator from "@/components/PresenceIndicator";
 
 const TITLES: Array<{ test: (p: string) => boolean; label: string }> = [
   { test: (p) => p === "/", label: "Dashboard" },
-  { test: (p) => p === "/whatsapp" || p.startsWith("/whatsapp/"), label: "WhatsApp" },
+  { test: (p) => p === "/whatsapp" || p.startsWith("/whatsapp/"), label: "4XBO Chat" },
   { test: (p) => p.startsWith("/employees/new"), label: "New employee" },
   { test: (p) => /^\/employees\/\d+/.test(p), label: "Employee" },
   { test: (p) => p === "/employees", label: "Employees" },

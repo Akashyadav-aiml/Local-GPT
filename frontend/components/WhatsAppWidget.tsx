@@ -594,24 +594,37 @@ function InboxHeader({
   // phone + send-permission flag.
 
   return (
-    <div className="bg-wa-header border-b border-wa-divider px-3 py-2 flex items-center gap-2">
-      <div className="w-8 h-8 rounded-full bg-wa-out text-wa-text flex items-center justify-center text-[11px] font-semibold">
+    <div className="bg-wa-header border-b border-wa-divider px-3 py-2.5 flex items-center gap-2.5">
+      <div className="w-8 h-8 rounded-full bg-wa-out text-wa-text flex items-center justify-center shrink-0">
         <Wifi size={14} />
       </div>
-      <div className="flex-1 min-w-0">
-        {/* Primary line: the connected device's WhatsApp profile name.
-            Falls back to the user-customizable `label` (e.g. "Company
-            WhatsApp") when the profile name hasn't landed yet — e.g.
-            old paired sessions that pre-date the device_name capture. */}
-        <div className="text-[13px] font-medium text-wa-text truncate">
-          {company.deviceName || company.label || "Company WhatsApp"}
+      <div className="flex-1 min-w-0 leading-tight">
+        {/* Static brand name. Connection state + number are bound to the live
+            company-session state (useCompanySession) and update automatically
+            whenever the connected account changes — no hardcoded values. */}
+        <div className="text-[13px] font-semibold text-wa-text truncate">4XBO Support</div>
+        <div className="flex items-center gap-1.5 text-[11px] mt-0.5">
+          <span
+            className={`inline-block w-1.5 h-1.5 rounded-full shrink-0 ${
+              company.connected ? "bg-status-online" : "bg-status-offline"
+            }`}
+            aria-hidden
+          />
+          <span className={company.connected ? "text-status-online" : "text-status-offline"}>
+            {company.connected ? "Connected" : "Disconnected"}
+          </span>
         </div>
-        <div className="text-[11px] text-wa-text-muted truncate">
-          {company.phoneNumber
-            ? `+${String(company.phoneNumber).split(":")[0]}`
-            : "connected"}
-          {" · "}
-          {company.canSend ? "you can send" : "view-only"}
+        <div className="text-[11px] text-wa-text-muted truncate mt-0.5">
+          {company.phoneNumber ? (
+            <>
+              Connected number:{" "}
+              <span className="text-wa-text font-medium">
+                +{String(company.phoneNumber).split(":")[0]}
+              </span>
+            </>
+          ) : (
+            "No number connected"
+          )}
         </div>
       </div>
       {/*
@@ -688,7 +701,7 @@ function EmptyChatState() {
       <div className="w-32 h-32 rounded-full bg-wa-header flex items-center justify-center mb-6">
         <MessageSquare size={56} className="text-wa-text-muted" strokeWidth={1.2} />
       </div>
-      <h2 className="text-2xl font-semibold text-wa-text tracking-tight mb-2">WhatsApp Web</h2>
+      <h2 className="text-2xl font-semibold text-wa-text tracking-tight mb-2">4XBO Chat</h2>
       <p className="text-[14px] text-wa-text-muted max-w-md leading-relaxed">
         Select a chat from the list to start messaging. Send images and
         documents to your customers in realtime.

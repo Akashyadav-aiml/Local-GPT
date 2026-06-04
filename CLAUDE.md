@@ -59,6 +59,8 @@ Android (Capacitor) — see `ANDROID_CAPACITOR.md` for the full build/sign/relea
 npm --prefix frontend run cap:sync    # cap sync android — copy web assets + native plugins into android/
 npm --prefix frontend run cap:open    # open the android/ project in Android Studio
 npm --prefix frontend run cap:icons   # regenerate launcher icons from the brand asset
+npm --prefix frontend run android:apk:debug     # cd android && gradlew.bat assembleDebug
+npm --prefix frontend run android:apk:release   # cd android && gradlew.bat assembleRelease
 ```
 
 Uploads sweep (cron-friendly, no Baileys/Express):
@@ -74,7 +76,7 @@ Full backup snapshot (DB + AUTH_DIR + MEDIA_DIR + DLQ_DIR → tar.gz, retention 
 ENV_FILE=/srv/4xbo/backend/.env scripts/backup.sh   # see docs/backup-restore.md, docs/deploy.md
 ```
 
-No test framework. No backend lint. Frontend lints via `next lint`. No migration tool — every schema auto-creates on boot via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS`.
+No test framework. No backend lint. The frontend has a `next lint` script, but in practice it prompts/hangs (ESLint config setup) — to typecheck the frontend, run `npm --prefix frontend exec tsc -- --noEmit` instead. No migration tool — every schema auto-creates on boot via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS`.
 
 Dev DB bootstrap (UTF8 mandatory — see `safeText` note below):
 
@@ -178,6 +180,11 @@ In `sessionManager.js`. Checks every `WA_WATCHDOG_INTERVAL_MS` (default 30s). If
 - Boot gate: `validatePushBootEnv()` exits 1 in prod when any of `VAPID_PUBLIC` / `VAPID_PRIVATE` / `VAPID_SUBJECT` are missing.
 - Frontend: `frontend/lib/push.ts` (registers `/sw.js`, subscribes after user gesture, detects iOS standalone-PWA requirement) + `frontend/public/sw.js` (service worker — handles `push` event → `showNotification`, focuses or opens the chat on click) + `frontend/public/manifest.webmanifest` + `frontend/public/icons/*`. Permission prompt is **only** fired from the Mobile Push settings panel — never automatically.
 - Verification: `pwsh scripts\verify-push.ps1` walks the subscribe → send → receive path locally.
+- Stale-subscription cleanup: `scripts/purge-stale-push.sql` removes web-push rows orphaned by the domain migration (`*.nip.io` → `chat.4xbo.com`). The origin is never stored (only the push-service `endpoint`), so the discriminator is **time** — `created_at < cutover`. DELETE-only, touches **only** `push_subscriptions` (never `device_push_tokens`), idempotent, dry-run by default (deletes require `-v confirm=yes`). Mode A = before-cutover, Mode B = all (force re-register). Run against prod with `psql "$DATABASE_URL" -f`.
+
+### Clickable URLs in chat (`frontend/lib/linkify.tsx`)
+
+Turns URL substrings inside already-rendered plain message text into safe external links. Called from `ChatPanel`'s `MessageBodyText` on the **non-mention text segments only**, so mentions, alignment, reactions, replies, and edited-message rendering are untouched. Two security layers: (1) the regex matches `http(s)://` / bare `www.` only — every other scheme (`javascript:`, `data:`, …) is structurally unmatchable; (2) `safeHref` re-parses with the `URL` constructor and hard-fails anything not http/https. Web → `<a target="_blank" rel="noopener noreferrer">`. Native (Capacitor Android) → the tap is routed to the device browser via Capacitor's `onCreateWindow` (Android Intent), so the chat WebView never navigates away. No native plugin and **no APK rebuild** — the existing APK picks this up from `server.url`.
 
 ### Native Android push (FCM)
 
@@ -195,6 +202,7 @@ In `sessionManager.js`. Checks every `WA_WATCHDOG_INTERVAL_MS` (default 30s). If
 
 - Native-only client glue lives in `frontend/lib/native/`: `capacitor.ts` (`isNativeApp()` guard), `back-button.tsx` (hardware-back interceptor registry — chat view is React state not a route, so a plain `history.back()` isn't enough: Chat → Inbox → Exit), `push-native.ts` (FCM, above). Everything is `isNativeApp()`-gated so the same bundle runs unchanged in a plain browser.
 - The APK loads code from `server.url`, so client changes (e.g. the back-button hook) reach the app only **after** the frontend is deployed to the VPS. A native-config change (e.g. adding `google-services.json`) is the only thing that needs an APK rebuild + `cap:sync`.
+- **Composer Enter divergence:** in `ChatPanel`'s textarea `onKeyDown`, an `isNativeApp()` gate makes Enter insert a newline (send is Send-button-only) on native Android, while web/PWA keeps Enter-to-send / Shift+Enter-for-newline. Same single bundle, branched on the platform guard — don't unify them.
 
 ### Realtime presence bridge
 
@@ -202,7 +210,9 @@ In `sessionManager.js`. Checks every `WA_WATCHDOG_INTERVAL_MS` (default 30s). If
 
 ### Notification preferences
 
-`/api/notification-settings` (`src/notifications/routes.js`) — per-user prefs (sound on/off, desktop on/off, volume, mute-until, quiet hours start/end) persisted in `notification_settings`. Backend trigger is `maybeEmitNotification` (`src/notifications/service.js`): `shouldNotify` passes only for `source=live, type=notify, !fromMe`, and it's called from `_persistInBackground` (NOT `_persistIncomingMessage`) gated on the row being newly `inserted`, so the chime fires exactly once per genuinely-new message — history sync / reconnect replay / DLQ replay never alert. The **frontend** `NotificationProvider` (`frontend/lib/notification-context.tsx` + `notification-sound.ts`) is the only place that consults user prefs to decide whether to play the sound / show the desktop popup. AuthGate wraps the tree with `NotificationProvider` after login.
+`/api/notification-settings` (`src/notifications/routes.js`) — per-user prefs (sound on/off, desktop on/off, volume, mute-until, quiet hours start/end) persisted in `notification_settings`. Backend trigger is `maybeEmitNotification` (`src/notifications/service.js`): `shouldNotify` passes only for `source=live, type=notify, !fromMe`, and it's called from `_persistInBackground` (NOT `_persistIncomingMessage`) gated on the row being newly `inserted`, so the chime fires exactly once per genuinely-new message — history sync / reconnect replay / DLQ replay never alert. The **frontend** `NotificationProvider` (`frontend/lib/notification-context.tsx` + `notification-sound.ts`) consults user prefs to decide whether to play the sound / show the desktop popup. AuthGate wraps the tree with `NotificationProvider` after login.
+
+**Manual Online/Offline gate (commit `feeca1e`).** The employee's manual Online/Offline toggle is the single source of truth for OS-push delivery. Inside `service.js`, both `fanOutWebPush` and `fanOutFcm` call `presence/db.js → canReceiveNotifications(userId)` per recipient and **skip** that user when it returns false. `canReceiveNotifications` reads `getManualStatus` — the latest `user_presence_log` row with `source LIKE '%manual%'` — and blocks **only** on an explicit `offline` toggle; never-toggled (`null`) and `online`/`away` stay eligible (no regression for teams that never touch the button). It is deliberately independent of socket connect/disconnect, app open/close, and idle churn — a reconnect cannot re-enable a user who manually went offline. The socket `new_notification` emit itself is **unchanged** (still always fires); the frontend `NotificationProvider` seeds its in-app sound/popup gate from `getMyPresence().manual_status` and reacts only to `presence:update` events tagged `source:'manual'`. Debug log lines: `[Notifications] Blocked because user offline` / `[Notifications] Allowed for user` (with `channel`).
 
 ### System health surface
 
@@ -270,8 +280,8 @@ Middleware in `src/middleware/`. Login lockout in `src/auth/lockout.js`. Audit l
 - **Send rate cap:** `rateLimit({ capacity: SEND_RATE_CAPACITY, refillPerSec: SEND_RATE_REFILL_PER_SEC, scope: "send" })` protects the paired number from auto-ban. Maintenance routes have a stricter per-user cap (1 burst, 1 token / 120s) for the same reason.
 - **Inbox filter:** drop `@lid` and `@bot` JIDs at every ingest point (`chats.upsert`, `messaging-history.set`, `_normalize`, `_applySavedContacts`). LID → name mappings still land in `contacts` for in-group display.
 - **Locks are advisory:** never block a send because the lock is held by another user. Record the override in `agent_activity` and proceed.
-- **Notifications:** backend always emits `new_notification`; the frontend `NotificationProvider` is the only place that consults user prefs. Don't add server-side gating — it breaks the "all my devices chime consistently" UX.
-- **Web Push gate lives once:** the only divergence between socket alert and push is **active-chat suppression** in `presence-bridge.isUserActivelyViewing`. Don't re-implement mute / quiet-hours / `!fromMe` in `push.js` — they're already enforced upstream in `shouldNotify`.
+- **Notifications:** backend always emits `new_notification` (the in-app socket alert) regardless of prefs; the frontend `NotificationProvider` consults user prefs for the in-app sound/popup. Don't add server-side gating to the **socket emit** — it breaks the "all my devices chime consistently" UX. The **OS-push channels are different**: `fanOutWebPush` / `fanOutFcm` gate on the manual Online/Offline toggle via `canReceiveNotifications` (see Notification preferences). That gate is intentional and lives in `service.js` only — don't duplicate it into `push.js` / `fcm.js`, and don't extend it to the socket path.
+- **Web Push gate lives once:** mute / quiet-hours / `!fromMe` are enforced upstream in `shouldNotify` — don't re-implement them in `push.js`. Push diverges from the socket alert in exactly two intentional places, both in `service.js`'s fan-out: **active-chat suppression** (`presence-bridge.isUserActivelyViewing`) and the **manual Online/Offline gate** (`canReceiveNotifications`). Both apply identically to Web Push and FCM; neither applies to the socket emit.
 - **Claim vs lock:** the support-CRM `claim` is persistent ownership; the collab `lock` is transient (90s TTL, refreshed by typing/viewing). They live in different tables and serve different purposes — don't conflate. A user can hold a claim on a chat another agent is currently typing in.
 - **Presence-bridge for service modules:** background modules that need `io` / `userSockets` import from `src/realtime/presence-bridge.js`, not `server.js`. Adding a `require("../../server")` from a service creates a circular import that crashes boot.
 - **Tag colors are CHECK-constrained:** the set is `gray|red|orange|yellow|green|blue|purple|pink` (in `support-routes.js`). Extending it means updating the constant **and** the DB CHECK constraint, or the bulk-tag insert will throw.

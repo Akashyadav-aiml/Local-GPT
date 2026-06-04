@@ -64,6 +64,8 @@ import { initWaEventsSchema } from "./src/whatsapp/events.js";
 import { sessionManager } from "./src/whatsapp/sessionManager.js";
 import { initNotificationSchema } from "./src/notifications/db.js";
 import notificationRouter from "./src/notifications/routes.js";
+import { initIssuesSchema } from "./src/issues/db.js";
+import issuesRouter from "./src/issues/routes.js";
 import pushRouter from "./src/notifications/push-routes.js";
 import { initPushSchema, validatePushBootEnv } from "./src/notifications/push.js";
 import { initFcmSchema, initFcm, validateFcmBootEnv } from "./src/notifications/fcm.js";
@@ -318,6 +320,12 @@ app.use("/api/notification-settings", notificationRouter);
 // runs inside maybeEmitNotification (notifications/service.js) so the
 // trigger rules and gating stay aligned with the in-app sound/popup path.
 app.use("/api/push", pushRouter);
+
+// Issues — internal shared issue board for the support team. Self-contained:
+// own tables only, reads auth_users + hr_employees to label authors, never
+// touches WhatsApp / notification / presence code. Everyone reads + creates +
+// comments; only admins change status / mark solved.
+app.use("/api/issues", issuesRouter);
 
 // Convenience: the user's "active" session is whichever one they choose in
 // the UI — the server doesn't pick one for them. The client sends sessionId
@@ -1052,6 +1060,8 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     logger.info("boot_wa_events_schema_ready");
     await initNotificationSchema();
     logger.info("boot_notification_schema_ready");
+    await initIssuesSchema();
+    logger.info("boot_issues_schema_ready");
     await initPushSchema();
     logger.info("boot_push_schema_ready");
     validatePushBootEnv();

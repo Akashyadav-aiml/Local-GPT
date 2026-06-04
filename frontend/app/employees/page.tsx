@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/AuthGate";
 import { getJSON, postJSON } from "@/lib/api";
 import type { Employee, EmployeePage, Department } from "@/lib/types";
@@ -14,7 +15,6 @@ import {
 import { getSocket } from "@/lib/socket";
 import { SkeletonRow } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
-import EmployeeDetailsDrawer from "@/components/EmployeeDetailsDrawer";
 
 const STATUS_LABEL: Record<string, string> = {
   active: "Active",
@@ -61,9 +61,10 @@ export default function EmployeesPage() {
   const [deletingId, setDeletingId] = useState<number | null>(null);
   // Employee pending removal — drives the "Remove Employee" confirmation modal.
   const [confirmEmp, setConfirmEmp] = useState<Employee | null>(null);
-  // Employee shown in the read-only details drawer (admin tap). Presentation
-  // only — uses the row data already loaded, no fetch/mutation.
-  const [detailsEmp, setDetailsEmp] = useState<Employee | null>(null);
+  const router = useRouter();
+  // Tapping an employee opens the dedicated details page (replaces the old
+  // right-side drawer).
+  const openEmployee = (e: Employee) => router.push(`/employees/${e.id}`);
 
   async function reload() {
     setErr(null);
@@ -295,7 +296,7 @@ export default function EmployeesPage() {
                 presence={presence.get(e.user_id) || null}
                 showPresence
                 isAdmin={isAdmin}
-                onOpen={isAdmin ? setDetailsEmp : undefined}
+                onOpen={isAdmin ? openEmployee : undefined}
                 onDelete={isAdmin ? handleDelete : undefined}
                 deleting={deletingId === e.id}
               />
@@ -324,7 +325,7 @@ export default function EmployeesPage() {
             e={e}
             presence={presence.get(e.user_id) || null}
             isAdmin={isAdmin}
-            onOpen={isAdmin ? setDetailsEmp : undefined}
+            onOpen={isAdmin ? openEmployee : undefined}
             onDelete={isAdmin ? handleDelete : undefined}
             deleting={deletingId === e.id}
           />
@@ -394,10 +395,6 @@ export default function EmployeesPage() {
           </div>
         </div>
       )}
-
-      {/* Read-only employee details — opens when an admin taps a row/card.
-          Presentation only; closes via scrim, X, or Esc. */}
-      <EmployeeDetailsDrawer employee={detailsEmp} onClose={() => setDetailsEmp(null)} />
 
       {data && (
         <div className="flex items-center justify-between mt-4 text-sm text-text-tertiary">
