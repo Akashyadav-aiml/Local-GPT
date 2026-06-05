@@ -1,8 +1,8 @@
 # 4XBO Portal
 
-Internal operations portal with a **shared company WhatsApp inbox** (Baileys), employee directory, RBAC, audit log, real-time presence, and admin activity tracking.
+Internal operations portal with a **shared company WhatsApp inbox** (Baileys), employee directory, RBAC, audit log, real-time presence, admin activity tracking, and multi-agent collaboration (chat locks + internal notes). Includes a support-CRM layer (claim / status / tags / mute), canned replies, customer profiles, agent SLA reporting, Web Push + native Android (FCM) notifications, and an installable Android app (Capacitor).
 
-> Detailed product spec, governance, and feature inventory live in [`project.md`](./project.md). Full system architecture (backend boot, WhatsApp engine, persistence pipeline, data schema, realtime, frontend, deployment) lives in [`ARCHITECTURE.md`](./ARCHITECTURE.md). Production deployment config is intentionally not included in this repo yet. This README is the quick-start.
+> Quickest orientation for AI tooling and new contributors is [`CLAUDE.md`](./CLAUDE.md) — it carries the load-bearing architecture, conventions, and gotchas. Detailed product spec and feature inventory live in [`project.md`](./project.md); full system architecture (backend boot, WhatsApp engine, persistence pipeline, data schema, realtime, frontend, deployment) in [`ARCHITECTURE.md`](./ARCHITECTURE.md). Deployment + recovery runbooks are in [`docs/deploy.md`](./docs/deploy.md) and [`docs/backup-restore.md`](./docs/backup-restore.md); native Android in [`ANDROID_CAPACITOR.md`](./ANDROID_CAPACITOR.md) and FCM in [`FCM_PUSH.md`](./FCM_PUSH.md). This README is the quick-start.
 
 ---
 
@@ -10,9 +10,10 @@ Internal operations portal with a **shared company WhatsApp inbox** (Baileys), e
 
 | Layer | Tech |
 |---|---|
-| Frontend | Next.js 14 (App Router), React 18, TypeScript, Tailwind |
-| Backend | Node 20+, Express 4, Socket.IO, Baileys 6.7 (`@whiskeysockets/baileys`) |
+| Frontend | Next.js 14 (App Router), React 18, TypeScript, Tailwind; Capacitor 7 (Android) |
+| Backend | Node 20 (`>=20 <25`), Express 4, Socket.IO, Baileys 7 (`@whiskeysockets/baileys@^7.0.0-rc13`) |
 | Database | PostgreSQL 14+ (UTF8 recommended — see notes below) |
+| Push | Web Push (VAPID) + Firebase Cloud Messaging (native Android) |
 | Realtime | Socket.IO rooms (`user:*`, `role:admin`, `wa:<sessionId>`) |
 | Auth | bcrypt + server-side pepper, httpOnly cookies, CSRF double-submit |
 
@@ -165,6 +166,8 @@ GET    /api/wa/company/sync/logs             recent sync runs
 GET    /api/wa/company/media/:chatId/:msgId  lazy media fetch
 ```
 
+Additional WhatsApp surfaces (see `CLAUDE.md` / `ARCHITECTURE.md` for the full map): `/api/wa/company/collab` (locks, internal notes, agent activity), `/api/wa/company/support` (claim / status / tags / mute / bulk), `/api/wa/company/canned` (canned replies), `/api/wa/company/profiles` (customer profiles), `/api/wa/company/export` (CSV transcript), `/api/admin/agent-performance` (SLA dashboard), `/api/whatsapp/{resync,recover}` (non-admin self-service repair), and `/api/push` + `/api/push/fcm/*` (Web Push + native Android notifications).
+
 ### Employees / departments
 ```
 GET    /api/employees           list
@@ -232,15 +235,17 @@ The frontend's `RealtimeProvider` + `CompanySessionProvider` own the socket life
 
 ## Production
 
-Deployment config (Render / Vercel / CI workflows) is intentionally absent from this branch. To bring it back, add `render.yaml` + a `DEPLOY.md` walk-through and re-enable any deploy automation.
+Runs under PM2 (`pm2 start ecosystem.config.cjs` — single-instance fork, autorestart, graceful SIGTERM). Deploy + recovery runbooks live in [`docs/deploy.md`](./docs/deploy.md) and [`docs/backup-restore.md`](./docs/backup-restore.md); the one-page operator playbook is [`docs/runbook.md`](./docs/runbook.md). The legacy `render.yaml` / `DEPLOY.md` are not present in this repo.
 
-Boot validation in `backend/src/auth/config.js` still refuses to start when `NODE_ENV=production` and any of `AUTH_PEPPER`, `DATABASE_URL`, or `FRONTEND_ORIGIN` is missing — or when `SKIP_DB=1` is set (auth requires Postgres). Same-origin proxy via `frontend/next.config.js` rewrites is wired and works in dev too.
+Boot validation in `backend/src/auth/config.js` refuses to start when `NODE_ENV=production` and any of `AUTH_PEPPER`, `DATABASE_URL`, or `FRONTEND_ORIGIN` is missing — or when `SKIP_DB=1` is set (auth requires Postgres). `validatePushBootEnv()` additionally exits in prod if the `VAPID_*` keys are absent (FCM is a non-fatal no-op when its Firebase creds are missing). Same-origin proxy via `frontend/next.config.js` rewrites is wired and works in dev too.
+
+> **Cookie gotcha:** prod cookies default to `SameSite=None; Secure` and require HTTPS. On a plain-HTTP same-origin host, set `COOKIE_SAMESITE=Lax` + `COOKIE_SECURE=false` (keeping `NODE_ENV=production`) or browsers silently drop the session cookie, producing a `/login?next=…` redirect loop. See `CLAUDE.md` → Gotchas.
 
 ---
 
 ## Governance
 
-`.specify/memory/constitution.md` is binding (v1.1.0). Any change touching auth, RBAC, audit, secrets, or design tokens requires amending the constitution. Design tokens live in `design-system/whatsapp-operations-portal/MASTER.md` and are mirrored in `frontend/app/globals.css` + `frontend/tailwind.config.js` — no hardcoded hex in components.
+The governance rules from `.specify/memory/constitution.md` (v1.1.0) still apply to any change touching auth, RBAC, audit, secrets, or design tokens — but the `.specify/` tree is **absent from this repo and not recoverable from git history**; re-supply the file to amend its rules. Design tokens live in `design-system/whatsapp-operations-portal/MASTER.md` and are mirrored in `frontend/app/globals.css` + `frontend/tailwind.config.js` — no hardcoded hex in components.
 
 ---
 
