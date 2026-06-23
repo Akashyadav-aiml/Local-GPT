@@ -70,7 +70,14 @@ export function reconcileMentions(
   for (const m of tracked) {
     if (seen.has(m.userId)) continue;
     if (text.includes(`@${m.displayName}`)) {
-      out.push({ userId: m.userId, displayName: m.displayName });
+      // Preserve `jid` through reconciliation. WhatsApp participant mentions
+      // carry the participant JID (set in ChatPanel.selectMention); the send
+      // path filters on `m.jid` to build the outbound `mentions:[{jid,name}]`
+      // payload, so dropping it here made every WhatsApp mention lose its JID
+      // (composer text shipped un-rewritten, e.g. "@+161843595186221"). Internal
+      // Notes mentions have no jid, so this stays `undefined` for them — their
+      // userId-keyed flow is unaffected.
+      out.push({ userId: m.userId, displayName: m.displayName, jid: m.jid });
       seen.add(m.userId);
     }
   }

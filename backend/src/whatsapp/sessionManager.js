@@ -119,12 +119,23 @@ const isLidJid = (jid) => typeof jid === "string" && jid.endsWith("@lid");
 
 // Newer Baileys/WhatsApp deliver many 1-on-1 messages with `key.remoteJid`
 // ending in `@lid` (anonymized linked-identifier). The real phone-number JID
-// is exposed on `key.senderPn`. Without remapping, every such inbound message
-// is silently dropped by isIngestibleChatJid — the symptom is "phone shows
-// the message, portal does not."
+// is exposed on the key's "alternate" address. Without remapping, every such
+// inbound message is silently dropped by isIngestibleChatJid — the symptom is
+// "phone shows the message, portal does not."
+//
+// Field names differ by Baileys version. Baileys 7.0.0-rc13 sets the PN on
+// `key.remoteJidAlt` (1-on-1) / `key.participantAlt` (group participant) — see
+// node_modules/@whiskeysockets/baileys/lib/Utils/decode-wa-message.js. Older
+// builds used `key.senderPn` / `key.participantPn`. Accept all four (newest
+// first) so the same code resolves the PN regardless of which Baileys is
+// installed; the `@s.whatsapp.net` guard rejects anything that isn't a real PN.
 const jidToPnFromKey = (key) => {
   if (!key) return null;
-  const pn = key.senderPn || key.participantPn;
+  const pn =
+    key.remoteJidAlt ||
+    key.participantAlt ||
+    key.senderPn ||
+    key.participantPn;
   return typeof pn === "string" && pn.endsWith("@s.whatsapp.net") ? pn : null;
 };
 
@@ -224,6 +235,27 @@ function extractProtocolEdit(rawMessage) {
     Number(rawMessage?.messageTimestamp) * 1000 ||
     Date.now();
   return { targetId, text: text || "", editedAt };
+}
+
+// Detects a delete-for-everyone (REVOKE) protocolMessage and returns the id of
+// the revoked message. Mirrors extractProtocolEdit's unwrap chain so a revoke
+// wrapped in deviceSent / ephemeral / secretEncrypted envelopes is still caught.
+// WhatsApp delivers a delete as a fresh WAMessage whose protocolMessage.type ===
+// "REVOKE" and whose protocolMessage.key.id points at the original message.
+function extractProtocolRevoke(rawMessage) {
+  const flattened = unwrapMessage(rawMessage?.message);
+  const proto =
+    flattened?.protocolMessage || rawMessage?.message?.protocolMessage || null;
+  if (!proto) return null;
+  // Baileys decodes the enum to the string "REVOKE" (numeric 0 on older builds).
+  if (proto.type !== "REVOKE" && proto.type !== 0) return null;
+  const targetId = proto.key?.id;
+  if (!targetId) return null;
+  const revokedAt =
+    (proto.timestampMs ? Number(proto.timestampMs) : 0) ||
+    Number(rawMessage?.messageTimestamp) * 1000 ||
+    Date.now();
+  return { targetId, revokedAt };
 }
 function unwrapMessage(message, depth = 0) {
   if (!message || depth > 4) return message;
@@ -2164,6 +2196,48 @@ class WhatsAppSession {
       return null;
     }
 
+    // ----- Revoke interception (delete-for-everyone) -----
+    // A user (either party) deleting a message on WhatsApp arrives as a fresh
+    // WAMessage carrying a protocolMessage type=REVOKE that points at the
+    // original id. We do NOT remove the row — we stamp deleted_for_everyone_at
+    // so the bubble keeps showing the original content with a "deleted" tag,
+    // then emit `message-update`. The revoke envelope has no user content and is
+    // skipped by _normalize anyway, so we return early. Match by (session_id,id)
+    // because the revoke's remoteJid form can differ from the stored chat_id
+    // (LID vs PN); RETURNING gives the row's real chat_id for the emit.
+    const revokePayload = extractProtocolRevoke(rawMessage);
+    if (revokePayload) {
+      try {
+        const chatId = await this._resolveChatIdForUpdate(rawMessage.key);
+        const { rows } = await pool.query(
+          `UPDATE messages
+              SET deleted_for_everyone_at = $2
+            WHERE session_id = $1 AND id = $3
+              AND deleted_for_everyone_at IS NULL
+            RETURNING chat_id`,
+          [this.id, revokePayload.revokedAt, revokePayload.targetId]
+        );
+        if (rows.length) {
+          const actualChatId = rows[0].chat_id || chatId;
+          this.emit("message-update", {
+            id: revokePayload.targetId,
+            chatId: actualChatId,
+            deletedForEveryoneAt: revokePayload.revokedAt,
+          });
+          this.log.info(
+            { id: revokePayload.targetId, chatId: actualChatId },
+            "wa_message_revoked"
+          );
+        }
+      } catch (e) {
+        this.log.warn(
+          { err: e?.message, targetId: revokePayload.targetId },
+          "wa_message_revoke_apply_failed"
+        );
+      }
+      return null;
+    }
+
     const reactPayload = unwrapReaction(rawMessage);
     if (reactPayload) {
       // For self-reactions (fromMe=true echoes of our own outbound react)
@@ -2860,6 +2934,7 @@ class WhatsAppSession {
       //      survives reboot via the warmer, disambiguates LIDs that map to
       //      different PNs across groups)
       const pPn =
+        m.key.participantAlt ||
         m.key.participantPn ||
         m.key.senderPn ||
         this.lidToPn.get(sender) ||

@@ -1981,91 +1981,11 @@ function Bubble({
     return window.matchMedia("(hover: none)").matches;
   }, []);
 
-  // Phase 3C — deleted-for-everyone placeholder. Replace the message BODY
-  // only; keep the original sender attribution (incoming-group header for
-  // !me/group rows, portalSenderLabel for outgoing portal rows) and the
-  // original bubble side+color so a deleted bubble can't visually inherit
-  // another sender's identity. Sender state (senderRole/Id/Name, sender
-  // JID, pushName, senderIsSaved) is preserved across the message-update
-  // merge in useMessages — this branch just renders what's already on `m`.
-  if (m.deletedForEveryoneAt) {
-    const deletedIncomingLabel = !me && isGroup
-      ? senderDisplayLabel(m.sender, m.senderName, m.pushName)
-      : null;
-    const deletedResolvedName = (m.senderName || "").trim();
-    const deletedSavedSender =
-      !!deletedIncomingLabel &&
-      !deletedIncomingLabel.system &&
-      !!deletedResolvedName &&
-      !!m.senderIsSaved;
-    const deletedPortalLabel = me ? portalSenderLabel(m) : null;
-    return (
-      <div className={clsx("flex", me ? "justify-end" : "justify-start")}>
-        <div
-          className={clsx(
-            "max-w-[85%] md:max-w-[65%] px-2.5 py-1.5",
-            me ? "bg-wa-out text-wa-text" : "bg-wa-in text-wa-text",
-            grouped
-              ? "rounded-bubble"
-              : me
-                ? "rounded-bubble rounded-tr-sm bubble-tail-r"
-                : "rounded-bubble rounded-tl-sm bubble-tail-l"
-          )}
-        >
-          {deletedIncomingLabel &&
-            (deletedSavedSender || deletedIncomingLabel.phone || deletedIncomingLabel.name) && (
-              <div className="mb-0.5 flex items-baseline gap-1.5 text-[13px] leading-tight">
-                {deletedSavedSender ? (
-                  <span className="font-semibold text-wa-out-tick">
-                    {deletedResolvedName}
-                  </span>
-                ) : (
-                  <>
-                    {deletedIncomingLabel.phone && (
-                      <span className="font-semibold text-wa-out-tick">
-                        {deletedIncomingLabel.phone}
-                      </span>
-                    )}
-                    {deletedIncomingLabel.name && (
-                      <span
-                        className={clsx(
-                          "text-wa-text-muted",
-                          deletedIncomingLabel.system && "italic",
-                        )}
-                      >
-                        {deletedIncomingLabel.system ? "Unknown" : `~${deletedIncomingLabel.name}`}
-                      </span>
-                    )}
-                  </>
-                )}
-              </div>
-            )}
-          {deletedPortalLabel && (
-            <div className="text-[12px] font-semibold text-wa-out-tick mb-0.5">
-              {deletedPortalLabel}
-            </div>
-          )}
-          <div className="text-[13px] italic text-wa-text-muted flex items-center gap-2 flex-wrap">
-            <span>
-              <Ban size={12} className="inline mr-1 -mt-0.5" />
-              This message was deleted
-            </span>
-            {onUndoDelete && (me || isAdmin) && (
-              <button
-                type="button"
-                onClick={onUndoDelete}
-                className="not-italic text-[12px] font-medium text-wa-link hover:underline px-1 py-0.5 rounded"
-                title="Restore this message locally (recipient phone stays deleted)"
-                aria-label="undo delete"
-              >
-                Undo
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    );
-  }
+  // Deleted-for-everyone: do NOT hide the message. Keep it fully visible
+  // (content, media, reactions, sender attribution) and instead flag it with a
+  // small "deleted" tag in the meta row (next to the timestamp, below) so the
+  // team can still read what was deleted. `m.text` and sender state are
+  // preserved on `m` across the message-update merge in useMessages.
   // Media bubbles hug their content with tight padding (WhatsApp-style); text
   // bubbles keep the roomier text padding. MediaSlot renders nothing for type
   // "text", so this also answers "is there a media card in this bubble?".
@@ -2329,6 +2249,15 @@ function Bubble({
         {isMedia && !m.text ? (
           <div className="flex justify-end items-center gap-1 px-1.5 pb-0.5 pt-0.5 text-[11px] text-wa-text-muted leading-none">
             {m.editedAt ? <span className="italic">edited</span> : null}
+            {m.deletedForEveryoneAt ? (
+              <span
+                className="italic inline-flex items-center gap-0.5"
+                title="Deleted on WhatsApp — kept here for the team"
+              >
+                <Ban size={11} className="-mt-px" />
+                deleted
+              </span>
+            ) : null}
             {me && m.failed && <RetryButton onRetry={onRetry} />}
             <span>{time}</span>
             <StatusTick status={m.status} me={me} failed={m.failed} />
@@ -2337,6 +2266,15 @@ function Bubble({
           <>
             <div className="float-right -mb-1 ml-2 mt-0.5 flex items-center gap-1 text-[11px] text-wa-text-muted leading-none">
               {m.editedAt ? <span className="italic">edited</span> : null}
+              {m.deletedForEveryoneAt ? (
+                <span
+                  className="italic inline-flex items-center gap-0.5"
+                  title="Deleted on WhatsApp — kept here for the team"
+                >
+                  <Ban size={11} className="-mt-px" />
+                  deleted
+                </span>
+              ) : null}
               {me && m.failed && <RetryButton onRetry={onRetry} />}
               <span>{time}</span>
               <StatusTick status={m.status} me={me} failed={m.failed} />
