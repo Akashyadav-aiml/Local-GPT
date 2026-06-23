@@ -17,6 +17,8 @@ build/
 .env.production
 .env.development
 .env.test
+# Local env / credential backups — never commit
+*.bak
 
 # Backend runtime state (per PROJECT.md)
 backend/auth/

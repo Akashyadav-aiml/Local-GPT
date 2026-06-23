@@ -111,6 +111,15 @@ export async function putJSON<T>(path: string, body: any): Promise<T> {
   return handle<T>(r);
 }
 
+export async function deleteJSON<T>(path: string): Promise<T> {
+  const r = await fetch(`${API}${path}`, {
+    method: "DELETE",
+    credentials: "include",
+    headers: { ...csrfHeader() },
+  });
+  return handle<T>(r);
+}
+
 export async function postForm<T>(path: string, form: FormData): Promise<T> {
   const r = await fetch(`${API}${path}`, {
     method: "POST",

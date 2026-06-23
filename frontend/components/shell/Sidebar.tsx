@@ -19,6 +19,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   BarChart3,
+  Newspaper,
 } from "lucide-react";
 
 type NavItem = {
@@ -41,6 +42,7 @@ const MENU: NavItem[] = [
   { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
   { href: "/admin/agent-performance", label: "Agent Performance", icon: BarChart3, adminOnly: true },
   { href: "/issues", label: "Issues", icon: CircleDot },
+  { href: "/news-bot", label: "Forex News", icon: Newspaper },
 ];
 const NAV: NavItem[] = [];
 const ADMIN_NAV: NavItem[] = [];

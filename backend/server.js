@@ -66,6 +66,9 @@ import { initNotificationSchema } from "./src/notifications/db.js";
 import notificationRouter from "./src/notifications/routes.js";
 import { initIssuesSchema } from "./src/issues/db.js";
 import issuesRouter from "./src/issues/routes.js";
+import { initNewsSchema } from "./src/news/db.js";
+import newsRouter from "./src/news/routes.js";
+import { runNewsScrape, runSessionBroadcasts } from "./src/news/service.js";
 import pushRouter from "./src/notifications/push-routes.js";
 import { initPushSchema, validatePushBootEnv } from "./src/notifications/push.js";
 import { initFcmSchema, initFcm, validateFcmBootEnv } from "./src/notifications/fcm.js";
@@ -326,6 +329,12 @@ app.use("/api/push", pushRouter);
 // touches WhatsApp / notification / presence code. Everyone reads + creates +
 // comments; only admins change status / mark solved.
 app.use("/api/issues", issuesRouter);
+
+// Forex News — self-contained module. Reads the calendar (scraped on a
+// Phase-4 tick) and dispatches operator-selected events to curated WhatsApp
+// groups via sessionManager.sendText (no second send path). Owns only its
+// news_* tables; never touches the chat/messages/media write paths.
+app.use("/api/news", newsRouter);
 
 // Convenience: the user's "active" session is whichever one they choose in
 // the UI — the server doesn't pick one for them. The client sends sessionId
@@ -1062,6 +1071,8 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     logger.info("boot_notification_schema_ready");
     await initIssuesSchema();
     logger.info("boot_issues_schema_ready");
+    await initNewsSchema();
+    logger.info("boot_news_schema_ready");
     await initPushSchema();
     logger.info("boot_push_schema_ready");
     validatePushBootEnv();
@@ -1334,4 +1345,39 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
       runSlaJob("daily_02_00");
     }
   }, 5 * 60_000).unref?.();
+
+  // Forex News scraper — low-frequency pull of the economic calendar into
+  // news_events. Same wall-clock-interval idiom as the SLA job; NO cron/Redis
+  // (C5). runNewsScrape never throws, so a down feed can't kill the interval.
+  // One warm fetch ~20s post-boot (so the page has data after a deploy), then
+  // every NEWS_SCRAPE_INTERVAL_MS (default 30min). This module only SENDS to
+  // WhatsApp via sessionManager on operator action — there is no send tick.
+  const NEWS_SCRAPE_INTERVAL_MS = Number(
+    process.env.NEWS_SCRAPE_INTERVAL_MS || 30 * 60_000
+  );
+  setTimeout(() => {
+    runNewsScrape("boot").catch((e) =>
+      logger.error({ err: e?.message }, "news_fetch_failed")
+    );
+  }, 20_000).unref?.();
+  setInterval(() => {
+    runNewsScrape("interval").catch((e) =>
+      logger.error({ err: e?.message }, "news_fetch_failed")
+    );
+  }, NEWS_SCRAPE_INTERVAL_MS).unref?.();
+
+  // Forex News session scheduler (Phase 2 auto-broadcast). A 30s tick matches
+  // each enabled group's configured London/US send-minute (UAE) and dispatches
+  // the session message to that group via the existing send pipeline. Two ticks
+  // per minute + an atomic per-day claim make it robust to minor drift while
+  // never double-sending. runSessionBroadcasts never throws. Nothing auto-sends
+  // until an admin enables a session on a group, so this is inert by default.
+  const NEWS_SESSION_TICK_MS = Number(
+    process.env.NEWS_SESSION_TICK_MS || 30_000
+  );
+  setInterval(() => {
+    runSessionBroadcasts("tick").catch((e) =>
+      logger.error({ err: e?.message }, "news_session_failed")
+    );
+  }, NEWS_SESSION_TICK_MS).unref?.();
 })();

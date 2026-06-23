@@ -98,9 +98,11 @@ To restore login: remove the two flags + restart.
 │                           company-session, hooks/useChats, hooks/useMessages
 │
 ├── design-system/whatsapp-operations-portal/MASTER.md   # tokens (constitution-bound)
-├── specs/                  Per-feature SDD (001-portal-auth, 003-employee-mgmt,
-│                           004-multi-session-portal, 005-shared-company-inbox)
-├── .specify/memory/constitution.md   # binding rules (v1.1.0)
+├── specs/                  Per-feature SDD present in-repo (001-portal-auth-rbac,
+│                           003-employee-mgmt, 004-multi-session-portal). The
+│                           005-shared-company-inbox spec and .specify/memory/
+│                           constitution.md are referenced but ABSENT from this repo
+│                           and unrecoverable from git history — re-supply if needed.
 │
 ├── start.bat               Windows dev launcher (env seed, port check, browser open)
 ├── scripts/fix-postgres.ps1  Admin: reset postgres pw + create app DB

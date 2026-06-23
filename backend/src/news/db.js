@@ -1,0 +1,571 @@
+// Forex News — self-contained domain module (tables + raw SQL).
+//
+// Mirrors the issues/ module: this file OWNS its four tables and the only
+// thing it reads from elsewhere is the `chats` table (read-only) to offer the
+// admin a list of real WhatsApp groups when curating the picker. It NEVER
+// writes to chat/messages/media tables, never imports Baileys, and scopes
+// every row by `session_id` (multi-tenancy invariant, C6).
+//
+//   news_sources     the calendar feed(s) to scrape (pinned so a swap is a
+//                    DB change, not a redeploy)
+//   news_events      scraped/normalized calendar items, idempotent re-scrape
+//   news_groups      curated subset of WhatsApp groups the operator may send to
+//   news_deliveries  append-only audit + send-dedup ledger
+//
+// Schema auto-creates on boot (CREATE TABLE IF NOT EXISTS), per the repo's
+// no-migration-tool convention. DB is UTF8 so text is stored verbatim.
+
+import { pool } from "../../db.js";
+
+const SKIP_DB = process.env.SKIP_DB === "1";
+
+export const NEWS_IMPACTS = ["high", "medium", "low", "holiday"];
+export const DELIVERY_STATUSES = ["queued", "sent", "failed"];
+
+// Forex Factory's own front-end consumes this structured weekly JSON feed.
+// Pinned in a news_sources row so swapping it is a DB UPDATE, not a redeploy.
+const DEFAULT_SOURCE_NAME = "forexfactory_thisweek";
+const DEFAULT_SOURCE_URL =
+  "https://nfs.faireconomy.media/ff_calendar_thisweek.json";
+
+export async function initNewsSchema() {
+  if (SKIP_DB) return;
+
+  // --- news_sources -------------------------------------------------------
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS news_sources (
+      id          SERIAL PRIMARY KEY,
+      name        TEXT NOT NULL UNIQUE,
+      url         TEXT NOT NULL,
+      enabled     BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at  BIGINT NOT NULL
+    );
+  `);
+  // Seed the default Forex Factory feed once. ON CONFLICT keeps re-boots a
+  // no-op and never clobbers an operator-edited URL.
+  await pool.query(
+    `INSERT INTO news_sources (name, url, enabled, created_at)
+       VALUES ($1, $2, TRUE, $3)
+     ON CONFLICT (name) DO NOTHING`,
+    [DEFAULT_SOURCE_NAME, DEFAULT_SOURCE_URL, Date.now()]
+  );
+
+  // --- news_events --------------------------------------------------------
+  // `dedup_key` = external_id (if the feed ever provides one) else a content
+  // hash of the stable identity fields. Stored as a plain column so the
+  // idempotency key is a simple UNIQUE (no expression-index ON CONFLICT
+  // subtleties). Volatile fields (actual/forecast/previous/fetched_at) are
+  // refreshed on re-scrape; identity fields never change.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS news_events (
+      id          SERIAL PRIMARY KEY,
+      source_id   INTEGER NOT NULL REFERENCES news_sources(id) ON DELETE CASCADE,
+      session_id  TEXT NOT NULL,
+      external_id TEXT,
+      content_hash TEXT NOT NULL,
+      dedup_key   TEXT NOT NULL,
+      event_time  TIMESTAMPTZ NOT NULL,
+      currency    TEXT,
+      impact      TEXT NOT NULL,
+      title       TEXT NOT NULL,
+      actual      TEXT,
+      forecast    TEXT,
+      previous    TEXT,
+      fetched_at  BIGINT NOT NULL,
+      CONSTRAINT news_events_impact_chk CHECK (impact IN ('high','medium','low','holiday'))
+    );
+  `);
+  await pool.query(
+    `CREATE UNIQUE INDEX IF NOT EXISTS ux_news_events_dedup
+       ON news_events (source_id, session_id, dedup_key)`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS ix_news_events_session_time
+       ON news_events (session_id, event_time DESC)`
+  );
+  // Cross-session "sent" flags (Phase 2). When the London session sends an
+  // event it stamps london_sent; the US session then EXCLUDES london_sent rows
+  // so the same news is never repeated across sessions. Per-event + per-day
+  // (event rows are dated, so each day starts fresh). The upsert deliberately
+  // never resets these — a re-scrape refreshes only actual/forecast/previous.
+  for (const col of ["london_sent", "us_sent"]) {
+    await pool.query(
+      `ALTER TABLE news_events ADD COLUMN IF NOT EXISTS ${col} BOOLEAN NOT NULL DEFAULT FALSE`
+    );
+  }
+  // First-delivery timestamp per session (london_sent_at / us_sent_at).
+  for (const col of ["london_sent_at", "us_sent_at"]) {
+    await pool.query(
+      `ALTER TABLE news_events ADD COLUMN IF NOT EXISTS ${col} TIMESTAMPTZ`
+    );
+  }
+
+  // --- news_groups --------------------------------------------------------
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS news_groups (
+      id           SERIAL PRIMARY KEY,
+      session_id   TEXT NOT NULL,
+      group_jid    TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      enabled      BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at   BIGINT NOT NULL
+    );
+  `);
+  await pool.query(
+    `CREATE UNIQUE INDEX IF NOT EXISTS ux_news_groups_jid
+       ON news_groups (session_id, group_jid)`
+  );
+  // Per-group scheduled-session config (Phase 2 auto-broadcast). Additive
+  // columns only — existing rows default to BOTH sessions DISABLED, so nothing
+  // auto-sends until an admin opts a group in. Send/scrape times are stored as
+  // "HH:MM" strings interpreted in the advisory timezone (UAE). The *_last_sent_on
+  // DATE (UAE calendar day) is the once-per-day dedup guard for the scheduler.
+  for (const [col, ddl] of [
+    ["london_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"],
+    ["london_send_time", "TEXT NOT NULL DEFAULT '11:00'"],
+    ["london_scrape_before_min", "INTEGER NOT NULL DEFAULT 20"],
+    ["london_last_sent_on", "DATE"],
+    ["us_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"],
+    ["us_send_time", "TEXT NOT NULL DEFAULT '17:30'"],
+    ["us_scrape_before_min", "INTEGER NOT NULL DEFAULT 20"],
+    ["us_last_sent_on", "DATE"],
+  ]) {
+    await pool.query(
+      `ALTER TABLE news_groups ADD COLUMN IF NOT EXISTS ${col} ${ddl}`
+    );
+  }
+  // Scrape lead time before each session send is 20 minutes (so figures are
+  // fresh when the message goes out). For DBs created before this default
+  // changed, move the existing column default forward too — new groups then
+  // inherit 20 without the operator having to set it.
+  await pool.query(
+    `ALTER TABLE news_groups ALTER COLUMN london_scrape_before_min SET DEFAULT 20`
+  );
+  await pool.query(
+    `ALTER TABLE news_groups ALTER COLUMN us_scrape_before_min SET DEFAULT 20`
+  );
+
+  // --- news_deliveries ----------------------------------------------------
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS news_deliveries (
+      id            SERIAL PRIMARY KEY,
+      session_id    TEXT NOT NULL,
+      event_id      INTEGER NOT NULL REFERENCES news_events(id) ON DELETE CASCADE,
+      group_jid     TEXT NOT NULL,
+      operator_id   INTEGER,
+      wa_message_id TEXT,
+      status        TEXT NOT NULL,
+      sent_at       BIGINT NOT NULL,
+      CONSTRAINT news_deliveries_status_chk CHECK (status IN ('queued','sent','failed'))
+    );
+  `);
+  await pool.query(
+    `CREATE UNIQUE INDEX IF NOT EXISTS ux_news_deliveries_event_group
+       ON news_deliveries (event_id, group_jid)`
+  );
+}
+
+// --- sources ---------------------------------------------------------------
+
+export async function getEnabledSources() {
+  const { rows } = await pool.query(
+    `SELECT id, name, url FROM news_sources WHERE enabled = TRUE ORDER BY id ASC`
+  );
+  return rows;
+}
+
+// --- events ----------------------------------------------------------------
+
+/**
+ * Idempotent upsert of one normalized calendar item. Identity fields
+ * (source_id/session_id/dedup_key/event_time/currency/impact/title) are
+ * insert-only; the volatile released values + freshness are refreshed so the
+ * "actual" populates once an event prints.
+ *
+ * Returns { inserted, changed }:
+ *   - inserted: a brand-new row was added (xmax = 0 trick).
+ *   - changed:  an EXISTING row's actual/forecast/previous moved on this scrape.
+ * The `before` CTE captures the pre-update values so the caller can report
+ * "N events refreshed with new figures" — the signal an operator cares about
+ * after pressing "Fetch latest" (e.g. an actual just printed).
+ */
+export async function upsertEvent(ev) {
+  const { rows } = await pool.query(
+    `WITH before AS (
+       SELECT actual, forecast, previous
+         FROM news_events
+        WHERE source_id = $1 AND session_id = $2 AND dedup_key = $5
+     )
+     INSERT INTO news_events
+       (source_id, session_id, external_id, content_hash, dedup_key,
+        event_time, currency, impact, title, actual, forecast, previous, fetched_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+     ON CONFLICT (source_id, session_id, dedup_key) DO UPDATE
+       SET actual     = EXCLUDED.actual,
+           forecast   = EXCLUDED.forecast,
+           previous   = EXCLUDED.previous,
+           fetched_at = EXCLUDED.fetched_at
+     RETURNING
+       (xmax = 0) AS inserted,
+       (
+         (SELECT actual   FROM before) IS DISTINCT FROM news_events.actual
+         OR (SELECT forecast FROM before) IS DISTINCT FROM news_events.forecast
+         OR (SELECT previous FROM before) IS DISTINCT FROM news_events.previous
+       ) AS changed`,
+    [
+      ev.sourceId,
+      ev.sessionId,
+      ev.externalId,
+      ev.contentHash,
+      ev.dedupKey,
+      ev.eventTime, // JS Date → timestamptz
+      ev.currency,
+      ev.impact,
+      ev.title,
+      ev.actual,
+      ev.forecast,
+      ev.previous,
+      ev.fetchedAt,
+    ]
+  );
+  return {
+    inserted: rows[0]?.inserted === true,
+    changed: rows[0]?.changed === true,
+  };
+}
+
+/**
+ * Today's events for the operator console. Filter: this session, event date =
+ * today (server-local), already released (event_time < now), and the impact
+ * set chosen by the caller (D8 — defaults to high-only). Newest first.
+ */
+export async function listReleasedToday(sessionId, { impacts } = {}) {
+  const want =
+    Array.isArray(impacts) && impacts.length
+      ? impacts.filter((i) => NEWS_IMPACTS.includes(i))
+      : ["high"];
+  const { rows } = await pool.query(
+    `SELECT e.id, e.event_time, e.currency, e.impact, e.title,
+            e.actual, e.forecast, e.previous, e.fetched_at,
+            EXISTS (
+              SELECT 1 FROM news_deliveries d
+               WHERE d.event_id = e.id AND d.status IN ('queued','sent')
+            ) AS delivered
+       FROM news_events e
+      WHERE e.session_id = $1
+        AND e.event_time::date = (now())::date
+        AND e.event_time < now()
+        AND e.impact = ANY($2)
+      ORDER BY e.event_time DESC, e.id DESC`,
+    [sessionId, want]
+  );
+  return rows;
+}
+
+/** Resolve a set of event ids scoped to this session (send-path validation). */
+export async function getEventsByIds(sessionId, ids) {
+  if (!ids.length) return [];
+  const { rows } = await pool.query(
+    `SELECT id, event_time, currency, impact, title, actual, forecast, previous
+       FROM news_events
+      WHERE session_id = $1 AND id = ANY($2)
+      ORDER BY event_time ASC, id ASC`,
+    [sessionId, ids]
+  );
+  return rows;
+}
+
+/** Max(fetched_at) for the page's freshness line. */
+export async function getLastFetchedAt(sessionId) {
+  const { rows } = await pool.query(
+    `SELECT MAX(fetched_at) AS as_of FROM news_events WHERE session_id = $1`,
+    [sessionId]
+  );
+  return rows[0]?.as_of == null ? null : Number(rows[0].as_of);
+}
+
+// --- groups ----------------------------------------------------------------
+
+// Shared column list so the picker read and the admin/scheduler reads all
+// surface the same per-group session config.
+const GROUP_COLS = `id, group_jid, display_name, enabled,
+  london_enabled, london_send_time, london_scrape_before_min, london_last_sent_on,
+  us_enabled, us_send_time, us_scrape_before_min, us_last_sent_on`;
+
+export async function listGroups(sessionId, { enabledOnly = true } = {}) {
+  const { rows } = await pool.query(
+    `SELECT ${GROUP_COLS}
+       FROM news_groups
+      WHERE session_id = $1 ${enabledOnly ? "AND enabled = TRUE" : ""}
+      ORDER BY display_name ASC, id ASC`,
+    [sessionId]
+  );
+  return rows;
+}
+
+/**
+ * Groups the scheduler must consider: curated (enabled) AND opted into at least
+ * one session. Returns the full config so the tick can match send/scrape times.
+ */
+export async function listScheduledGroups(sessionId) {
+  const { rows } = await pool.query(
+    `SELECT ${GROUP_COLS}
+       FROM news_groups
+      WHERE session_id = $1
+        AND enabled = TRUE
+        AND (london_enabled = TRUE OR us_enabled = TRUE)
+      ORDER BY id ASC`,
+    [sessionId]
+  );
+  return rows;
+}
+
+/**
+ * Atomically claim today's send for one (group, session) so the 30s scheduler
+ * tick can never double-send: stamp *_last_sent_on = today (UAE) only if it
+ * isn't already today. Returns true if THIS call won the claim. `sessionKey` is
+ * "london" | "us" — column names are interpolated from a fixed allow-list, never
+ * user input, so there's no injection surface.
+ */
+export async function claimSessionSend(sessionId, id, sessionKey) {
+  const col = sessionKey === "london" ? "london_last_sent_on" : "us_last_sent_on";
+  const { rowCount } = await pool.query(
+    `UPDATE news_groups
+        SET ${col} = (now() AT TIME ZONE 'Asia/Dubai')::date
+      WHERE session_id = $1 AND id = $2
+        AND ${col} IS DISTINCT FROM (now() AT TIME ZONE 'Asia/Dubai')::date`,
+    [sessionId, id]
+  );
+  return rowCount > 0;
+}
+
+/** Release a claim (set *_last_sent_on back to NULL) — used if a send fails so a
+ *  later tick within the same minute can retry. */
+export async function releaseSessionSend(sessionId, id, sessionKey) {
+  const col = sessionKey === "london" ? "london_last_sent_on" : "us_last_sent_on";
+  await pool.query(
+    `UPDATE news_groups SET ${col} = NULL WHERE session_id = $1 AND id = $2`,
+    [sessionId, id]
+  );
+}
+
+/** Admin update of a group's per-session schedule. Only the supplied session
+ *  blocks are touched; validation lives in the route. */
+export async function updateGroupSchedule(sessionId, id, { london, us }) {
+  const sets = [];
+  const vals = [sessionId, id];
+  const add = (col, v) => {
+    vals.push(v);
+    sets.push(`${col} = $${vals.length}`);
+  };
+  if (london) {
+    if (london.enabled !== undefined) add("london_enabled", !!london.enabled);
+    if (london.sendTime !== undefined) add("london_send_time", london.sendTime);
+    if (london.scrapeBeforeMin !== undefined)
+      add("london_scrape_before_min", london.scrapeBeforeMin);
+  }
+  if (us) {
+    if (us.enabled !== undefined) add("us_enabled", !!us.enabled);
+    if (us.sendTime !== undefined) add("us_send_time", us.sendTime);
+    if (us.scrapeBeforeMin !== undefined)
+      add("us_scrape_before_min", us.scrapeBeforeMin);
+  }
+  if (!sets.length) return null;
+  const { rows } = await pool.query(
+    `UPDATE news_groups SET ${sets.join(", ")}
+      WHERE session_id = $1 AND id = $2
+      RETURNING ${GROUP_COLS}`,
+    vals
+  );
+  return rows[0] || null;
+}
+
+/**
+ * Upcoming (not-yet-released) high/medium events for a set of currencies whose
+ * UAE calendar date is today. Read-only; the session scheduler feeds the result
+ * through the same priority-cap selector the manual send uses.
+ */
+export async function listUpcomingTodayByCurrency(
+  sessionId,
+  currencies,
+  { excludeLondonSent = false } = {}
+) {
+  const { rows } = await pool.query(
+    `SELECT id, event_time, currency, impact, title, forecast, previous
+       FROM news_events
+      WHERE session_id = $1
+        AND impact IN ('high', 'medium')
+        AND currency = ANY($2)
+        AND event_time >= now()
+        AND (event_time AT TIME ZONE 'Asia/Dubai')::date
+            = (now() AT TIME ZONE 'Asia/Dubai')::date
+        ${excludeLondonSent ? "AND london_sent = FALSE" : ""}
+      ORDER BY event_time ASC, id ASC`,
+    [sessionId, currencies]
+  );
+  return rows;
+}
+
+/**
+ * Same as listUpcomingTodayByCurrency but WITHOUT the `event_time >= now()`
+ * filter — returns ALL of today's session events (released + upcoming). Used by
+ * the Forex News section so the scraped/sent news stays visible all day instead
+ * of disappearing once each event's time passes. The SEND path keeps using the
+ * upcoming-only query, so a passed event is shown here but never re-sent.
+ */
+export async function listTodayByCurrency(
+  sessionId,
+  currencies,
+  { excludeLondonSent = false } = {}
+) {
+  const { rows } = await pool.query(
+    `SELECT id, event_time, currency, impact, title, forecast, previous
+       FROM news_events
+      WHERE session_id = $1
+        AND impact IN ('high', 'medium')
+        AND currency = ANY($2)
+        AND (event_time AT TIME ZONE 'Asia/Dubai')::date
+            = (now() AT TIME ZONE 'Asia/Dubai')::date
+        ${excludeLondonSent ? "AND london_sent = FALSE" : ""}
+      ORDER BY event_time ASC, id ASC`,
+    [sessionId, currencies]
+  );
+  return rows;
+}
+
+/**
+ * Stamp the cross-session "sent" flag on the events a session just dispatched.
+ * sessionKey "london" → london_sent, "us" → us_sent (column name from a fixed
+ * allow-list, never user input). Idempotent — re-marking is a no-op.
+ */
+export async function markSessionSentFlag(sessionId, eventIds, sessionKey) {
+  if (!eventIds.length) return;
+  const flagCol = sessionKey === "london" ? "london_sent" : "us_sent";
+  const atCol = sessionKey === "london" ? "london_sent_at" : "us_sent_at";
+  // COALESCE keeps the FIRST send time if the event is re-marked.
+  await pool.query(
+    `UPDATE news_events
+        SET ${flagCol} = TRUE, ${atCol} = COALESCE(${atCol}, now())
+      WHERE session_id = $1 AND id = ANY($2)`,
+    [sessionId, eventIds]
+  );
+}
+
+/**
+ * Per-session status for today (UAE): how many of today's events have been sent
+ * by this session and when the latest went out. Drives the "Session status"
+ * line in each panel.
+ */
+export async function getSessionStatus(sessionId, sessionKey) {
+  const flagCol = sessionKey === "london" ? "london_sent" : "us_sent";
+  const atCol = sessionKey === "london" ? "london_sent_at" : "us_sent_at";
+  const { rows } = await pool.query(
+    `SELECT COUNT(*) FILTER (WHERE ${flagCol} = TRUE)::int AS sent_count,
+            MAX(${atCol}) AS last_sent_at
+       FROM news_events
+      WHERE session_id = $1
+        AND (event_time AT TIME ZONE 'Asia/Dubai')::date
+            = (now() AT TIME ZONE 'Asia/Dubai')::date`,
+    [sessionId]
+  );
+  const at = rows[0]?.last_sent_at;
+  return {
+    sentCount: rows[0]?.sent_count ?? 0,
+    lastSentAt: at ? new Date(at).getTime() : null,
+  };
+}
+
+/** Which of the requested JIDs are enabled groups for this session. */
+export async function filterEnabledGroupJids(sessionId, jids) {
+  if (!jids.length) return [];
+  const { rows } = await pool.query(
+    `SELECT group_jid FROM news_groups
+      WHERE session_id = $1 AND enabled = TRUE AND group_jid = ANY($2)`,
+    [sessionId, jids]
+  );
+  return rows.map((r) => r.group_jid);
+}
+
+export async function addGroup(sessionId, groupJid, displayName) {
+  const { rows } = await pool.query(
+    `INSERT INTO news_groups (session_id, group_jid, display_name, enabled, created_at)
+       VALUES ($1, $2, $3, TRUE, $4)
+     ON CONFLICT (session_id, group_jid)
+       DO UPDATE SET display_name = EXCLUDED.display_name, enabled = TRUE
+     RETURNING ${GROUP_COLS}`,
+    [sessionId, groupJid, displayName, Date.now()]
+  );
+  return rows[0];
+}
+
+export async function removeGroup(sessionId, id) {
+  const { rowCount } = await pool.query(
+    `DELETE FROM news_groups WHERE session_id = $1 AND id = $2`,
+    [sessionId, id]
+  );
+  return rowCount > 0;
+}
+
+/**
+ * Real WhatsApp groups from the live chat list that the admin can add to the
+ * picker. READ-ONLY against the existing `chats` table (the shared inbox is
+ * single company session, so chats are not session-scoped there). Excludes
+ * groups already curated into news_groups.
+ */
+export async function listAvailableGroups(sessionId) {
+  const { rows } = await pool.query(
+    `SELECT c.id AS group_jid, COALESCE(c.name, c.id) AS display_name
+       FROM chats c
+      WHERE c.is_group = TRUE
+        AND c.id NOT IN (
+          SELECT group_jid FROM news_groups WHERE session_id = $1
+        )
+      ORDER BY c.last_ts DESC
+      LIMIT 200`,
+    [sessionId]
+  );
+  return rows;
+}
+
+// --- deliveries ------------------------------------------------------------
+
+/** Event ids already delivered (queued/sent) to a given group. */
+export async function getDeliveredEventIds(groupJid, eventIds) {
+  if (!eventIds.length) return new Set();
+  const { rows } = await pool.query(
+    `SELECT event_id FROM news_deliveries
+      WHERE group_jid = $1 AND event_id = ANY($2) AND status IN ('queued','sent')`,
+    [groupJid, eventIds]
+  );
+  return new Set(rows.map((r) => Number(r.event_id)));
+}
+
+/**
+ * Claim a (event, group) slot with a 'queued' row. ON CONFLICT DO NOTHING is
+ * the concurrency guard against a double-click racing itself. Returns the
+ * subset of event ids this call actually claimed (the ones that will be sent).
+ */
+export async function claimDeliveries(sessionId, eventIds, groupJid, operatorId) {
+  const claimed = [];
+  for (const eventId of eventIds) {
+    const { rowCount } = await pool.query(
+      `INSERT INTO news_deliveries
+         (session_id, event_id, group_jid, operator_id, status, sent_at)
+       VALUES ($1, $2, $3, $4, 'queued', $5)
+       ON CONFLICT (event_id, group_jid) DO NOTHING`,
+      [sessionId, eventId, groupJid, operatorId, Date.now()]
+    );
+    if (rowCount > 0) claimed.push(eventId);
+  }
+  return claimed;
+}
+
+export async function markDeliveries(eventIds, groupJid, status, waMessageId) {
+  if (!eventIds.length) return;
+  await pool.query(
+    `UPDATE news_deliveries
+        SET status = $3, wa_message_id = $4, sent_at = $5
+      WHERE group_jid = $1 AND event_id = ANY($2)`,
+    [groupJid, eventIds, status, waMessageId || null, Date.now()]
+  );
+}
