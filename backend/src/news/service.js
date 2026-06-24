@@ -229,10 +229,14 @@ export async function runNewsScrape(trigger = "interval") {
 
 // Group messages quote the release time in UAE time (Asia/Dubai, UTC+4).
 const NEWS_TIMEZONE = process.env.NEWS_TIMEZONE || "Asia/Dubai";
-// The compact message includes at most this many events (spec: 5). Env-tunable.
+// Max events per message. Default raised to 20 (the hard ceiling) so the added
+// 🟡 low/yellow-major events actually appear instead of being squeezed out by the
+// high/medium band under the old cap of 5. Lower NEWS_MESSAGE_MAX for shorter
+// messages. Selection priority (high→medium→low) still decides what's kept if a
+// day ever exceeds the cap.
 const NEWS_MESSAGE_MAX = (() => {
   const n = Number(process.env.NEWS_MESSAGE_MAX);
-  return Number.isFinite(n) ? Math.min(20, Math.max(1, Math.trunc(n))) : 5;
+  return Number.isFinite(n) ? Math.min(20, Math.max(1, Math.trunc(n))) : 20;
 })();
 
 function fmtTime(eventTime) {
@@ -269,7 +273,7 @@ export function formatPasteLine(ev) {
   return `${time} · ${cur} · ${impact} · ${ev.title}${tail}`;
 }
 
-const NEWS_IMPACT_ICON = { high: "🔴", medium: "🟠" };
+const NEWS_IMPACT_ICON = { high: "🔴", medium: "🟠", low: "🟡" };
 const NEWS_DIVIDER = "━━━━━━━━━━━━";
 
 function eventMs(ev) {
@@ -330,18 +334,21 @@ function eventBlockLines(ev) {
 }
 
 /**
- * Event selection for the message (spec): take all 🔴 high-impact events
- * (earliest first), then fill with 🟠 medium events until `max` (default 5).
- * low / holiday are excluded. Returns a fresh array sorted by UAE time and
- * never mutates the input. The send route applies this so the delivery ledger
- * only ever records the events that actually appear in the message body.
+ * Event selection for the message: priority order 🔴 high → 🟠 medium → 🟡 low,
+ * earliest first within each band, capped at `max`. low/yellow events reach here
+ * only when the query already allowed them (low requires a Forecast/Previous
+ * figure, and the whole query is scoped to NEWS_CURRENCIES); holiday is never
+ * selected. Returns a fresh array sorted by UAE time and never mutates the input.
+ * The send route applies this so the delivery ledger only records what appears.
  */
 export function selectNewsMessageEvents(events, max = NEWS_MESSAGE_MAX) {
   const valid = (events || []).filter((e) => e && String(e.title || "").trim());
   const highs = valid.filter((e) => e.impact === "high").sort(byEventTime);
   const mediums = valid.filter((e) => e.impact === "medium").sort(byEventTime);
+  const lows = valid.filter((e) => e.impact === "low").sort(byEventTime);
   const chosen = highs.slice(0, max);
   if (chosen.length < max) chosen.push(...mediums.slice(0, max - chosen.length));
+  if (chosen.length < max) chosen.push(...lows.slice(0, max - chosen.length));
   return chosen.sort(byEventTime);
 }
 
@@ -350,7 +357,7 @@ export function selectNewsMessageEvents(events, max = NEWS_MESSAGE_MAX) {
  * heading + a bullet figures line), bracketed by a bold title and a sign-off.
  * Exact layout:
  *
- *   📊 *High-Impact Forex News*
+ *   📊 *Forex News Today*
  *
  *   🔴 *AUD CPI m/m*
  *   • *Forecast -0.4%* | Previous 0.4%
@@ -369,7 +376,7 @@ export function formatMessage(events) {
     .filter((e) => e && String(e.title || "").trim())
     .sort(byEventTime);
 
-  const lines = ["📊 *High-Impact Forex News*", ""];
+  const lines = ["📊 *Forex News Today*", ""];
   for (const ev of sorted) {
     lines.push(...eventBlockLines(ev), "");
   }
@@ -380,14 +387,22 @@ export function formatMessage(events) {
 
 // --- scheduled session broadcast (Phase 2) ---------------------------------
 
-// Each session is a SEND WINDOW for the day's news, not a currency bucket:
-// London = the morning batch, US = the evening batch. `currencies: null` means
-// "all currencies", so every high/medium event of the day surfaces in both
-// boxes; the US box then drops whatever London already sent (london_sent dedup),
-// so a given event is broadcast to a group at most once across the two sends.
+// Currency allow-list for the whole broadcast — applies to EVERY impact level
+// (high/medium/low). Default majors USD/EUR/GBP; override with NEWS_CURRENCIES
+// (comma-separated, e.g. "USD,EUR,GBP,JPY").
+const NEWS_CURRENCIES = (process.env.NEWS_CURRENCIES || "USD,EUR,GBP")
+  .split(",")
+  .map((s) => s.trim().toUpperCase())
+  .filter(Boolean);
+
+// Each session is a SEND WINDOW for the day's news (not a currency bucket):
+// London = the morning batch, US = the evening batch. Both cover the same
+// currency allow-list (NEWS_CURRENCIES); the US box drops whatever London already
+// sent (london_sent dedup), so an event is broadcast to a group at most once
+// across the two sends.
 const NEWS_SESSIONS = {
-  london: { label: "London Session", currencies: null },
-  us: { label: "US Session", currencies: null },
+  london: { label: "London Session", currencies: NEWS_CURRENCIES },
+  us: { label: "US Session", currencies: NEWS_CURRENCIES },
 };
 
 export function isNewsSession(key) {

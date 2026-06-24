@@ -22,6 +22,7 @@ const SKIP_DB = process.env.SKIP_DB === "1";
 export const NEWS_IMPACTS = ["high", "medium", "low", "holiday"];
 export const DELIVERY_STATUSES = ["queued", "sent", "failed"];
 
+
 // Forex Factory's own front-end consumes this structured weekly JSON feed.
 // Pinned in a news_sources row so swapping it is a DB UPDATE, not a redeploy.
 const DEFAULT_SOURCE_NAME = "forexfactory_thisweek";
@@ -390,9 +391,11 @@ export async function listUpcomingTodayByCurrency(
   currencies,
   { excludeLondonSent = false } = {}
 ) {
-  // A null/empty `currencies` means "all currencies" — the session is scoped by
-  // its send window (London = morning, US = evening) rather than by currency, so
-  // every currency's high/medium events surface. A non-empty array still filters.
+  // The broadcast is scoped to the caller's currency allow-list (USD/EUR/GBP by
+  // default — see NEWS_CURRENCIES in service.js) for EVERY impact level. Low
+  // ("yellow") events are additionally required to carry a Forecast/Previous
+  // figure, so data-less speeches/auctions are dropped; high/medium are always
+  // kept. A null/empty `currencies` would mean "all currencies" (fallback).
   const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
   const params = [sessionId];
   let currencyClause = "";
@@ -404,7 +407,13 @@ export async function listUpcomingTodayByCurrency(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
-        AND impact IN ('high', 'medium')
+        AND (
+          impact IN ('high', 'medium')
+          OR (
+            impact = 'low'
+            AND (NULLIF(forecast, '') IS NOT NULL OR NULLIF(previous, '') IS NOT NULL)
+          )
+        )
         ${currencyClause}
         AND event_time >= now()
         AND (event_time AT TIME ZONE 'Asia/Dubai')::date
@@ -428,7 +437,8 @@ export async function listTodayByCurrency(
   currencies,
   { excludeLondonSent = false } = {}
 ) {
-  // null/empty `currencies` → all currencies (see listUpcomingTodayByCurrency).
+  // Currency allow-list applies to every impact (see listUpcomingTodayByCurrency);
+  // low events additionally require a Forecast/Previous figure.
   const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
   const params = [sessionId];
   let currencyClause = "";
@@ -440,7 +450,13 @@ export async function listTodayByCurrency(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
-        AND impact IN ('high', 'medium')
+        AND (
+          impact IN ('high', 'medium')
+          OR (
+            impact = 'low'
+            AND (NULLIF(forecast, '') IS NOT NULL OR NULLIF(previous, '') IS NOT NULL)
+          )
+        )
         ${currencyClause}
         AND (event_time AT TIME ZONE 'Asia/Dubai')::date
             = (now() AT TIME ZONE 'Asia/Dubai')::date
