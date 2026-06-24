@@ -187,9 +187,11 @@ In `sessionManager.js`. Checks every `WA_WATCHDOG_INTERVAL_MS` (default 30s). If
 - Verification: `pwsh scripts\verify-push.ps1` walks the subscribe → send → receive path locally.
 - Stale-subscription cleanup: `scripts/purge-stale-push.sql` removes web-push rows orphaned by the domain migration (`*.nip.io` → `chat.4xbo.com`). The origin is never stored (only the push-service `endpoint`), so the discriminator is **time** — `created_at < cutover`. DELETE-only, touches **only** `push_subscriptions` (never `device_push_tokens`), idempotent, dry-run by default (deletes require `-v confirm=yes`). Mode A = before-cutover, Mode B = all (force re-register). Run against prod with `psql "$DATABASE_URL" -f`.
 
-### Clickable URLs in chat (`frontend/lib/linkify.tsx`)
+### Clickable URLs + WhatsApp text formatting in chat (`frontend/lib/linkify.tsx` + `ChatPanel.tsx`)
 
 Turns URL substrings inside already-rendered plain message text into safe external links. Called from `ChatPanel`'s `MessageBodyText` on the **non-mention text segments only**, so mentions, alignment, reactions, replies, and edited-message rendering are untouched. Two security layers: (1) the regex matches `http(s)://` / bare `www.` only — every other scheme (`javascript:`, `data:`, …) is structurally unmatchable; (2) `safeHref` re-parses with the `URL` constructor and hard-fails anything not http/https. Web → `<a target="_blank" rel="noopener noreferrer">`. Native (Capacitor Android) → the tap is routed to the device browser via Capacitor's `onCreateWindow` (Android Intent), so the chat WebView never navigates away. No native plugin and **no APK rebuild** — the existing APK picks this up from `server.url`.
+
+**WhatsApp inline markdown** (`formatWhatsAppText` in `ChatPanel.tsx`, commit `e3061e7`) renders `*bold*` → `<strong>`, `_italic_` → `<em>`, `~strikethrough~` → `line-through`, and ` ```monospace``` ` → `<code>`. It runs in the **same non-mention pipeline** as `linkify` (the plain segments between mentions/team-name highlights), recurses to support nesting, and delegates each leaf text run to `linkify` — so formatting, links, mentions, and team-name highlighting compose without any of them clobbering the others. Keep this ordering intact: mention/team-name split first, then `formatWhatsAppText`, then `linkify` on the leaves.
 
 ### Native Android push (FCM)
 
