@@ -2323,10 +2323,68 @@ function Bubble({
  * getMessages SQL + sessionManager socket emit) on `message.mentions`.
  */
 /**
+ * WhatsApp-style inline text formatting → React nodes. Plain runs are handed to
+ * `linkify` (so URLs still render), while markers render styled text, matching
+ * what WhatsApp/the customer sees:
+ *   *bold*   _italic_   ~strikethrough~   ```monospace```
+ * A marker pair must wrap at least one character, with no space just inside the
+ * markers, and not be glued to an alphanumeric on the outside — so normal chat
+ * text (snake_case, a*b, file_names) and prices aren't mangled. Nesting (e.g.
+ * `*_bold italic_*`) is handled by recursing on the inner text. This is the leaf
+ * the message body routes through instead of calling `linkify` directly.
+ */
+const WA_FMT =
+  /(```[\s\S]+?```|(?<![A-Za-z0-9])\*(?!\s)[^*\n]+?(?<!\s)\*(?![A-Za-z0-9])|(?<![A-Za-z0-9])_(?!\s)[^_\n]+?(?<!\s)_(?![A-Za-z0-9])|(?<![A-Za-z0-9])~(?!\s)[^~\n]+?(?<!\s)~(?![A-Za-z0-9]))/;
+
+function formatWhatsAppText(text: string, keyPrefix: string): React.ReactNode[] {
+  if (!text) return [];
+  const parts = text.split(WA_FMT);
+  const out: React.ReactNode[] = [];
+  parts.forEach((part, i) => {
+    if (!part) return;
+    const key = `${keyPrefix}-w${i}`;
+    // Even indices are plain text between tokens; odd indices are the captured
+    // formatting tokens.
+    if (i % 2 === 0) {
+      out.push(...linkify(part, key));
+      return;
+    }
+    if (part.startsWith("```") && part.endsWith("```")) {
+      out.push(
+        <code key={key} className="font-mono text-[0.92em] whitespace-pre-wrap">
+          {part.slice(3, -3)}
+        </code>
+      );
+      return;
+    }
+    const marker = part[0];
+    const inner = part.slice(1, -1);
+    if (marker === "*") {
+      out.push(
+        <strong key={key} className="font-semibold">
+          {formatWhatsAppText(inner, key)}
+        </strong>
+      );
+    } else if (marker === "_") {
+      out.push(<em key={key}>{formatWhatsAppText(inner, key)}</em>);
+    } else if (marker === "~") {
+      out.push(
+        <span key={key} className="line-through">
+          {formatWhatsAppText(inner, key)}
+        </span>
+      );
+    } else {
+      out.push(...linkify(part, key));
+    }
+  });
+  return out;
+}
+
+/**
  * Render a plain-text segment (one that is NOT a WhatsApp `@<digits>` mention),
  * highlighting any teammate `@<DisplayName>` tokens from the live roster, then
- * linkifying whatever remains. With no `teamNames` (or no match) this is exactly
- * `linkify(segment, keyPrefix)` — the pre-existing behaviour is untouched.
+ * formatting whatever remains (WhatsApp markdown + links). With no `teamNames`
+ * (or no match) this is exactly `formatWhatsAppText(segment, keyPrefix)`.
  */
 function renderTextSegment(
   segment: string,
@@ -2334,11 +2392,11 @@ function renderTextSegment(
   teamNames?: Set<string>
 ): React.ReactNode[] {
   if (!segment) return [];
-  if (!teamNames || teamNames.size === 0) return linkify(segment, keyPrefix);
+  if (!teamNames || teamNames.size === 0) return formatWhatsAppText(segment, keyPrefix);
   const names = Array.from(teamNames)
     .filter(Boolean)
     .sort((a, b) => b.length - a.length);
-  if (names.length === 0) return linkify(segment, keyPrefix);
+  if (names.length === 0) return formatWhatsAppText(segment, keyPrefix);
   const re = new RegExp(`@(${names.map(escapeRegExp).join("|")})`, "g");
   const out: React.ReactNode[] = [];
   let last = 0;
@@ -2346,7 +2404,7 @@ function renderTextSegment(
   let m: RegExpExecArray | null;
   while ((m = re.exec(segment)) !== null) {
     if (m.index > last)
-      out.push(...linkify(segment.slice(last, m.index), `${keyPrefix}-t${key}`));
+      out.push(...formatWhatsAppText(segment.slice(last, m.index), `${keyPrefix}-t${key}`));
     out.push(
       <span key={`${keyPrefix}-tm${key++}`} className="font-semibold text-wa-out-tick">
         {m[0]}
@@ -2355,7 +2413,7 @@ function renderTextSegment(
     last = re.lastIndex;
   }
   if (last < segment.length)
-    out.push(...linkify(segment.slice(last), `${keyPrefix}-t${key}`));
+    out.push(...formatWhatsAppText(segment.slice(last), `${keyPrefix}-t${key}`));
   return out;
 }
 
