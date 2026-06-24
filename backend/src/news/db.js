@@ -127,7 +127,7 @@ export async function initNewsSchema() {
     ["london_scrape_before_min", "INTEGER NOT NULL DEFAULT 20"],
     ["london_last_sent_on", "DATE"],
     ["us_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"],
-    ["us_send_time", "TEXT NOT NULL DEFAULT '17:30'"],
+    ["us_send_time", "TEXT NOT NULL DEFAULT '17:00'"],
     ["us_scrape_before_min", "INTEGER NOT NULL DEFAULT 20"],
     ["us_last_sent_on", "DATE"],
   ]) {
@@ -144,6 +144,18 @@ export async function initNewsSchema() {
   );
   await pool.query(
     `ALTER TABLE news_groups ALTER COLUMN us_scrape_before_min SET DEFAULT 20`
+  );
+  // US session send time is 17:00 (5:00 PM Dubai); London stays 11:00 (11:00 AM).
+  // Move the column default forward for DBs created before this change so new
+  // groups inherit 17:00, and migrate existing groups still on the OLD default
+  // ('17:30') to 17:00. The WHERE clause is the safety net: a group an admin
+  // deliberately set to some other time is left untouched — only the stale old
+  // default is flipped.
+  await pool.query(
+    `ALTER TABLE news_groups ALTER COLUMN us_send_time SET DEFAULT '17:00'`
+  );
+  await pool.query(
+    `UPDATE news_groups SET us_send_time = '17:00' WHERE us_send_time = '17:30'`
   );
 
   // --- news_deliveries ----------------------------------------------------

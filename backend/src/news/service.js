@@ -245,12 +245,14 @@ function fmtTime(eventTime) {
   return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 }
 
-// 12-hour clock in the advisory timezone, e.g. "05:45 PM" — used in the message.
+// 12-hour clock in the advisory timezone (UAE), e.g. "5:45 PM" / "12:00 PM" —
+// the 🕒 line in each event block. `hour: "numeric"` drops the leading zero so a
+// single-digit hour reads "1:30 PM", not "01:30 PM".
 function fmtTzTime(eventTime) {
   const d = eventTime instanceof Date ? eventTime : new Date(eventTime);
   return d.toLocaleTimeString("en-US", {
     timeZone: NEWS_TIMEZONE,
-    hour: "2-digit",
+    hour: "numeric",
     minute: "2-digit",
     hour12: true,
   });
@@ -312,25 +314,73 @@ function figureLine(ev) {
   return parts.join(" · ");
 }
 
-// The 1–2 lines for a single event, in the broadcast layout:
+// The 2–3 lines for a single event, in the broadcast layout:
 //   🔴 *AUD CPI m/m*
+//   • 🕒 *1:30 PM*
 //   • *Forecast 54.6* | Previous 55.1
-// Impact icon 🔴 high / 🟠 medium; the heading bolds "<currency> <title>".
-// Forecast is bold, Previous is plain; whichever figure is missing is dropped,
-// and an event with no figures (e.g. a "Speaks") shows just the heading. Bold
-// uses WhatsApp's SINGLE-asterisk syntax (*x*), not Markdown's **x**. Shared by
-// the manual send and the scheduled session messages so they never drift.
+// Impact icon 🔴 high / 🟠 medium / 🟡 low; the heading bolds "<currency> <title>".
+// The 🕒 line shows the release time in UAE (Asia/Dubai) 12-hour clock and always
+// appears. Forecast is bold, Previous is plain; whichever figure is missing is
+// dropped, and an event with no figures (e.g. a "Speaks") shows just the heading +
+// time. Bold uses WhatsApp's SINGLE-asterisk syntax (*x*), not Markdown's **x**.
+// Shared by the manual send and the scheduled session messages so they never drift.
 function eventBlockLines(ev) {
   const icon = NEWS_IMPACT_ICON[ev.impact] || NEWS_IMPACT_ICON.medium;
   const cur = (ev.currency || "").trim();
   const title = String(ev.title || "").trim();
   const heading = `${icon} *${[cur, title].filter(Boolean).join(" ")}*`;
+  const lines = [heading, `• 🕒 *${fmtTzTime(ev.event_time ?? ev.eventTime)}*`];
   const f = ev.forecast == null ? "" : String(ev.forecast).trim();
   const p = ev.previous == null ? "" : String(ev.previous).trim();
   const figs = [];
   if (f) figs.push(`*Forecast ${f}*`);
   if (p) figs.push(`Previous ${p}`);
-  return figs.length ? [heading, `• ${figs.join(" | ")}`] : [heading];
+  if (figs.length) lines.push(`• ${figs.join(" | ")}`);
+  return lines;
+}
+
+/**
+ * Collapse near-duplicate events the calendar feed occasionally emits with the
+ * same identity but a slightly different release time — e.g. a bond auction
+ * listed at 01:40 PM and again at 01:42 PM, or a business-climate print re-timed
+ * from 04:38 PM to 05:00 PM. Two rows are the SAME event when their currency,
+ * title, forecast, previous, AND UAE event date all match; only the EARLIEST
+ * occurrence survives. This runs after fetch and before any render/send, so the
+ * fix is purely "fewer rows" — it never edits a field, changes ordering of what
+ * remains, touches the DB, or alters the delivery flow (a dropped duplicate is
+ * simply an event_id that no longer reaches the claim/send pipeline).
+ *
+ * Pure + non-mutating: returns a fresh array. Logs one INFO line (news_dedupe)
+ * with the fetched / removed / final counts whenever it actually drops a row.
+ */
+function dedupeNewsEvents(events) {
+  const valid = (events || []).filter((e) => e && String(e.title || "").trim());
+  if (valid.length < 2) return valid;
+  const norm = (v) => (v == null ? "" : String(v).trim().toLowerCase());
+  // Earliest-first so the first row kept for each identity IS the earliest.
+  const byEarliest = [...valid].sort(byEventTime);
+  const seen = new Set();
+  const kept = [];
+  for (const ev of byEarliest) {
+    const key = [
+      norm(ev.currency),
+      norm(ev.title),
+      norm(ev.forecast),
+      norm(ev.previous),
+      fmtTzDate(ev.event_time ?? ev.eventTime), // UAE calendar date of the event
+    ].join("|");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    kept.push(ev);
+  }
+  const removed = valid.length - kept.length;
+  if (removed > 0) {
+    logger.info(
+      { fetched: valid.length, duplicatesRemoved: removed, finalCount: kept.length },
+      "news_dedupe"
+    );
+  }
+  return kept;
 }
 
 /**
@@ -340,9 +390,13 @@ function eventBlockLines(ev) {
  * figure, and the whole query is scoped to NEWS_CURRENCIES); holiday is never
  * selected. Returns a fresh array sorted by UAE time and never mutates the input.
  * The send route applies this so the delivery ledger only records what appears.
+ *
+ * Near-duplicate feed rows (same identity, drifted time) are collapsed up front
+ * by dedupeNewsEvents — keeping the earliest — so a duplicate never reaches the
+ * list, the message, or the delivery ledger.
  */
 export function selectNewsMessageEvents(events, max = NEWS_MESSAGE_MAX) {
-  const valid = (events || []).filter((e) => e && String(e.title || "").trim());
+  const valid = dedupeNewsEvents(events);
   const highs = valid.filter((e) => e.impact === "high").sort(byEventTime);
   const mediums = valid.filter((e) => e.impact === "medium").sort(byEventTime);
   const lows = valid.filter((e) => e.impact === "low").sort(byEventTime);
@@ -360,9 +414,11 @@ export function selectNewsMessageEvents(events, max = NEWS_MESSAGE_MAX) {
  *   📊 *Forex News Today*
  *
  *   🔴 *AUD CPI m/m*
+ *   • 🕒 *5:30 AM*
  *   • *Forecast -0.4%* | Previous 0.4%
  *
  *   🔴 *AUD CPI y/y*
+ *   • 🕒 *5:30 AM*
  *   • *Forecast 4.3%* | Previous 4.2%
  *   ...
  *   Best regards,
@@ -395,18 +451,53 @@ const NEWS_CURRENCIES = (process.env.NEWS_CURRENCIES || "USD,EUR,GBP")
   .map((s) => s.trim().toUpperCase())
   .filter(Boolean);
 
-// Each session is a SEND WINDOW for the day's news (not a currency bucket):
-// London = the morning batch, US = the evening batch. Both cover the same
-// currency allow-list (NEWS_CURRENCIES); the US box drops whatever London already
-// sent (london_sent dedup), so an event is broadcast to a group at most once
-// across the two sends.
+// Session classification is by currency, and the two sessions are INDEPENDENT,
+// NOT mutually exclusive. London owns the European-market currencies; US owns the
+// American-market currencies. Each is defined POSITIVELY (its own currency list) —
+// never as "everything the other session isn't" — so an event is placed purely by
+// its OWN currency and a session always shows ALL of that day's events for its
+// market. The default majors (EUR/GBP vs USD) happen not to overlap, but that's a
+// property of the classification, not an exclusion rule: nothing is dropped from
+// one session because it also exists in another dataset. Each list is intersected
+// with the global allow-list NEWS_CURRENCIES so that list still gates the whole
+// broadcast. Override via NEWS_LONDON_CURRENCIES / NEWS_US_CURRENCIES.
+const LONDON_CURRENCIES = new Set(
+  (process.env.NEWS_LONDON_CURRENCIES || "EUR,GBP,CHF")
+    .split(",")
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean)
+);
+const US_CURRENCIES = new Set(
+  (process.env.NEWS_US_CURRENCIES || "USD,CAD")
+    .split(",")
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean)
+);
+
 const NEWS_SESSIONS = {
-  london: { label: "London Session", currencies: NEWS_CURRENCIES },
-  us: { label: "US Session", currencies: NEWS_CURRENCIES },
+  london: {
+    label: "London Session",
+    currencies: NEWS_CURRENCIES.filter((c) => LONDON_CURRENCIES.has(c)),
+  },
+  us: {
+    label: "US Session",
+    currencies: NEWS_CURRENCIES.filter((c) => US_CURRENCIES.has(c)),
+  },
 };
 
 export function isNewsSession(key) {
   return key === "london" || key === "us";
+}
+
+// An event's market session by its OWN currency: European → London, American →
+// US, anything else → null (belongs to neither configured session). Positive
+// classification — never defined by exclusion from the other session. Exported for
+// reuse/verification so callers classify the SAME way the lists do.
+export function assignSession(ev) {
+  const cur = String(ev?.currency || "").trim().toUpperCase();
+  if (LONDON_CURRENCIES.has(cur)) return "london";
+  if (US_CURRENCIES.has(cur)) return "us";
+  return null;
 }
 
 // Scheduled auto-sends are attributed to a synthetic "News Bot" so the bubble
@@ -427,17 +518,19 @@ export function formatSessionMessage(sessionKey, events) {
 
 /**
  * The eligible, capped selection for a session right now: upcoming-today events
- * for the session's currencies (US also excludes anything London already sent),
- * 🔴→🟠, max 5, by UAE time. Shared by the panel preview and the manual/auto
- * send so they can never disagree.
+ * for the session's own classified currencies, 🔴→🟠, max 5, by UAE time. Shared
+ * by the panel preview and the manual/auto send so they can never disagree. No
+ * cross-session exclusion — a session shows ALL of its own events regardless of
+ * what the other session has sent.
  */
 export async function buildSessionSelection(sessionId, key) {
   if (!isNewsSession(key)) return [];
-  const rows = await listUpcomingTodayByCurrency(
-    sessionId,
-    NEWS_SESSIONS[key].currencies,
-    { excludeLondonSent: key === "us" }
-  );
+  const currencies = NEWS_SESSIONS[key].currencies;
+  // A session that owns no currencies owns no events. Return early so the empty
+  // array never reaches listUpcomingTodayByCurrency's empty→"all currencies"
+  // fallback.
+  if (!currencies.length) return [];
+  const rows = await listUpcomingTodayByCurrency(sessionId, currencies);
   return selectNewsMessageEvents(rows);
 }
 
@@ -449,12 +542,35 @@ export async function buildSessionSelection(sessionId, key) {
  */
 export async function buildSessionTodayList(sessionId, key) {
   if (!isNewsSession(key)) return [];
-  const rows = await listTodayByCurrency(
-    sessionId,
-    NEWS_SESSIONS[key].currencies,
-    { excludeLondonSent: key === "us" }
+  const currencies = NEWS_SESSIONS[key].currencies;
+  if (!currencies.length) {
+    logger.info(
+      { session: key, totalFetched: 0, sessionEventCount: 0 },
+      "news_session_assignment"
+    );
+    return []; // owns no currencies → owns no events (avoid the empty→all fallback)
+  }
+  // Show ALL of today's events classified to this session's market, by currency.
+  // No cross-session exclusion: an event is never dropped because the other
+  // session already sent/showed it. Dedup runs inside selectNewsMessageEvents and
+  // logs the duplicates removed under "news_dedupe".
+  const rows = await listTodayByCurrency(sessionId, currencies);
+  const selected = selectNewsMessageEvents(rows);
+  // Session audit. `totalFetched` is today's events classified to THIS session;
+  // `sessionEventCount` is what remains after dedup + priority/cap selection. The
+  // London and US lines together give both per-session counts; sum the two
+  // `totalFetched` for the day's grand total. Duplicates removed are logged
+  // separately (news_dedupe) by the shared selector.
+  logger.info(
+    {
+      session: key,
+      currencies,
+      totalFetched: rows.length,
+      sessionEventCount: selected.length,
+    },
+    "news_session_assignment"
   );
-  return selectNewsMessageEvents(rows);
+  return selected;
 }
 
 /**

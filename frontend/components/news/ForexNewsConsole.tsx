@@ -55,7 +55,7 @@ const SESSION_META: Record<
     flag: "🇺🇸",
     title: "US Session News",
     short: "US",
-    sendHint: "auto-sends ~05:30 PM UAE",
+    sendHint: "auto-sends ~05:00 PM UAE",
   },
 };
 
