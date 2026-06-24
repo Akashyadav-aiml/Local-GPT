@@ -308,21 +308,25 @@ function figureLine(ev) {
   return parts.join(" · ");
 }
 
-// The 1–2 lines for a single event: "🟠 05:45 PM USD Flash Manufacturing PMI"
-// then the figures line (omitted when there are no figures). Shared by the
-// manual send and the scheduled session messages so they never drift.
+// The 1–2 lines for a single event, in the broadcast layout:
+//   🔴 *AUD CPI m/m*
+//   • *Forecast 54.6* | Previous 55.1
+// Impact icon 🔴 high / 🟠 medium; the heading bolds "<currency> <title>".
+// Forecast is bold, Previous is plain; whichever figure is missing is dropped,
+// and an event with no figures (e.g. a "Speaks") shows just the heading. Bold
+// uses WhatsApp's SINGLE-asterisk syntax (*x*), not Markdown's **x**. Shared by
+// the manual send and the scheduled session messages so they never drift.
 function eventBlockLines(ev) {
   const icon = NEWS_IMPACT_ICON[ev.impact] || NEWS_IMPACT_ICON.medium;
-  const head = [
-    icon,
-    fmtTzTime(ev.event_time ?? ev.eventTime),
-    (ev.currency || "").trim(),
-    String(ev.title || "").trim(),
-  ]
-    .filter(Boolean)
-    .join(" ");
-  const fig = figureLine(ev);
-  return fig ? [head, fig] : [head];
+  const cur = (ev.currency || "").trim();
+  const title = String(ev.title || "").trim();
+  const heading = `${icon} *${[cur, title].filter(Boolean).join(" ")}*`;
+  const f = ev.forecast == null ? "" : String(ev.forecast).trim();
+  const p = ev.previous == null ? "" : String(ev.previous).trim();
+  const figs = [];
+  if (f) figs.push(`*Forecast ${f}*`);
+  if (p) figs.push(`Previous ${p}`);
+  return figs.length ? [heading, `• ${figs.join(" | ")}`] : [heading];
 }
 
 /**
@@ -342,47 +346,48 @@ export function selectNewsMessageEvents(events, max = NEWS_MESSAGE_MAX) {
 }
 
 /**
- * The full message body — a compact, Telegram-style summary that REPLACES the
- * old multi-language client advisory entirely (no greeting, no disclaimer, no
- * Hindi, no signature block other than "4XBO", no time-grouped sections). Exact
- * layout:
+ * The full message body — the customer broadcast. One block per event (🔴/🟠
+ * heading + a bullet figures line), bracketed by a bold title and a sign-off.
+ * Exact layout:
  *
- *   📊 Forex News — Tue, 23 Jun 2026
+ *   📊 *High-Impact Forex News*
  *
- *   🟠 12:45 PM EUR French Flash Services PMI
- *   Forecast: 45.9 · Prev: 42.9
+ *   🔴 *AUD CPI m/m*
+ *   • *Forecast -0.4%* | Previous 0.4%
+ *
+ *   🔴 *AUD CPI y/y*
+ *   • *Forecast 4.3%* | Previous 4.2%
  *   ...
- *   ━━━━━━━━━━━━
- *   4XBO
+ *   Best regards,
+ *   *4XBO Team*
  *
- * Events are sorted by UAE time; the header date is the (UAE) date of the
- * earliest event. The footer is always exactly "4XBO".
+ * Events are sorted by UAE time. Bold uses WhatsApp's single-asterisk syntax.
+ * Actual values are never shown (Forecast/Previous only).
  */
 export function formatMessage(events) {
   const sorted = (events || [])
     .filter((e) => e && String(e.title || "").trim())
     .sort(byEventTime);
 
-  const headerDate = fmtTzDate(
-    sorted.length ? sorted[0].event_time ?? sorted[0].eventTime : new Date()
-  );
-  const lines = [`📊 Forex News — ${headerDate}`, ""];
-
+  const lines = ["📊 *High-Impact Forex News*", ""];
   for (const ev of sorted) {
     lines.push(...eventBlockLines(ev), "");
   }
 
-  lines.push(NEWS_DIVIDER, "4XBO");
+  lines.push("Best regards,", "*4XBO Team*");
   return lines.join("\n");
 }
 
 // --- scheduled session broadcast (Phase 2) ---------------------------------
 
-// Each session: a human label, the currencies it covers, and the column prefix
-// used by the schedule config. London = European open, US = New York open.
+// Each session is a SEND WINDOW for the day's news, not a currency bucket:
+// London = the morning batch, US = the evening batch. `currencies: null` means
+// "all currencies", so every high/medium event of the day surfaces in both
+// boxes; the US box then drops whatever London already sent (london_sent dedup),
+// so a given event is broadcast to a group at most once across the two sends.
 const NEWS_SESSIONS = {
-  london: { label: "London Session", currencies: ["EUR", "GBP", "CHF"] },
-  us: { label: "US Session", currencies: ["USD", "CAD"] },
+  london: { label: "London Session", currencies: null },
+  us: { label: "US Session", currencies: null },
 };
 
 export function isNewsSession(key) {
@@ -395,25 +400,14 @@ export function isNewsSession(key) {
 const NEWS_BOT_PROFILE = { userId: null, role: "bot", displayName: "News Bot" };
 
 /**
- * The scheduled session message — same event format as the manual send, but the
- * header names the session and carries no date (per the spec examples):
- *
- *   📊 Forex News (London Session)
- *
- *   🟠 11:15 AM EUR French Flash Services PMI
- *   Forecast: 45.9 · Prev: 42.9
- *   ━━━━━━━━━━━━
- *   4XBO
+ * The scheduled session message. The body is identical to the manual broadcast
+ * (the session only governs WHICH events/groups/times apply, not the wording),
+ * so this is a thin wrapper over formatMessage kept for the existing callers.
+ * `sessionKey` is retained for signature compatibility but no longer affects the
+ * text.
  */
 export function formatSessionMessage(sessionKey, events) {
-  const label = NEWS_SESSIONS[sessionKey]?.label || "Session";
-  const sorted = (events || [])
-    .filter((e) => e && String(e.title || "").trim())
-    .sort(byEventTime);
-  const lines = [`📊 Forex News (${label})`, ""];
-  for (const ev of sorted) lines.push(...eventBlockLines(ev), "");
-  lines.push(NEWS_DIVIDER, "4XBO");
-  return lines.join("\n");
+  return formatMessage(events);
 }
 
 /**
@@ -592,6 +586,25 @@ function shiftHhmm(hhmm, deltaMin) {
   return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
 }
 
+// "HH:MM" → minutes-since-midnight (UAE). Returns NaN on a malformed value so a
+// bad row never matches the send window.
+function hhmmToMin(hhmm) {
+  const [h, m] = String(hhmm).split(":").map((x) => parseInt(x, 10));
+  if (Number.isNaN(h) || Number.isNaN(m)) return NaN;
+  return h * 60 + m;
+}
+
+// Catch-up window (minutes): an enabled (group, session) auto-sends on any tick
+// from its configured send-minute up to this many minutes later, instead of only
+// the exact minute. This makes the scheduler resilient to a transient DB/DNS blip
+// or a brief restart at the send-minute — a failed tick releases its claim and a
+// later tick within the window retries. The atomic per-day claim still guarantees
+// send-once. Kept small so a long outage never fires a stale, hours-late send.
+const NEWS_SEND_WINDOW_MIN = (() => {
+  const n = Number(process.env.NEWS_SEND_WINDOW_MIN);
+  return Number.isFinite(n) && n >= 1 ? Math.min(120, Math.trunc(n)) : 10;
+})();
+
 let _sessionTickRunning = false;
 
 /**
@@ -599,15 +612,16 @@ let _sessionTickRunning = false;
  *   1. Coalesces a single scrape when any enabled session's scrape-minute is now
  *      (10 min before send by default) so figures are fresh — runNewsScrape
  *      self-guards overlap + the upstream 429 rate limit.
- *   2. For each (group, session) whose send-minute is exactly now and that hasn't
- *      sent today: selects upcoming-today events for the session currencies
- *      (🔴→🟠, max 5), formats the session message, and sends to that one group
- *      via the existing send pipeline (rate cap, outbox, per-event dedup),
- *      attributed to "News Bot".
+ *   2. For each (group, session) within its send window (the configured minute up
+ *      to NEWS_SEND_WINDOW_MIN later) that hasn't sent today: selects today's
+ *      session events (all currencies, 🔴→🟠, max 5), formats the session
+ *      message, and sends to that one group via the existing send pipeline (rate
+ *      cap, outbox, per-event dedup), attributed to "News Bot".
  *
- * Strict "exact send minute" semantics (no late sends): a claimed day-stamp
- * (claimSessionSend) makes the second tick in the minute a no-op. Never throws —
- * the Phase-4 interval must keep ticking.
+ * Send-once is guaranteed by the atomic per-day claim (claimSessionSend), so the
+ * catch-up window only ever results in ONE send per (group, session) per day —
+ * but a transient failure within the window releases the claim and retries on a
+ * later tick. Never throws — the Phase-4 interval must keep ticking.
  */
 export async function runSessionBroadcasts(trigger = "tick") {
   if (_sessionTickRunning) return { ok: false, reason: "overlap" };
@@ -642,13 +656,23 @@ export async function runSessionBroadcasts(trigger = "tick") {
     for (const g of groups) {
       for (const key of ["london", "us"]) {
         if (!g[`${key}_enabled`]) continue;
-        if (g[`${key}_send_time`] !== nowHhmm) continue;
+        // Fire on any tick within [send_time, send_time + window). The per-day
+        // claim below makes this send-once; the window is what survives a blip at
+        // the exact minute. (% 1440 keeps a near-midnight send time from wrapping
+        // wrong; a tick BEFORE the send time yields diff ≈ 1440-ish → skipped.)
+        const sendMin = hhmmToMin(g[`${key}_send_time`]);
+        const diffMin = (hhmmToMin(nowHhmm) - sendMin + 1440) % 1440;
+        if (!(Number.isFinite(sendMin) && diffMin < NEWS_SEND_WINDOW_MIN)) continue;
         // Cheap skip if already sent today (the atomic claim is the real guard).
         // (g[`${key}_last_sent_on`] is a Date or null; compare loosely below.)
 
-        // US excludes anything London already sent today, so a news item never
-        // appears in both sessions ("London news must NOT repeat in US").
-        const selected = await buildSessionSelection(sessionId, key);
+        // Auto-send dispatches the SAME set the console box shows and the manual
+        // send uses — ALL of today's high/medium events for the session (released
+        // + upcoming), so nothing released earlier in the day is dropped. US still
+        // excludes anything London already sent today (london_sent dedup), so a
+        // news item never appears in both sessions. Per-event/group delivery dedup
+        // + the atomic per-day session claim keep this from ever double-sending.
+        const selected = await buildSessionTodayList(sessionId, key);
         if (!selected.length) {
           logger.info(
             { sessionId, groupJid: g.group_jid, session: key },

@@ -390,18 +390,28 @@ export async function listUpcomingTodayByCurrency(
   currencies,
   { excludeLondonSent = false } = {}
 ) {
+  // A null/empty `currencies` means "all currencies" — the session is scoped by
+  // its send window (London = morning, US = evening) rather than by currency, so
+  // every currency's high/medium events surface. A non-empty array still filters.
+  const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
+  const params = [sessionId];
+  let currencyClause = "";
+  if (hasCurrencyFilter) {
+    params.push(currencies);
+    currencyClause = `AND currency = ANY($${params.length})`;
+  }
   const { rows } = await pool.query(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
         AND impact IN ('high', 'medium')
-        AND currency = ANY($2)
+        ${currencyClause}
         AND event_time >= now()
         AND (event_time AT TIME ZONE 'Asia/Dubai')::date
             = (now() AT TIME ZONE 'Asia/Dubai')::date
         ${excludeLondonSent ? "AND london_sent = FALSE" : ""}
       ORDER BY event_time ASC, id ASC`,
-    [sessionId, currencies]
+    params
   );
   return rows;
 }
@@ -418,17 +428,25 @@ export async function listTodayByCurrency(
   currencies,
   { excludeLondonSent = false } = {}
 ) {
+  // null/empty `currencies` → all currencies (see listUpcomingTodayByCurrency).
+  const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
+  const params = [sessionId];
+  let currencyClause = "";
+  if (hasCurrencyFilter) {
+    params.push(currencies);
+    currencyClause = `AND currency = ANY($${params.length})`;
+  }
   const { rows } = await pool.query(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
         AND impact IN ('high', 'medium')
-        AND currency = ANY($2)
+        ${currencyClause}
         AND (event_time AT TIME ZONE 'Asia/Dubai')::date
             = (now() AT TIME ZONE 'Asia/Dubai')::date
         ${excludeLondonSent ? "AND london_sent = FALSE" : ""}
       ORDER BY event_time ASC, id ASC`,
-    [sessionId, currencies]
+    params
   );
   return rows;
 }
