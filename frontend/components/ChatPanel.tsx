@@ -27,6 +27,8 @@ import {
   Contact,
   RefreshCw,
   AlertCircle,
+  ChevronDown,
+  Reply,
 } from "lucide-react";
 import type { Chat, Message } from "@/lib/types";
 import { linkify } from "@/lib/linkify";
@@ -1972,10 +1974,35 @@ function Bubble({
   const me = m.fromMe;
   const time = formatMessageTime(m.ts);
   const [reactOpen, setReactOpen] = useState(false);
+  // WhatsApp-Web-style action menu: the ⌄ trigger opens a compact dropdown
+  // (React / Reply / Forward / Delete) instead of an always-visible icon row.
+  const [menuOpen, setMenuOpen] = useState(false);
   // Tap-to-reveal on touch devices. Desktop keeps hover (group-hover/bubble).
-  // On (hover: none) devices a tap on the bubble toggles the actions row so
+  // On (hover: none) devices a tap on the bubble toggles the menu trigger so
   // mobile users can reach Reply/React/Forward/Delete without long-press.
   const [touchActionsOpen, setTouchActionsOpen] = useState(false);
+
+  // Delete prompt — logic preserved verbatim from the previous toolbar button;
+  // only its trigger moved into the dropdown. Shared-inbox model: any agent can
+  // delete-for-everyone any outbound message (the company WhatsApp is the single
+  // team sender). Inbound can never be revoked (WhatsApp protocol); admin still
+  // gets the option on every row — the backend Baileys call no-ops on inbound ids.
+  const promptDelete = () => {
+    if (!onDelete) return;
+    const canDeleteForEveryone = me || isAdmin;
+    const choices: Array<{ label: string; scope: "me" | "everyone" }> = [
+      { label: "Delete for me", scope: "me" },
+    ];
+    if (canDeleteForEveryone) {
+      choices.push({ label: "Delete for everyone", scope: "everyone" });
+    }
+    const labels = choices.map((c, i) => `${i + 1}. ${c.label}`).join("\n");
+    const pick = prompt(`Delete?\n${labels}\nType 1${choices.length > 1 ? " or 2" : ""}:`);
+    const idx = Number(pick) - 1;
+    if (Number.isFinite(idx) && choices[idx]) {
+      onDelete(choices[idx].scope);
+    }
+  };
   const isTouch = useMemo(() => {
     if (typeof window === "undefined" || !window.matchMedia) return false;
     return window.matchMedia("(hover: none)").matches;
@@ -2065,130 +2092,162 @@ function Bubble({
             onClick={(e) => {
               e.stopPropagation();
               setTouchActionsOpen(false);
+              setMenuOpen(false);
+              setReactOpen(false);
             }}
           />
         )}
-        <div
-          className={clsx(
-            "absolute -top-3 transition-opacity flex gap-1.5 z-30",
-            // Stay visible whenever the bubble is hovered, the touch
-            // actions sheet is open, OR the reaction picker is open.
-            // Without the reactOpen override the toolbar's
-            // `opacity-0 group-hover/bubble:opacity-100` gating collapsed
-            // the moment the cursor moved off the bubble into the emoji
-            // row below — the popup vanished mid-pick.
-            reactOpen || (isTouch && touchActionsOpen)
-              ? "opacity-100"
-              : "opacity-0 group-hover/bubble:opacity-100",
-            me ? "-left-1 flex-row-reverse" : "-right-1"
-          )}
-        >
-          {onReply && (
+        {/* WhatsApp-Web-style action menu. A single ⌄ trigger pinned to the
+            bubble's top-right corner, hidden by default and revealed on hover
+            (desktop) or bubble-tap (touch). Clicking it opens a compact
+            dropdown that REUSES the existing Reply / React / Forward / Delete
+            handlers verbatim — only the access pattern changed, no business
+            logic. Stays visible while the dropdown or the reaction picker is
+            open so neither vanishes mid-interaction. */}
+        {(onReply || onReact || onForward || onDelete) && (
+          <div
+            className={clsx(
+              "absolute top-0.5 right-0.5 z-30 transition-opacity duration-150",
+              menuOpen || reactOpen || (isTouch && touchActionsOpen)
+                ? "opacity-100"
+                : "opacity-0 group-hover/bubble:opacity-100"
+            )}
+          >
             <button
               type="button"
-              onClick={onReply}
-              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-7 h-7 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
-              title="reply"
-              aria-label="reply"
-            >
-              ↩
-            </button>
-          )}
-          {onReact && (
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setReactOpen((v) => !v)}
-                className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-7 h-7 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
-                title="react"
-                aria-label="react"
-              >
-                <SmilePlus size={11} />
-              </button>
-              {reactOpen && (
-                <>
-                  <div className="fixed inset-0 z-30" onClick={() => setReactOpen(false)} />
-                  {/* Picker pops UPWARD from the smile button (`bottom-full
-                      mb-1`) so it never overlaps the bubble's sender name,
-                      message body, or timestamp. Side-anchoring is chosen
-                      so the picker always grows toward the chat center,
-                      never toward the screen edge — otherwise an incoming
-                      bubble near the left edge of a narrow viewport
-                      clipped the picker off-screen. WhatsApp Web parity:
-                        outgoing (me, bubble on right) → pin picker's
-                          right edge to anchor (`right-0`), grow LEFT;
-                        incoming (!me, bubble on left)  → pin picker's
-                          left edge  to anchor (`left-0`),  grow RIGHT. */}
-                  <div
-                    className={clsx(
-                      "absolute z-40 bottom-full mb-1 max-w-[calc(100vw-1rem)] bg-bg-surface border border-border-subtle rounded-full shadow-lg px-1.5 py-1 flex gap-0.5",
-                      me ? "right-0" : "left-0"
-                    )}
-                  >
-                    {["👍", "❤️", "😂", "😮", "😢", "🙏"].map((emoji) => (
-                      <button
-                        key={emoji}
-                        type="button"
-                        onClick={() => {
-                          setReactOpen(false);
-                          onReact(emoji);
-                        }}
-                        className="text-[20px] leading-none hover:scale-125 active:scale-110 transition-transform px-1.5 py-0.5 touch-manipulation"
-                      >
-                        {emoji}
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-          {onForward && (
-            <button
-              type="button"
-              onClick={onForward}
-              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-7 h-7 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
-              title="forward"
-              aria-label="forward"
-            >
-              <Forward size={11} />
-            </button>
-          )}
-          {onDelete && (
-            <button
-              type="button"
-              onClick={() => {
-                // Shared-inbox model: any agent can delete-for-everyone any
-                // outbound message (the company WhatsApp is the single
-                // sender for the team, so "who in the team typed it"
-                // doesn't gate the revoke). Inbound messages can never be
-                // revoked — WhatsApp protocol only lets the original
-                // sender recall. Admin gets the option on every row; the
-                // backend Baileys call simply no-ops on inbound msgIds.
-                const canDeleteForEveryone = me || isAdmin;
-                const choices: Array<{ label: string; scope: "me" | "everyone" }> = [
-                  { label: "Delete for me", scope: "me" },
-                ];
-                if (canDeleteForEveryone) {
-                  choices.push({ label: "Delete for everyone", scope: "everyone" });
-                }
-                // Cheap prompt — replace with a proper menu when we add a
-                // shared bubble-actions popover library.
-                const labels = choices.map((c, i) => `${i + 1}. ${c.label}`).join("\n");
-                const pick = prompt(`Delete?\n${labels}\nType 1${choices.length > 1 ? " or 2" : ""}:`);
-                const idx = Number(pick) - 1;
-                if (Number.isFinite(idx) && choices[idx]) {
-                  onDelete(choices[idx].scope);
-                }
+              onClick={(e) => {
+                e.stopPropagation();
+                setReactOpen(false);
+                setMenuOpen((v) => !v);
               }}
-              className="bg-bg-elevated border border-border-subtle text-text-tertiary hover:text-red-500 rounded-full w-7 h-7 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
-              title="delete"
-              aria-label="delete"
+              className="bg-bg-elevated/90 backdrop-blur-sm border border-border-subtle text-text-tertiary hover:text-text-accent rounded-full w-6 h-6 inline-flex items-center justify-center shadow active:scale-95 touch-manipulation"
+              title="Message actions"
+              aria-label="Message actions"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
             >
-              <Trash2 size={11} />
+              <ChevronDown size={15} />
             </button>
-          )}
-        </div>
+
+            {/* Dropdown — opens downward from the trigger, right-aligned for
+                both sides so it always grows toward the chat center. */}
+            {menuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setMenuOpen(false);
+                  }}
+                />
+                <div
+                  role="menu"
+                  className={clsx(
+                    "absolute top-full right-0 mt-1 z-40 min-w-[176px] overflow-hidden",
+                    "rounded-xl border border-border-subtle bg-bg-elevated py-1 shadow-lg",
+                    "origin-top-right animate-[wa-menu-in_120ms_ease-out]"
+                  )}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {onReact && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setReactOpen(true);
+                      }}
+                      className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                    >
+                      <SmilePlus size={16} className="opacity-80" />
+                      React
+                    </button>
+                  )}
+                  {onReply && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onReply();
+                      }}
+                      className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                    >
+                      <Reply size={16} className="opacity-80" />
+                      Reply
+                    </button>
+                  )}
+                  {onForward && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onForward();
+                      }}
+                      className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                    >
+                      <Forward size={16} className="opacity-80" />
+                      Forward
+                    </button>
+                  )}
+                  {onDelete && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        promptDelete();
+                      }}
+                      className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-red-500 hover:bg-wa-hover transition-colors touch-manipulation"
+                    >
+                      <Trash2 size={16} className="opacity-90" />
+                      Delete
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* Quick-reaction picker — opened by the dropdown's "React" item.
+                Pops DOWNWARD from the trigger, right-anchored so it grows toward
+                the chat center and never clips off a narrow viewport edge. Same
+                six emojis + same onReact(emoji) call as before. */}
+            {onReact && reactOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setReactOpen(false);
+                  }}
+                />
+                <div
+                  className={clsx(
+                    "absolute top-full right-0 mt-1 z-40 max-w-[calc(100vw-1rem)]",
+                    "bg-bg-surface border border-border-subtle rounded-full shadow-lg px-1.5 py-1 flex gap-0.5",
+                    "origin-top-right animate-[wa-menu-in_120ms_ease-out]"
+                  )}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {["👍", "❤️", "😂", "😮", "😢", "🙏"].map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => {
+                        setReactOpen(false);
+                        onReact(emoji);
+                      }}
+                      className="text-[20px] leading-none hover:scale-125 active:scale-110 transition-transform px-1.5 py-0.5 touch-manipulation"
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
         {senderLabel && (savedSender || senderLabel.phone || senderLabel.name) && (
           <div className="mb-0.5 flex items-baseline gap-1.5 text-[13px] leading-tight">
             {savedSender ? (

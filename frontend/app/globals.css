@@ -295,3 +295,18 @@ select:focus-visible {
     padding-top: max(env(safe-area-inset-top), 16px);
   }
 }
+
+/* WhatsApp-Web-style message-action dropdown / quick-react picker entrance.
+   A short fade + scale from the top-right origin so the menu feels like it
+   springs from its ⌄ trigger. Referenced via Tailwind's arbitrary-value
+   utility `animate-[wa-menu-in_120ms_ease-out]` on the popover container. */
+@keyframes wa-menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
