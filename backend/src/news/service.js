@@ -229,11 +229,10 @@ export async function runNewsScrape(trigger = "interval") {
 
 // Group messages quote the release time in UAE time (Asia/Dubai, UTC+4).
 const NEWS_TIMEZONE = process.env.NEWS_TIMEZONE || "Asia/Dubai";
-// Max events per message. Default raised to 20 (the hard ceiling) so the added
-// 🟡 low/yellow-major events actually appear instead of being squeezed out by the
-// high/medium band under the old cap of 5. Lower NEWS_MESSAGE_MAX for shorter
-// messages. Selection priority (high→medium→low) still decides what's kept if a
-// day ever exceeds the cap.
+// Max events per message. Default 20 (the hard ceiling) so a busy day's full
+// high/medium set fits in one broadcast. Lower NEWS_MESSAGE_MAX for shorter
+// messages. Selection priority (high→medium) decides what's kept if a day ever
+// exceeds the cap.
 const NEWS_MESSAGE_MAX = (() => {
   const n = Number(process.env.NEWS_MESSAGE_MAX);
   return Number.isFinite(n) ? Math.min(20, Math.max(1, Math.trunc(n))) : 20;
@@ -427,12 +426,12 @@ export function selectNewsMessageEvents(events, max = NEWS_MESSAGE_MAX) {
  * Events are sorted by UAE time. Bold uses WhatsApp's single-asterisk syntax.
  * Actual values are never shown (Forecast/Previous only).
  */
-export function formatMessage(events) {
+export function formatMessage(events, heading = "📊 *Forex News Today*") {
   const sorted = (events || [])
     .filter((e) => e && String(e.title || "").trim())
     .sort(byEventTime);
 
-  const lines = ["📊 *Forex News Today*", ""];
+  const lines = [heading, ""];
   for (const ev of sorted) {
     lines.push(...eventBlockLines(ev), "");
   }
@@ -505,15 +504,21 @@ export function assignSession(ev) {
 // name). No userId — it's not a human operator.
 const NEWS_BOT_PROFILE = { userId: null, role: "bot", displayName: "News Bot" };
 
+// Session-named headings so a broadcast announces its session instead of the
+// generic "Forex News Today" — recipients can tell a London brief from a US one.
+const NEWS_SESSION_HEADING = {
+  london: "🇬🇧 *London Session — Forex News*",
+  us: "🇺🇸 *US Session — Forex News*",
+};
+
 /**
- * The scheduled session message. The body is identical to the manual broadcast
- * (the session only governs WHICH events/groups/times apply, not the wording),
- * so this is a thin wrapper over formatMessage kept for the existing callers.
- * `sessionKey` is retained for signature compatibility but no longer affects the
- * text.
+ * The scheduled/manual session message. Same body as the generic broadcast but
+ * with a session-named heading (🇬🇧 London / 🇺🇸 US) so recipients can tell which
+ * session the brief is for. Shared by the preview, the manual send, and the
+ * auto-send so the wording never drifts.
  */
 export function formatSessionMessage(sessionKey, events) {
-  return formatMessage(events);
+  return formatMessage(events, NEWS_SESSION_HEADING[sessionKey] || "📊 *Forex News Today*");
 }
 
 /**

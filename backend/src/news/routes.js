@@ -5,10 +5,10 @@
 //   GET    /api/news/groups/available  admin: real WA groups not yet curated
 //   POST   /api/news/groups            admin: add a group to the picker
 //   DELETE /api/news/groups/:id        admin: remove a group
-//   POST   /api/news/send              operator/admin: dispatch events → groups
+//   POST   /api/news/send              admin: dispatch events → groups
 //
-// Reads need only a session. The single real-world side effect (/send) carries
-// the full requireAuth → requireCsrf → requireRole stack. Every query scopes by
+// The whole module is admin-only — every route stacks requireAuth → requireRole
+// ("admin"); mutations additionally carry requireCsrf. Every query scopes by
 // the company session id (C6). The router NEVER imports Baileys directly — all
 // sending goes through service.js → sessionManager.sendText (C3).
 
@@ -127,6 +127,7 @@ function rowToEvent(r) {
 router.get(
   "/released-today",
   requireAuth(),
+  requireRole("admin"),
   asyncRoute(async (req, res) => {
     const session = await requireSession(res);
     if (!session) return;
@@ -149,6 +150,7 @@ router.get(
 router.get(
   "/groups",
   requireAuth(),
+  requireRole("admin"),
   asyncRoute(async (req, res) => {
     const session = await requireSession(res);
     if (!session) return;
@@ -238,6 +240,7 @@ router.patch(
 router.get(
   "/session/:key",
   requireAuth(),
+  requireRole("admin"),
   asyncRoute(async (req, res) => {
     const session = await requireSession(res);
     if (!session) return;
@@ -264,7 +267,7 @@ router.post(
   "/session/:key/send",
   requireAuth(),
   requireCsrf(),
-  requireRole("operator", "admin"),
+  requireRole("admin"),
   asyncRoute(async (req, res) => {
     const session = await requireSession(res);
     if (!session) return;
@@ -312,7 +315,7 @@ router.post(
   "/refresh",
   requireAuth(),
   requireCsrf(),
-  requireRole("operator", "admin"),
+  requireRole("admin"),
   asyncRoute(async (req, res) => {
     const result = await runNewsScrape("manual");
     res.json(result);
@@ -325,7 +328,7 @@ router.post(
   "/send",
   requireAuth(),
   requireCsrf(),
-  requireRole("operator", "admin"),
+  requireRole("admin"),
   asyncRoute(async (req, res) => {
     const session = await requireSession(res);
     if (!session) return;

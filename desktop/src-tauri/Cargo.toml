@@ -1,0 +1,32 @@
+[package]
+name = "fourxbo-desktop"
+version = "1.0.0"
+description = "4XBO Support — Windows desktop client (thin wrapper around the live web app)"
+authors = ["4XBO"]
+edition = "2021"
+rust-version = "1.77.2"
+
+# The library that `main.rs` calls into. Keeping the entry point in a lib also
+# keeps the door open for a future mobile target without restructuring.
+[lib]
+name = "fourxbo_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# `tray-icon` feature is required for the system tray.
+tauri = { version = "2", features = ["tray-icon"] }
+# Native desktop glue only — no backend, no networking beyond a TCP reachability probe.
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
+
+# Smaller, faster release binaries for a thin client.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

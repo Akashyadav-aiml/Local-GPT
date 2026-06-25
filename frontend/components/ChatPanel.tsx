@@ -1,5 +1,6 @@
 "use client";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import clsx from "clsx";
 import {
   Paperclip,
@@ -1940,6 +1941,125 @@ function RetryButton({ onRetry }: { onRetry?: () => void }) {
   );
 }
 
+// Viewport-aware popover anchored to a trigger element. Renders through a portal
+// to <body> with fixed positioning so it can never be clipped by an ancestor's
+// `overflow` (the chat message list scrolls) or pushed off-screen on a narrow /
+// split-screen viewport. On open — and on every resize / scroll — it measures the
+// trigger against the live viewport and:
+//   • opens below the trigger, flipping above when there's no room below;
+//   • right-aligns to the trigger (the menu's established look — it grows toward
+//     the chat centre), flipping to left-align when that would spill off-screen;
+//   • clamps both axes to an 8px margin as a final never-clip guarantee.
+// `transform-origin` tracks the resolved side so the existing wa-menu-in scale-in
+// still springs from the trigger corner. All markup/classes come from the caller,
+// so appearance and behaviour are unchanged — only the positioning mechanism.
+const useIsoLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+type AnchoredPopoverPos = { top: number; left: number; origin: string };
+
+function AnchoredPopover({
+  anchorRef,
+  open,
+  onClose,
+  className,
+  role,
+  children,
+}: {
+  anchorRef: RefObject<HTMLElement>;
+  open: boolean;
+  onClose: () => void;
+  className?: string;
+  role?: string;
+  children: ReactNode;
+}) {
+  const popRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<AnchoredPopoverPos | null>(null);
+
+  useIsoLayoutEffect(() => {
+    if (!open) {
+      setPos(null);
+      return;
+    }
+    const compute = () => {
+      const anchor = anchorRef.current;
+      const pop = popRef.current;
+      if (!anchor || !pop) return;
+      const t = anchor.getBoundingClientRect();
+      const w = pop.offsetWidth;
+      const h = pop.offsetHeight;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const M = 8; // viewport safety margin
+      const GAP = 4; // matches the previous mt-1 trigger offset
+
+      // Vertical: below by default; flip above when it would overflow the bottom
+      // and there's room above. Clamp so it can never leave the viewport.
+      let top = t.bottom + GAP;
+      let vSide = "top";
+      if (top + h > vh - M && t.top - GAP - h >= M) {
+        top = t.top - GAP - h;
+        vSide = "bottom";
+      }
+      top = Math.min(Math.max(top, M), Math.max(M, vh - h - M));
+
+      // Horizontal: right-align to the trigger (grows left, the existing look).
+      // Flip to left-align if that spills off the left edge. Clamp last.
+      let left = t.right - w;
+      let hSide = "right";
+      if (left < M) {
+        left = t.left;
+        hSide = "left";
+      }
+      left = Math.min(Math.max(left, M), Math.max(M, vw - w - M));
+
+      setPos({ top, left, origin: `${vSide} ${hSide}` });
+    };
+    compute();
+    window.addEventListener("resize", compute);
+    // capture:true — inner scroll containers' scroll events don't bubble, but
+    // they're observable during the capture phase, keeping the menu pinned.
+    window.addEventListener("scroll", compute, true);
+    return () => {
+      window.removeEventListener("resize", compute);
+      window.removeEventListener("scroll", compute, true);
+    };
+  }, [open, anchorRef]);
+
+  if (!open || typeof document === "undefined") return null;
+
+  return createPortal(
+    <>
+      <div
+        className="fixed inset-0 z-[55]"
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose();
+        }}
+      />
+      <div
+        ref={popRef}
+        role={role}
+        onClick={(e) => e.stopPropagation()}
+        className={clsx("z-[60]", className)}
+        style={{
+          position: "fixed",
+          top: pos?.top ?? 0,
+          left: pos?.left ?? 0,
+          transformOrigin: pos?.origin ?? "top right",
+          // Hidden for the one layout pass before measurements exist so it never
+          // flashes at the wrong spot; useIsoLayoutEffect positions it before
+          // paint, so wa-menu-in still animates from the correct origin.
+          visibility: pos ? "visible" : "hidden",
+        }}
+      >
+        {children}
+      </div>
+    </>,
+    document.body
+  );
+}
+
 function Bubble({
   sessionId,
   m,
@@ -1981,6 +2101,9 @@ function Bubble({
   // On (hover: none) devices a tap on the bubble toggles the menu trigger so
   // mobile users can reach Reply/React/Forward/Delete without long-press.
   const [touchActionsOpen, setTouchActionsOpen] = useState(false);
+  // Ref to the ⌄ trigger so the portaled action popovers can measure it and
+  // anchor themselves to the viewport (see AnchoredPopover).
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
 
   // Delete prompt — logic preserved verbatim from the previous toolbar button;
   // only its trigger moved into the dropdown. Shared-inbox model: any agent can
@@ -2114,6 +2237,7 @@ function Bubble({
             )}
           >
             <button
+              ref={menuTriggerRef}
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
@@ -2129,123 +2253,107 @@ function Bubble({
               <ChevronDown size={15} />
             </button>
 
-            {/* Dropdown — opens downward from the trigger, right-aligned for
-                both sides so it always grows toward the chat center. */}
-            {menuOpen && (
-              <>
-                <div
-                  className="fixed inset-0 z-30"
-                  onClick={(e) => {
-                    e.stopPropagation();
+            {/* Dropdown (React / Reply / Forward / Delete). Rendered through
+                AnchoredPopover so it's portaled to <body> with viewport-aware
+                fixed positioning — never clipped by the scrolling message list
+                nor pushed off a narrow / split-screen viewport. Items + handlers
+                are unchanged. */}
+            <AnchoredPopover
+              anchorRef={menuTriggerRef}
+              open={menuOpen}
+              onClose={() => setMenuOpen(false)}
+              role="menu"
+              className={clsx(
+                "min-w-[176px] max-w-[calc(100vw-1rem)] overflow-hidden",
+                "rounded-xl border border-border-subtle bg-bg-elevated py-1 shadow-lg",
+                "animate-[wa-menu-in_120ms_ease-out]"
+              )}
+            >
+              {onReact && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
                     setMenuOpen(false);
+                    setReactOpen(true);
                   }}
-                />
-                <div
-                  role="menu"
-                  className={clsx(
-                    "absolute top-full right-0 mt-1 z-40 min-w-[176px] overflow-hidden",
-                    "rounded-xl border border-border-subtle bg-bg-elevated py-1 shadow-lg",
-                    "origin-top-right animate-[wa-menu-in_120ms_ease-out]"
-                  )}
-                  onClick={(e) => e.stopPropagation()}
+                  className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
                 >
-                  {onReact && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        setReactOpen(true);
-                      }}
-                      className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
-                    >
-                      <SmilePlus size={16} className="opacity-80" />
-                      React
-                    </button>
-                  )}
-                  {onReply && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onReply();
-                      }}
-                      className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
-                    >
-                      <Reply size={16} className="opacity-80" />
-                      Reply
-                    </button>
-                  )}
-                  {onForward && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onForward();
-                      }}
-                      className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
-                    >
-                      <Forward size={16} className="opacity-80" />
-                      Forward
-                    </button>
-                  )}
-                  {onDelete && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        promptDelete();
-                      }}
-                      className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-red-500 hover:bg-wa-hover transition-colors touch-manipulation"
-                    >
-                      <Trash2 size={16} className="opacity-90" />
-                      Delete
-                    </button>
-                  )}
-                </div>
-              </>
-            )}
+                  <SmilePlus size={16} className="opacity-80" />
+                  React
+                </button>
+              )}
+              {onReply && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onReply();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                >
+                  <Reply size={16} className="opacity-80" />
+                  Reply
+                </button>
+              )}
+              {onForward && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onForward();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                >
+                  <Forward size={16} className="opacity-80" />
+                  Forward
+                </button>
+              )}
+              {onDelete && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    promptDelete();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-red-500 hover:bg-wa-hover transition-colors touch-manipulation"
+                >
+                  <Trash2 size={16} className="opacity-90" />
+                  Delete
+                </button>
+              )}
+            </AnchoredPopover>
 
             {/* Quick-reaction picker — opened by the dropdown's "React" item.
-                Pops DOWNWARD from the trigger, right-anchored so it grows toward
-                the chat center and never clips off a narrow viewport edge. Same
-                six emojis + same onReact(emoji) call as before. */}
-            {onReact && reactOpen && (
-              <>
-                <div
-                  className="fixed inset-0 z-30"
-                  onClick={(e) => {
-                    e.stopPropagation();
+                Same six emojis + same onReact(emoji) call. Shares AnchoredPopover
+                so it's anchored to the trigger and viewport-clamped identically. */}
+            <AnchoredPopover
+              anchorRef={menuTriggerRef}
+              open={!!onReact && reactOpen}
+              onClose={() => setReactOpen(false)}
+              className={clsx(
+                "max-w-[calc(100vw-1rem)]",
+                "bg-bg-surface border border-border-subtle rounded-full shadow-lg px-1.5 py-1 flex gap-0.5",
+                "animate-[wa-menu-in_120ms_ease-out]"
+              )}
+            >
+              {["👍", "❤️", "😂", "😮", "😢", "🙏"].map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={() => {
                     setReactOpen(false);
+                    onReact?.(emoji);
                   }}
-                />
-                <div
-                  className={clsx(
-                    "absolute top-full right-0 mt-1 z-40 max-w-[calc(100vw-1rem)]",
-                    "bg-bg-surface border border-border-subtle rounded-full shadow-lg px-1.5 py-1 flex gap-0.5",
-                    "origin-top-right animate-[wa-menu-in_120ms_ease-out]"
-                  )}
-                  onClick={(e) => e.stopPropagation()}
+                  className="text-[20px] leading-none hover:scale-125 active:scale-110 transition-transform px-1.5 py-0.5 touch-manipulation"
                 >
-                  {["👍", "❤️", "😂", "😮", "😢", "🙏"].map((emoji) => (
-                    <button
-                      key={emoji}
-                      type="button"
-                      onClick={() => {
-                        setReactOpen(false);
-                        onReact(emoji);
-                      }}
-                      className="text-[20px] leading-none hover:scale-125 active:scale-110 transition-transform px-1.5 py-0.5 touch-manipulation"
-                    >
-                      {emoji}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
+                  {emoji}
+                </button>
+              ))}
+            </AnchoredPopover>
           </div>
         )}
         {senderLabel && (savedSender || senderLabel.phone || senderLabel.name) && (

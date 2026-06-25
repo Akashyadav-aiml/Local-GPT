@@ -404,10 +404,9 @@ export async function listUpcomingTodayByCurrency(
   { excludeLondonSent = false } = {}
 ) {
   // The broadcast is scoped to the caller's currency allow-list (USD/EUR/GBP by
-  // default — see NEWS_CURRENCIES in service.js) for EVERY impact level. Low
-  // ("yellow") events are additionally required to carry a Forecast/Previous
-  // figure, so data-less speeches/auctions are dropped; high/medium are always
-  // kept. A null/empty `currencies` would mean "all currencies" (fallback).
+  // default — see NEWS_CURRENCIES in service.js) and to high/medium impact only.
+  // Low ("yellow") events are excluded from session broadcasts entirely. A
+  // null/empty `currencies` would mean "all currencies" (fallback).
   const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
   const params = [sessionId];
   let currencyClause = "";
@@ -419,13 +418,7 @@ export async function listUpcomingTodayByCurrency(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
-        AND (
-          impact IN ('high', 'medium')
-          OR (
-            impact = 'low'
-            AND (NULLIF(forecast, '') IS NOT NULL OR NULLIF(previous, '') IS NOT NULL)
-          )
-        )
+        AND impact IN ('high', 'medium')
         ${currencyClause}
         AND event_time >= now()
         AND (event_time AT TIME ZONE 'Asia/Dubai')::date
@@ -449,8 +442,8 @@ export async function listTodayByCurrency(
   currencies,
   { excludeLondonSent = false } = {}
 ) {
-  // Currency allow-list applies to every impact (see listUpcomingTodayByCurrency);
-  // low events additionally require a Forecast/Previous figure.
+  // Currency allow-list + high/medium impact only (see listUpcomingTodayByCurrency);
+  // low ("yellow") events are excluded from session broadcasts.
   const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
   const params = [sessionId];
   let currencyClause = "";
@@ -462,13 +455,7 @@ export async function listTodayByCurrency(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
-        AND (
-          impact IN ('high', 'medium')
-          OR (
-            impact = 'low'
-            AND (NULLIF(forecast, '') IS NOT NULL OR NULLIF(previous, '') IS NOT NULL)
-          )
-        )
+        AND impact IN ('high', 'medium')
         ${currencyClause}
         AND (event_time AT TIME ZONE 'Asia/Dubai')::date
             = (now() AT TIME ZONE 'Asia/Dubai')::date

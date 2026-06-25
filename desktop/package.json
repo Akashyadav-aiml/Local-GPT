@@ -1,0 +1,15 @@
+{
+  "name": "fourxbo-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "4XBO Support — Windows desktop client. A thin Tauri wrapper around the live production web app (https://chat.4xbo.com). No backend, database, or app logic is bundled or duplicated.",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "icon": "tauri icon icons/app-icon.png"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

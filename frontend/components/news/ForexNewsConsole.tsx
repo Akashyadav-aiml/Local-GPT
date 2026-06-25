@@ -32,12 +32,15 @@ import {
 
 const POLL_MS = 60_000;
 
-// Token-only impact styling (no hex in components — house convention).
+// Impact-dot color — token-only (no hardcoded hex; house convention). These
+// tokens resolve to the requested values exactly: low → #FFFFFF (white,
+// --text-primary), medium → #FACC15 (--text-accent), high → #EF4444
+// (--status-offline). A missing/invalid impact falls back to white at the call site.
 const IMPACT_DOT: Record<NewsImpact, string> = {
-  high: "bg-text-accent",
-  medium: "bg-status-away",
-  low: "bg-text-tertiary",
-  holiday: "bg-text-disabled",
+  high: "bg-status-offline",
+  medium: "bg-text-accent",
+  low: "bg-text-primary",
+  holiday: "bg-text-primary",
 };
 
 // Per-session presentation: flag, title, the canonical UAE send-time hint.
@@ -124,6 +127,14 @@ export default function ForexNewsConsole() {
       setFetching(false);
     }
   }, [loadGroups]);
+
+  // RBAC: Forex News is an admin-only module — the sidebar item is hidden for
+  // non-admins and every /api/news route is admin-gated server-side. Block here
+  // too (mirrors the admin pages, e.g. /admin/users) so a direct visit to
+  // /news-bot shows "Admin only." instead of the console.
+  if (user && user.role !== "admin") {
+    return <div className="max-w-2xl mx-auto px-6 py-8 text-text-accent">Admin only.</div>;
+  }
 
   return (
     <div className="h-full flex flex-col">
@@ -335,6 +346,7 @@ function SessionPanel({
               <thead>
                 <tr className="text-[11px] uppercase tracking-wide text-text-tertiary text-left">
                   <th className="font-medium py-1.5 pr-2">Time</th>
+                  <th className="font-medium py-1.5 pr-2">Impact</th>
                   <th className="font-medium py-1.5 pr-2">Cur.</th>
                   <th className="font-medium py-1.5 pr-2">Event</th>
                   <th className="font-medium py-1.5 whitespace-nowrap">Forecast · Prev</th>
@@ -347,10 +359,12 @@ function SessionPanel({
                       {fmtUaeTime(e.eventTime)}
                     </td>
                     <td className="py-1.5 pr-2">
-                      <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                        <span className={`w-1.5 h-1.5 rounded-full ${IMPACT_DOT[e.impact]}`} />
-                        {e.currency || "—"}
+                      <span className="flex h-5 items-center">
+                        <span className={`w-2 h-2 rounded-full ${IMPACT_DOT[e.impact] || "bg-text-primary"}`} />
                       </span>
+                    </td>
+                    <td className="py-1.5 pr-2 whitespace-nowrap">
+                      {e.currency || "—"}
                     </td>
                     <td className="py-1.5 pr-2 text-text-primary">{e.title}</td>
                     {/* Forecast · Prev — Actual is never shown in the session cards. */}

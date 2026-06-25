@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "remote-notifications",
+  "description": "Grant the live web app origin access to NATIVE NOTIFICATIONS ONLY, so the in-page notification bridge can raise OS toasts. No other Tauri command is exposed to the remote site.",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["https://chat.4xbo.com", "https://chat.4xbo.com/**"]
+  },
+  "permissions": ["notification:default"]
+}
