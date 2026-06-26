@@ -83,6 +83,26 @@ const ACCEPT_FILES =
   "application/vnd.openxmlformats-officedocument.presentationml.presentation," +
   "text/plain,text/csv";
 
+// Clipboard-paste attachment support (additive). Only images + PDF may be pasted
+// into the composer; anything else is ignored so paste behaves exactly as before.
+// `image/jpg` is a non-standard alias some tools emit — accepted defensively.
+const PASTE_ATTACHMENT_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+]);
+
+// Human-readable size for the pasted-attachment preview chip.
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function isAllowedFile(f: File) {
   const m = f.type || "";
   if (m.startsWith("image/")) return true;
@@ -487,6 +507,36 @@ export default function ChatPanel({
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
+  // --- Clipboard paste attachment (additive) --------------------------------
+  // A single pasted image/PDF staged in the composer until the user hits Enter /
+  // Send. Sending reuses the existing sendFile() media pipeline unchanged (the
+  // composer text becomes the caption), so there is NO API or message-flow change.
+  // `url` is an object URL for the image thumbnail (null for PDF), always revoked
+  // on remove / send / chat-switch / unmount to avoid leaks.
+  const [pastedAttachment, setPastedAttachment] = useState<{
+    file: File;
+    url: string | null;
+    isImage: boolean;
+  } | null>(null);
+  const pastedUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    pastedUrlRef.current = pastedAttachment?.url ?? null;
+  }, [pastedAttachment]);
+  // Drop a half-composed paste when the active chat changes (it belonged to the
+  // previous conversation) and revoke its preview URL.
+  useEffect(() => {
+    setPastedAttachment((cur) => {
+      if (cur?.url) URL.revokeObjectURL(cur.url);
+      return null;
+    });
+  }, [chat.id]);
+  // Final memory-leak guard: revoke the last preview URL on unmount.
+  useEffect(
+    () => () => {
+      if (pastedUrlRef.current) URL.revokeObjectURL(pastedUrlRef.current);
+    },
+    []
+  );
   // Snapshot of scroll geometry taken right before a load-earlier
   // request fires. Consumed by the auto-scroll effect AFTER the
   // prepended messages render so we can adjust scrollTop by the height
@@ -934,6 +984,66 @@ export default function ChatPanel({
     }
   }
 
+  // Remove the staged paste (X button); revoke its preview URL.
+  function clearPastedAttachment() {
+    setPastedAttachment((cur) => {
+      if (cur?.url) URL.revokeObjectURL(cur.url);
+      return null;
+    });
+  }
+
+  // Turn a clipboard blob into a staged attachment. Reuses isAllowedFile so the
+  // same allow-list/limits as the paperclip apply; screenshots arrive unnamed, so
+  // synthesize a filename. Returns true when it staged something.
+  function stagePastedFile(blob: File): boolean {
+    const type = blob.type || "";
+    if (!PASTE_ATTACHMENT_TYPES.has(type)) return false;
+    const isImage = type.startsWith("image/");
+    let file = blob;
+    if (!file.name) {
+      const ext = type === "application/pdf" ? "pdf" : type.split("/")[1] || "bin";
+      file = new File([blob], `pasted-${Date.now()}.${ext}`, { type });
+    }
+    if (!isAllowedFile(file)) return false;
+    setPastedAttachment((cur) => {
+      if (cur?.url) URL.revokeObjectURL(cur.url);
+      return { file, url: isImage ? URL.createObjectURL(file) : null, isImage };
+    });
+    return true;
+  }
+
+  // Composer paste handler. Stages the first supported image/PDF on the clipboard.
+  // Never calls preventDefault, so accompanying plain text still pastes into the
+  // textarea (preserve-text requirement); a file item inserts nothing into a
+  // textarea by default, so there's no duplicate content.
+  function onComposerPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind !== "file") continue;
+      if (!PASTE_ATTACHMENT_TYPES.has(it.type || "")) continue;
+      const blob = it.getAsFile();
+      if (blob && stagePastedFile(blob)) break;
+    }
+  }
+
+  // Unified send for Enter / Send button. With a staged paste it routes through
+  // the existing sendFile() (caption = composer text); otherwise the existing
+  // sendText(). The staged preview is cleared optimistically (mirrors how the text
+  // input clears on send); sendFile's own try/catch handles upload failures.
+  function sendComposer() {
+    if (sending) return;
+    const staged = pastedAttachment;
+    if (staged) {
+      setPastedAttachment(null);
+      if (staged.url) URL.revokeObjectURL(staged.url);
+      sendFile(staged.file);
+      return;
+    }
+    sendText();
+  }
+
   const displayName = prettyName(chat.name || chat.id);
 
   return (
@@ -1192,6 +1302,41 @@ export default function ChatPanel({
           />
         </div>
       )}
+      {pastedAttachment && (
+        <div className="bg-wa-header px-3 py-2 border-t border-wa-divider flex items-center gap-3">
+          {pastedAttachment.isImage && pastedAttachment.url ? (
+            <img
+              src={pastedAttachment.url}
+              alt={pastedAttachment.file.name}
+              className="w-12 h-12 rounded-md object-cover border border-wa-divider shrink-0"
+            />
+          ) : (
+            <div className="w-12 h-12 rounded-md bg-wa-panel border border-wa-divider flex items-center justify-center shrink-0">
+              <FileText size={22} className="text-wa-text-muted" />
+            </div>
+          )}
+          <div className="flex-1 min-w-0">
+            <div className="text-[13px] text-wa-text truncate">
+              {pastedAttachment.file.name}
+            </div>
+            <div className="text-[11px] text-wa-text-muted">
+              {pastedAttachment.isImage ? "Image" : "PDF"}
+              {pastedAttachment.file.size
+                ? ` · ${formatBytes(pastedAttachment.file.size)}`
+                : ""}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={clearPastedAttachment}
+            className="text-wa-text-muted hover:text-wa-text shrink-0"
+            aria-label="remove attachment"
+            title="remove attachment"
+          >
+            ×
+          </button>
+        </div>
+      )}
       <div className="bg-wa-header flex items-end gap-1.5 sm:gap-2 px-2 sm:px-4 pt-2.5 pb-[max(env(safe-area-inset-bottom),0.625rem)]">
         <button
           onClick={() => setEmojiOpen((v) => !v)}
@@ -1318,6 +1463,7 @@ export default function ChatPanel({
             <textarea
               ref={taRef}
               value={text}
+              onPaste={onComposerPaste}
               onChange={(e) => {
                 const next = e.target.value;
                 setText(next);
@@ -1385,7 +1531,7 @@ export default function ChatPanel({
                 if (isNativeApp()) return;
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
-                  sendText();
+                  sendComposer();
                 }
               }}
               rows={1}
@@ -1421,7 +1567,7 @@ export default function ChatPanel({
         )}
         {/* Phase 3A — mic button replaces send when no text. Click toggles
             recording; while recording, click sends (stop & upload). */}
-        {(recState === "recording" || recState === "uploading" || text.trim().length === 0) ? (
+        {(recState === "recording" || recState === "uploading" || (text.trim().length === 0 && !pastedAttachment)) ? (
           <button
             onClick={toggleRecording}
             disabled={recState === "uploading"}
@@ -1444,10 +1590,10 @@ export default function ChatPanel({
             {recState === "recording" ? <Send size={18} /> : recState === "uploading" ? <Mic size={22} /> : <Mic size={22} />}
           </button>
         ) : null}
-        {recState === "idle" && text.trim().length > 0 && (
+        {recState === "idle" && (text.trim().length > 0 || !!pastedAttachment) && (
         <button
-          onClick={sendText}
-          disabled={sending || !text.trim()}
+          onClick={sendComposer}
+          disabled={sending || (!text.trim() && !pastedAttachment)}
           // `--wa-primary` resolves to WhatsApp green (#00A884) in light
           // mode and the same deep teal in dark, so the send affordance
           // reads as a real CTA in both themes. `--wa-primary-fg` is
