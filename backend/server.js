@@ -68,7 +68,7 @@ import { initIssuesSchema } from "./src/issues/db.js";
 import issuesRouter from "./src/issues/routes.js";
 import { initNewsSchema } from "./src/news/db.js";
 import newsRouter from "./src/news/routes.js";
-import { runNewsScrape, runSessionBroadcasts } from "./src/news/service.js";
+import { runNewsScrape, runSessionBroadcasts, checkNewsTimezone } from "./src/news/service.js";
 import pushRouter from "./src/notifications/push-routes.js";
 import { initPushSchema, validatePushBootEnv } from "./src/notifications/push.js";
 import { initFcmSchema, initFcm, validateFcmBootEnv } from "./src/notifications/fcm.js";
@@ -1073,6 +1073,11 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     logger.info("boot_issues_schema_ready");
     await initNewsSchema();
     logger.info("boot_news_schema_ready");
+    // Validate the Forex-News scheduler clock now that the schema is ready. Logs
+    // news_timezone_ok, or news_timezone_unresolved (loud) and switches the
+    // auto-broadcast gate to a fixed UTC+4 fallback so a degraded Node/ICU on the
+    // VPS can't silently shift every London/US send off its UAE send-time.
+    checkNewsTimezone();
     await initPushSchema();
     logger.info("boot_push_schema_ready");
     validatePushBootEnv();

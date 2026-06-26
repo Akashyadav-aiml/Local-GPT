@@ -229,6 +229,15 @@ export async function runNewsScrape(trigger = "interval") {
 
 // Group messages quote the release time in UAE time (Asia/Dubai, UTC+4).
 const NEWS_TIMEZONE = process.env.NEWS_TIMEZONE || "Asia/Dubai";
+// Fixed UTC offset used as an ICU-free fallback for the SCHEDULER clock. Asia/
+// Dubai is UTC+4 with NO daylight saving, so a constant offset is exact all year.
+// uaeHhmm() only uses this when Intl/ICU can't resolve NEWS_TIMEZONE at boot
+// (see checkNewsTimezone) — that way a small-ICU or mis-built Node can never
+// silently shift the whole send schedule. Override for a non-Dubai deployment.
+const NEWS_UTC_OFFSET_MIN = (() => {
+  const n = Number(process.env.NEWS_UTC_OFFSET_MIN);
+  return Number.isFinite(n) ? Math.trunc(n) : 240; // UTC+4 (Dubai)
+})();
 // Max events per message. Default 20 (the hard ceiling) so a busy day's full
 // high/medium set fits in one broadcast. Lower NEWS_MESSAGE_MAX for shorter
 // messages. Selection priority (high→medium) decides what's kept if a day ever
@@ -236,6 +245,15 @@ const NEWS_TIMEZONE = process.env.NEWS_TIMEZONE || "Asia/Dubai";
 const NEWS_MESSAGE_MAX = (() => {
   const n = Number(process.env.NEWS_MESSAGE_MAX);
   return Number.isFinite(n) ? Math.min(20, Math.max(1, Math.trunc(n))) : 20;
+})();
+
+// Hard cap on events per ONE session broadcast (auto or manual) — the "only 5 at
+// a time" rule. The priority selector fills these slots high → medium → low (all
+// highs first, then mediums, then low/normal), so a day with ≥5 highs sends 5
+// high and a quiet day backfills with medium then normal. Tune via NEWS_SESSION_MAX.
+const NEWS_SESSION_MAX = (() => {
+  const n = Number(process.env.NEWS_SESSION_MAX);
+  return Number.isFinite(n) ? Math.min(20, Math.max(1, Math.trunc(n))) : 5;
 })();
 
 function fmtTime(eventTime) {
@@ -384,10 +402,12 @@ function dedupeNewsEvents(events) {
 
 /**
  * Event selection for the message: priority order 🔴 high → 🟠 medium → 🟡 low,
- * earliest first within each band, capped at `max`. low/yellow events reach here
- * only when the query already allowed them (low requires a Forecast/Previous
- * figure, and the whole query is scoped to NEWS_CURRENCIES); holiday is never
- * selected. Returns a fresh array sorted by UAE time and never mutates the input.
+ * earliest first within each band, capped at `max`. Fills the cap with ALL highs
+ * first, then mediums, then lows — so a 5-cap day with ≥5 highs sends 5 high,
+ * while a quiet day backfills medium then low/normal. low/🟡 reaches here only
+ * when the query allowed it (the session queries include low, scoped to
+ * NEWS_CURRENCIES); holiday is never selected. Returns a fresh array sorted by
+ * UAE time and never mutates the input.
  * The send route applies this so the delivery ledger only records what appears.
  *
  * Near-duplicate feed rows (same identity, drifted time) are collapsed up front
@@ -523,7 +543,7 @@ export function formatSessionMessage(sessionKey, events) {
 
 /**
  * The eligible, capped selection for a session right now: upcoming-today events
- * for the session's own classified currencies, 🔴→🟠, max 5, by UAE time. Shared
+ * for the session's own classified currencies, 🔴→🟠→🟡, max 5, by UAE time. Shared
  * by the panel preview and the manual/auto send so they can never disagree. No
  * cross-session exclusion — a session shows ALL of its own events regardless of
  * what the other session has sent.
@@ -536,12 +556,12 @@ export async function buildSessionSelection(sessionId, key) {
   // fallback.
   if (!currencies.length) return [];
   const rows = await listUpcomingTodayByCurrency(sessionId, currencies);
-  return selectNewsMessageEvents(rows);
+  return selectNewsMessageEvents(rows, NEWS_SESSION_MAX);
 }
 
 /**
  * The full-day view for the Forex News section: today's session events (released
- * + upcoming), 🔴→🟠, max 5. Distinct from buildSessionSelection (upcoming-only,
+ * + upcoming), 🔴→🟠→🟡, max 5. Distinct from buildSessionSelection (upcoming-only,
  * used for sending) so the scraped/sent news stays visible all day even after
  * each event's time passes.
  */
@@ -560,7 +580,7 @@ export async function buildSessionTodayList(sessionId, key) {
   // session already sent/showed it. Dedup runs inside selectNewsMessageEvents and
   // logs the duplicates removed under "news_dedupe".
   const rows = await listTodayByCurrency(sessionId, currencies);
-  const selected = selectNewsMessageEvents(rows);
+  const selected = selectNewsMessageEvents(rows, NEWS_SESSION_MAX);
   // Session audit. `totalFetched` is today's events classified to THIS session;
   // `sessionEventCount` is what remains after dedup + priority/cap selection. The
   // London and US lines together give both per-session counts; sum the two
@@ -701,9 +721,13 @@ export async function sendNewsToGroups({ sessionId, events, groupJids, operatorI
 
 // --- session scheduler (Phase 2 auto-broadcast) ----------------------------
 
-// Current wall-clock "HH:MM" in the advisory timezone (UAE), 24-hour. Some Node
-// builds render midnight as "24:00" — normalize to "00:00".
-function uaeHhmm(d = new Date()) {
+// Whether Intl/ICU actually applies NEWS_TIMEZONE on this host. `null` until the
+// boot self-check runs; `false` → fall back to the fixed-offset clock so the
+// scheduler keeps firing at the right UAE wall-clock even on a degraded Node.
+let _icuTzOk = null;
+
+// UAE "HH:MM" via ICU (handles any zone, including DST).
+function uaeHhmmIcu(d) {
   const s = d.toLocaleTimeString("en-GB", {
     timeZone: NEWS_TIMEZONE,
     hour: "2-digit",
@@ -711,6 +735,87 @@ function uaeHhmm(d = new Date()) {
     hour12: false,
   });
   return s.replace(/^24:/, "00:");
+}
+
+// UAE "HH:MM" via the fixed UTC offset (ICU-free; exact for a no-DST zone).
+function uaeHhmmOffset(d) {
+  return new Date(d.getTime() + NEWS_UTC_OFFSET_MIN * 60_000)
+    .toISOString()
+    .slice(11, 16);
+}
+
+// Current wall-clock "HH:MM" in the advisory timezone (UAE), 24-hour. Prefers
+// ICU once the boot check trusts it; otherwise the fixed-offset clock. Both
+// paths are guarded so a thrown Intl error can never crash a scheduler tick.
+function uaeHhmm(d = new Date()) {
+  if (_icuTzOk === false) return uaeHhmmOffset(d);
+  try {
+    return uaeHhmmIcu(d);
+  } catch {
+    return uaeHhmmOffset(d);
+  }
+}
+
+// UAE calendar date "YYYY-MM-DD" — same ICU/offset strategy as uaeHhmm. Used to
+// roll the once-per-day "window open" heartbeat over at UAE midnight.
+function uaeDate(d = new Date()) {
+  if (_icuTzOk !== false) {
+    try {
+      return d.toLocaleDateString("en-CA", { timeZone: NEWS_TIMEZONE });
+    } catch {
+      /* fall through to the offset clock */
+    }
+  }
+  return new Date(d.getTime() + NEWS_UTC_OFFSET_MIN * 60_000)
+    .toISOString()
+    .slice(0, 10);
+}
+
+/**
+ * Boot self-check for the scheduler clock — call once after initNewsSchema.
+ * Confirms Intl/ICU genuinely applies NEWS_TIMEZONE (the zoned time must differ
+ * from UTC for the +4 Dubai default); if it doesn't, logs LOUDLY and switches
+ * uaeHhmm/uaeDate to the fixed-offset fallback so auto-broadcasts still fire on
+ * time instead of silently never matching the window. Returns true when ICU is
+ * trusted. Never throws.
+ */
+export function checkNewsTimezone() {
+  // 07:00Z is 11:00 in Asia/Dubai (UTC+4, no DST) — a stable probe instant.
+  const probe = new Date("2026-06-15T07:00:00Z");
+  let zoned = null;
+  let utc = null;
+  try {
+    zoned = uaeHhmmIcu(probe);
+    utc = probe.toLocaleTimeString("en-GB", {
+      timeZone: "UTC",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  } catch {
+    zoned = null;
+  }
+  // ICU is trusted only if it produced a zoned time that actually DIFFERS from
+  // UTC — i.e. the timeZone option was honored, not silently ignored.
+  _icuTzOk = zoned != null && utc != null && zoned !== utc;
+  if (_icuTzOk) {
+    logger.info(
+      { tz: NEWS_TIMEZONE, sample: uaeHhmm(probe), clock: "icu" },
+      "news_timezone_ok"
+    );
+  } else {
+    logger.error(
+      {
+        tz: NEWS_TIMEZONE,
+        icuSample: zoned,
+        fallbackSample: uaeHhmmOffset(probe),
+        offsetMin: NEWS_UTC_OFFSET_MIN,
+        clock: "offset_fallback",
+      },
+      "news_timezone_unresolved"
+    );
+  }
+  return _icuTzOk;
 }
 
 // "HH:MM" shifted back by `deltaMin` minutes, wrapping at midnight. Used to
@@ -730,18 +835,28 @@ function hhmmToMin(hhmm) {
   return h * 60 + m;
 }
 
-// Catch-up window (minutes): an enabled (group, session) auto-sends on any tick
-// from its configured send-minute up to this many minutes later, instead of only
-// the exact minute. This makes the scheduler resilient to a transient DB/DNS blip
-// or a brief restart at the send-minute — a failed tick releases its claim and a
-// later tick within the window retries. The atomic per-day claim still guarantees
-// send-once. Kept small so a long outage never fires a stale, hours-late send.
+// Catch-up window (minutes): an enabled (group, session) auto-sends on ANY tick
+// from its configured send-minute up to this many minutes later — not just the
+// exact minute. The atomic per-day claim (claimSessionSend) guarantees send-once
+// no matter how wide this is, so the window is purely "how long are we still
+// willing to catch up after a missed minute." Widened to 90 min by default so a
+// PM2 restart / deploy / memory-restart / DB blip that straddles the send-minute
+// no longer drops the whole day's broadcast — a later tick inside the window
+// still fires it. Bounded (max 360) so a multi-hour outage never sends stale,
+// hours-late news; past the window the operator uses the manual Send button.
 const NEWS_SEND_WINDOW_MIN = (() => {
   const n = Number(process.env.NEWS_SEND_WINDOW_MIN);
-  return Number.isFinite(n) && n >= 1 ? Math.min(120, Math.trunc(n)) : 10;
+  return Number.isFinite(n) && n >= 1 ? Math.min(360, Math.trunc(n)) : 90;
 })();
 
 let _sessionTickRunning = false;
+
+// Once-per-UAE-day "window open" heartbeat dedup. Keyed by `${groupId}|${session}`
+// and cleared when the UAE date rolls over. Its presence at ~11:00 / ~17:00 UAE
+// confirms the scheduler clock is correct; its ABSENCE is the smoking gun that the
+// timezone/window gate is misfiring.
+let _announceDay = null;
+const _announced = new Set();
 
 /**
  * The 30s scheduler tick. For the company session it:
@@ -763,13 +878,32 @@ export async function runSessionBroadcasts(trigger = "tick") {
   if (_sessionTickRunning) return { ok: false, reason: "overlap" };
   _sessionTickRunning = true;
   try {
+    // Ensure the scheduler clock has been validated at least once. server.js
+    // calls checkNewsTimezone() at boot; this lazy guard covers any path where
+    // the first tick beats that call.
+    if (_icuTzOk === null) checkNewsTimezone();
+
     const session = await getCompanySession();
-    if (!session?.id) return { ok: false, reason: "no_session" };
+    if (!session?.id) {
+      logger.debug({ trigger, reason: "no_session" }, "news_session_tick");
+      return { ok: false, reason: "no_session" };
+    }
     const sessionId = session.id;
     const groups = await listScheduledGroups(sessionId);
-    if (!groups.length) return { ok: true, sent: 0 };
+    if (!groups.length) {
+      logger.debug({ trigger, sessionId, groups: 0 }, "news_session_tick");
+      return { ok: true, sent: 0 };
+    }
 
     const nowHhmm = uaeHhmm();
+    const nowMin = hhmmToMin(nowHhmm);
+
+    // Roll the once-per-day heartbeat dedup over at UAE midnight.
+    const today = uaeDate();
+    if (_announceDay !== today) {
+      _announceDay = today;
+      _announced.clear();
+    }
 
     // 1) Coalesced scrape — at most one fetch regardless of how many groups
     //    share the scrape minute.
@@ -789,6 +923,8 @@ export async function runSessionBroadcasts(trigger = "tick") {
 
     // 2) Sends.
     let sent = 0;
+    let inWindow = 0;
+    const candidates = [];
     for (const g of groups) {
       for (const key of ["london", "us"]) {
         if (!g[`${key}_enabled`]) continue;
@@ -797,10 +933,39 @@ export async function runSessionBroadcasts(trigger = "tick") {
         // the exact minute. (% 1440 keeps a near-midnight send time from wrapping
         // wrong; a tick BEFORE the send time yields diff ≈ 1440-ish → skipped.)
         const sendMin = hhmmToMin(g[`${key}_send_time`]);
-        const diffMin = (hhmmToMin(nowHhmm) - sendMin + 1440) % 1440;
-        if (!(Number.isFinite(sendMin) && diffMin < NEWS_SEND_WINDOW_MIN)) continue;
-        // Cheap skip if already sent today (the atomic claim is the real guard).
-        // (g[`${key}_last_sent_on`] is a Date or null; compare loosely below.)
+        const diffMin = Number.isFinite(sendMin)
+          ? (nowMin - sendMin + 1440) % 1440
+          : NaN;
+        const within = Number.isFinite(diffMin) && diffMin < NEWS_SEND_WINDOW_MIN;
+        candidates.push({
+          group: g.group_jid,
+          session: key,
+          sendTime: g[`${key}_send_time`],
+          diffMin: Number.isFinite(diffMin) ? diffMin : null,
+          within,
+        });
+        if (!within) continue;
+        inWindow++;
+
+        // Heartbeat: first in-window tick of the day per (group, session). Its
+        // presence at the configured UAE minute confirms the clock is right; its
+        // absence is the signal that the timezone/window gate is misfiring.
+        const hbKey = `${g.id}|${key}`;
+        if (!_announced.has(hbKey)) {
+          _announced.add(hbKey);
+          logger.info(
+            {
+              sessionId,
+              group: g.group_jid,
+              session: key,
+              sendTime: g[`${key}_send_time`],
+              uaeNow: nowHhmm,
+              diffMin,
+              clock: _icuTzOk ? "icu" : "offset",
+            },
+            "news_session_window_open"
+          );
+        }
 
         // Auto-send dispatches the SAME set the console box shows and the manual
         // send uses — ALL of today's high/medium events for the session (released
@@ -811,14 +976,23 @@ export async function runSessionBroadcasts(trigger = "tick") {
         const selected = await buildSessionTodayList(sessionId, key);
         if (!selected.length) {
           logger.info(
-            { sessionId, groupJid: g.group_jid, session: key },
+            { sessionId, groupJid: g.group_jid, session: key, uaeNow: nowHhmm },
             "news_session_skip_empty"
           );
           continue; // no news → no message, no claim (a later tick may catch new data)
         }
 
         const claimed = await claimSessionSend(sessionId, g.id, key);
-        if (!claimed) continue; // already sent today
+        if (!claimed) {
+          // Already sent (or claimed) today — the normal steady state across the
+          // rest of the window. Debug-level so "why didn't it send again?" has an
+          // answer without flooding info on every tick.
+          logger.debug(
+            { sessionId, groupJid: g.group_jid, session: key },
+            "news_session_skip_claimed"
+          );
+          continue;
+        }
 
         try {
           const results = await sendNewsToGroups({
@@ -847,7 +1021,15 @@ export async function runSessionBroadcasts(trigger = "tick") {
               ).catch(() => {});
             }
             logger.info(
-              { sessionId, groupJid: g.group_jid, session: key, status: r0?.status, count: r0?.count ?? 0 },
+              {
+                sessionId,
+                groupJid: g.group_jid,
+                session: key,
+                status: r0?.status,
+                count: r0?.count ?? 0,
+                uaeNow: nowHhmm,
+                lateMin: diffMin,
+              },
               "news_session_sent"
             );
           }
@@ -860,6 +1042,23 @@ export async function runSessionBroadcasts(trigger = "tick") {
         }
       }
     }
+
+    // Per-tick visibility: current UAE clock + every enabled (group, session)'s
+    // window status. Debug-level so prod can flip LOG_LEVEL=debug to see exactly
+    // why nothing fired (wrong clock? nothing in window? all already claimed?).
+    logger.debug(
+      {
+        trigger,
+        uaeNow: nowHhmm,
+        clock: _icuTzOk ? "icu" : "offset",
+        pairs: candidates.length,
+        inWindow,
+        sent,
+        candidates,
+      },
+      "news_session_tick"
+    );
+
     return { ok: true, sent };
   } catch (e) {
     logger.error({ trigger, err: e?.message }, "news_session_failed");

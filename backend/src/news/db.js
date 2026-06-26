@@ -404,8 +404,9 @@ export async function listUpcomingTodayByCurrency(
   { excludeLondonSent = false } = {}
 ) {
   // The broadcast is scoped to the caller's currency allow-list (USD/EUR/GBP by
-  // default — see NEWS_CURRENCIES in service.js) and to high/medium impact only.
-  // Low ("yellow") events are excluded from session broadcasts entirely. A
+  // default — see NEWS_CURRENCIES in service.js). Impact is high/medium/low — low
+  // ("yellow"/normal) IS included so the priority selector can fall through to it
+  // (high → medium → low) to fill the per-send cap; holiday is never sent. A
   // null/empty `currencies` would mean "all currencies" (fallback).
   const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
   const params = [sessionId];
@@ -418,7 +419,7 @@ export async function listUpcomingTodayByCurrency(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
-        AND impact IN ('high', 'medium')
+        AND impact IN ('high', 'medium', 'low')
         ${currencyClause}
         AND event_time >= now()
         AND (event_time AT TIME ZONE 'Asia/Dubai')::date
@@ -442,8 +443,9 @@ export async function listTodayByCurrency(
   currencies,
   { excludeLondonSent = false } = {}
 ) {
-  // Currency allow-list + high/medium impact only (see listUpcomingTodayByCurrency);
-  // low ("yellow") events are excluded from session broadcasts.
+  // Currency allow-list + impact high/medium/low (see listUpcomingTodayByCurrency);
+  // low ("yellow"/normal) is included so the priority selector can use it after
+  // high/medium to fill the per-send cap; holiday is never sent.
   const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
   const params = [sessionId];
   let currencyClause = "";
@@ -455,7 +457,7 @@ export async function listTodayByCurrency(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
-        AND impact IN ('high', 'medium')
+        AND impact IN ('high', 'medium', 'low')
         ${currencyClause}
         AND (event_time AT TIME ZONE 'Asia/Dubai')::date
             = (now() AT TIME ZONE 'Asia/Dubai')::date
