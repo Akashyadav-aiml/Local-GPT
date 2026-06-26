@@ -108,6 +108,7 @@ const ALLOWED_DOC_MIMES = new Set([
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   "text/plain",
   "text/csv",
+  "application/json",
 ]);
 function classifyMedia(mime) {
   if (mime && mime.startsWith("image/")) return "image";

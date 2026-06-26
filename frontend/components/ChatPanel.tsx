@@ -81,19 +81,12 @@ const ACCEPT_FILES =
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet," +
   "application/vnd.ms-powerpoint," +
   "application/vnd.openxmlformats-officedocument.presentationml.presentation," +
-  "text/plain,text/csv";
+  "text/plain,text/csv,application/json";
 
-// Clipboard-paste attachment support (additive). Only images + PDF may be pasted
-// into the composer; anything else is ignored so paste behaves exactly as before.
-// `image/jpg` is a non-standard alias some tools emit — accepted defensively.
-const PASTE_ATTACHMENT_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/jpg",
-  "image/webp",
-  "image/gif",
-  "application/pdf",
-]);
+// Clipboard-paste attachment support (additive). Paste accepts the SAME files as
+// the paperclip attach button (validated by isAllowedFile): images, PDF, Office
+// docs, txt, csv and JSON. Other clipboard content is ignored, so pasting plain
+// selected text behaves exactly as before.
 
 // Human-readable size for the pasted-attachment preview chip.
 function formatBytes(n: number): string {
@@ -101,6 +94,14 @@ function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// Short type label for the pasted-attachment preview (e.g. "Image", "PDF",
+// "JSON", "TXT") — derived from the extension for non-images.
+function pastedKindLabel(file: File, isImage: boolean): string {
+  if (isImage) return "Image";
+  const dot = file.name.lastIndexOf(".");
+  return dot > 0 ? file.name.slice(dot + 1).toUpperCase() : "Document";
 }
 
 function isAllowedFile(f: File) {
@@ -114,6 +115,7 @@ function isAllowedFile(f: File) {
   if (m === "application/vnd.ms-powerpoint") return true;
   if (m === "application/vnd.openxmlformats-officedocument.presentationml.presentation") return true;
   if (m === "text/plain" || m === "text/csv") return true;
+  if (m === "application/json") return true;
   return false;
 }
 
@@ -997,7 +999,6 @@ export default function ChatPanel({
   // synthesize a filename. Returns true when it staged something.
   function stagePastedFile(blob: File): boolean {
     const type = blob.type || "";
-    if (!PASTE_ATTACHMENT_TYPES.has(type)) return false;
     const isImage = type.startsWith("image/");
     let file = blob;
     if (!file.name) {
@@ -1012,7 +1013,8 @@ export default function ChatPanel({
     return true;
   }
 
-  // Composer paste handler. Stages the first supported image/PDF on the clipboard.
+  // Composer paste handler. Stages the first supported file on the clipboard —
+  // same allow-list as the attach button (images, PDF, docs, txt, csv, JSON).
   // Never calls preventDefault, so accompanying plain text still pastes into the
   // textarea (preserve-text requirement); a file item inserts nothing into a
   // textarea by default, so there's no duplicate content.
@@ -1022,7 +1024,6 @@ export default function ChatPanel({
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (it.kind !== "file") continue;
-      if (!PASTE_ATTACHMENT_TYPES.has(it.type || "")) continue;
       const blob = it.getAsFile();
       if (blob && stagePastedFile(blob)) break;
     }
@@ -1320,7 +1321,7 @@ export default function ChatPanel({
               {pastedAttachment.file.name}
             </div>
             <div className="text-[11px] text-wa-text-muted">
-              {pastedAttachment.isImage ? "Image" : "PDF"}
+              {pastedKindLabel(pastedAttachment.file, pastedAttachment.isImage)}
               {pastedAttachment.file.size
                 ? ` · ${formatBytes(pastedAttachment.file.size)}`
                 : ""}
