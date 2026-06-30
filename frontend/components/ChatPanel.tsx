@@ -2543,7 +2543,19 @@ function Bubble({
         )}
         <MediaSlot sessionId={sessionId} m={m} me={me} />
         {m.text && (
-          <div className={clsx("pr-14", isMedia && "px-1.5 pb-0.5")}>
+          <div
+            className={clsx(
+              // WhatsApp-style rendering for long technical logs (e.g. FIX
+              // messages): preserve every backend newline + all whitespace
+              // (pre-wrap, never collapse spaces), and let unbroken tokens
+              // wrap onto the next line instead of overflowing the bubble.
+              // Set explicitly on the text element itself (not just inherited
+              // from the bubble) so wrapping is guaranteed. Display-only — the
+              // DOM text is unchanged, so a copy stays byte-identical.
+              "pr-14 whitespace-pre-wrap [overflow-wrap:anywhere] [word-break:break-word]",
+              isMedia && "px-1.5 pb-0.5"
+            )}
+          >
             <MessageBodyText
               text={m.text}
               mentions={m.mentions}
@@ -2665,7 +2677,10 @@ function formatWhatsAppText(text: string, keyPrefix: string): React.ReactNode[] 
     }
     if (part.startsWith("```") && part.endsWith("```")) {
       out.push(
-        <code key={key} className="font-mono text-[0.92em] whitespace-pre-wrap">
+        <code
+          key={key}
+          className="font-mono text-[0.92em] whitespace-pre-wrap [overflow-wrap:anywhere] [word-break:break-word]"
+        >
           {part.slice(3, -3)}
         </code>
       );
