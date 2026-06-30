@@ -123,7 +123,7 @@ export async function initNewsSchema() {
   // DATE (UAE calendar day) is the once-per-day dedup guard for the scheduler.
   for (const [col, ddl] of [
     ["london_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"],
-    ["london_send_time", "TEXT NOT NULL DEFAULT '11:00'"],
+    ["london_send_time", "TEXT NOT NULL DEFAULT '09:30'"],
     ["london_scrape_before_min", "INTEGER NOT NULL DEFAULT 20"],
     ["london_last_sent_on", "DATE"],
     ["us_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"],
@@ -156,6 +156,15 @@ export async function initNewsSchema() {
   );
   await pool.query(
     `UPDATE news_groups SET us_send_time = '17:00' WHERE us_send_time = '17:30'`
+  );
+  // Single daily broadcast: the morning slot (london_*) now carries the all-currency
+  // daily, sent at 09:30 UAE (11:00 IST). Move the column default forward and migrate
+  // groups still on the OLD london default ('11:00') to 09:30; a custom time is left.
+  await pool.query(
+    `ALTER TABLE news_groups ALTER COLUMN london_send_time SET DEFAULT '09:30'`
+  );
+  await pool.query(
+    `UPDATE news_groups SET london_send_time = '09:30' WHERE london_send_time = '11:00'`
   );
 
   // --- news_deliveries ----------------------------------------------------
@@ -419,7 +428,7 @@ export async function listUpcomingTodayByCurrency(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
-        AND impact IN ('high', 'medium', 'low')
+        AND impact IN ('high', 'medium', 'holiday')
         ${currencyClause}
         AND event_time >= now()
         AND (event_time AT TIME ZONE 'Asia/Dubai')::date
@@ -443,9 +452,9 @@ export async function listTodayByCurrency(
   currencies,
   { excludeLondonSent = false } = {}
 ) {
-  // Currency allow-list + impact high/medium/low (see listUpcomingTodayByCurrency);
-  // low ("yellow"/normal) is included so the priority selector can use it after
-  // high/medium to fill the per-send cap; holiday is never sent.
+  // Currency allow-list + impact high/medium/holiday (the single daily broadcast).
+  // 🟡 low/normal is excluded; 🎌 market holidays are included (rendered as a holiday
+  // block). Actual is never surfaced (forecast/previous only).
   const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
   const params = [sessionId];
   let currencyClause = "";
@@ -457,7 +466,7 @@ export async function listTodayByCurrency(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
-        AND impact IN ('high', 'medium', 'low')
+        AND impact IN ('high', 'medium', 'holiday')
         ${currencyClause}
         AND (event_time AT TIME ZONE 'Asia/Dubai')::date
             = (now() AT TIME ZONE 'Asia/Dubai')::date

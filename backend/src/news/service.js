@@ -262,14 +262,13 @@ function fmtTime(eventTime) {
   return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 }
 
-// 12-hour clock in the advisory timezone (UAE), e.g. "5:45 PM" / "12:00 PM" —
-// the 🕒 line in each event block. `hour: "numeric"` drops the leading zero so a
-// single-digit hour reads "1:30 PM", not "01:30 PM".
+// 12-hour clock in the advisory timezone (UAE), 2-digit hour — e.g. "04:30 PM" /
+// "12:00 PM" — the 🕒 line in each event block.
 function fmtTzTime(eventTime) {
   const d = eventTime instanceof Date ? eventTime : new Date(eventTime);
   return d.toLocaleTimeString("en-US", {
     timeZone: NEWS_TIMEZONE,
-    hour: "numeric",
+    hour: "2-digit",
     minute: "2-digit",
     hour12: true,
   });
@@ -292,7 +291,7 @@ export function formatPasteLine(ev) {
   return `${time} · ${cur} · ${impact} · ${ev.title}${tail}`;
 }
 
-const NEWS_IMPACT_ICON = { high: "🔴", medium: "🟠", low: "🟡" };
+const NEWS_IMPACT_ICON = { high: "🔴", medium: "🟠", low: "🟡", holiday: "🎌" };
 const NEWS_DIVIDER = "━━━━━━━━━━━━";
 
 function eventMs(ev) {
@@ -318,6 +317,20 @@ function fmtTzDate(eventTime) {
   });
 }
 
+// Today's date in UAE, "DD Month YYYY" (e.g. "26 June 2026") for the header line.
+function fmtHeaderDate(d = new Date()) {
+  return d.toLocaleDateString("en-GB", {
+    timeZone: NEWS_TIMEZONE,
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+}
+
+// Fixed "as-of" time in the header — the Dubai time matching the 10:30 IST
+// generation (09:00 AM), NOT the send/wall-clock time. Override via NEWS_DISPLAY_TIME.
+const NEWS_DISPLAY_TIME = process.env.NEWS_DISPLAY_TIME || "09:00 AM";
+
 // "Forecast: X · Prev: Y" for one event, dropping whichever value is missing.
 // Per the data-display spec: if forecast is unavailable show only "Prev: Y";
 // if neither exists (e.g. a "Speaks" event) return "" so the caller omits the
@@ -331,27 +344,32 @@ function figureLine(ev) {
   return parts.join(" · ");
 }
 
-// The 2–3 lines for a single event, in the broadcast layout:
-//   🔴 *AUD CPI m/m*
-//   • 🕒 *1:30 PM*
-//   • *Forecast 54.6* | Previous 55.1
-// Impact icon 🔴 high / 🟠 medium / 🟡 low; the heading bolds "<currency> <title>".
-// The 🕒 line shows the release time in UAE (Asia/Dubai) 12-hour clock and always
-// appears. Forecast is bold, Previous is plain; whichever figure is missing is
-// dropped, and an event with no figures (e.g. a "Speaks") shows just the heading +
-// time. Bold uses WhatsApp's SINGLE-asterisk syntax (*x*), not Markdown's **x**.
-// Shared by the manual send and the scheduled session messages so they never drift.
+// The lines for a single event in the broadcast layout:
+//   🔴 *USD Non-Farm Payrolls*
+//   • 🕒 *04:30 PM*
+//   • *Forecast 125K* | *Previous 139K*
+// Impact icon 🔴 high / 🟠 medium / 🎌 holiday; the heading bolds "<currency> <title>".
+// A 🎌 holiday renders as "🎌 *<CUR> Market Holiday*" + "• *<name>*" (no time/figures);
+// otherwise the 🕒 line shows the UAE release time and BOTH Forecast and Previous are
+// bold. A missing figure is dropped; an event with no figures (e.g. a "Speaks") shows
+// just the heading + time. Bold uses WhatsApp's SINGLE-asterisk syntax (*x*).
 function eventBlockLines(ev) {
-  const icon = NEWS_IMPACT_ICON[ev.impact] || NEWS_IMPACT_ICON.medium;
   const cur = (ev.currency || "").trim();
   const title = String(ev.title || "").trim();
+  if (ev.impact === "holiday") {
+    return [
+      `${NEWS_IMPACT_ICON.holiday} *${[cur, "Market Holiday"].filter(Boolean).join(" ")}*`,
+      `• *${title}*`,
+    ];
+  }
+  const icon = NEWS_IMPACT_ICON[ev.impact] || NEWS_IMPACT_ICON.medium;
   const heading = `${icon} *${[cur, title].filter(Boolean).join(" ")}*`;
   const lines = [heading, `• 🕒 *${fmtTzTime(ev.event_time ?? ev.eventTime)}*`];
   const f = ev.forecast == null ? "" : String(ev.forecast).trim();
   const p = ev.previous == null ? "" : String(ev.previous).trim();
   const figs = [];
   if (f) figs.push(`*Forecast ${f}*`);
-  if (p) figs.push(`Previous ${p}`);
+  if (p) figs.push(`*Previous ${p}*`);
   if (figs.length) lines.push(`• ${figs.join(" | ")}`);
   return lines;
 }
@@ -447,15 +465,23 @@ export function selectNewsMessageEvents(events, max = NEWS_MESSAGE_MAX) {
  * Actual values are never shown (Forecast/Previous only).
  */
 export function formatMessage(events, heading = "📊 *Forex News Today*") {
-  const sorted = (events || [])
-    .filter((e) => e && String(e.title || "").trim())
-    .sort(byEventTime);
-
-  const lines = [heading, ""];
+  const valid = (events || []).filter((e) => e && String(e.title || "").trim());
+  // Holidays first (all-day, no time), then the rest chronologically by UAE time.
+  const sorted = valid.sort((a, b) => {
+    const ha = a.impact === "holiday" ? 0 : 1;
+    const hb = b.impact === "holiday" ? 0 : 1;
+    return ha - hb || byEventTime(a, b);
+  });
+  const lines = [
+    heading,
+    `*Date*: ${fmtHeaderDate()}`,
+    "",
+    `*Time*: ${NEWS_DISPLAY_TIME} UAE TIME`,
+    "",
+  ];
   for (const ev of sorted) {
     lines.push(...eventBlockLines(ev), "");
   }
-
   lines.push("Best regards,", "*4XBO Team*");
   return lines.join("\n");
 }
@@ -495,8 +521,8 @@ const US_CURRENCIES = new Set(
 
 const NEWS_SESSIONS = {
   london: {
-    label: "London Session",
-    currencies: NEWS_CURRENCIES.filter((c) => LONDON_CURRENCIES.has(c)),
+    label: "Daily Forex News",
+    currencies: [...NEWS_CURRENCIES],
   },
   us: {
     label: "US Session",
@@ -538,7 +564,8 @@ const NEWS_SESSION_HEADING = {
  * auto-send so the wording never drifts.
  */
 export function formatSessionMessage(sessionKey, events) {
-  return formatMessage(events, NEWS_SESSION_HEADING[sessionKey] || "📊 *Forex News Today*");
+  // Single daily broadcast — always the generic "Forex News Today" format.
+  return formatMessage(events);
 }
 
 /**
@@ -580,7 +607,7 @@ export async function buildSessionTodayList(sessionId, key) {
   // session already sent/showed it. Dedup runs inside selectNewsMessageEvents and
   // logs the duplicates removed under "news_dedupe".
   const rows = await listTodayByCurrency(sessionId, currencies);
-  const selected = selectNewsMessageEvents(rows, NEWS_SESSION_MAX);
+  const selected = dedupeNewsEvents(rows);
   // Session audit. `totalFetched` is today's events classified to THIS session;
   // `sessionEventCount` is what remains after dedup + priority/cap selection. The
   // London and US lines together give both per-session counts; sum the two
@@ -909,7 +936,7 @@ export async function runSessionBroadcasts(trigger = "tick") {
     //    share the scrape minute.
     let needScrape = false;
     for (const g of groups) {
-      for (const key of ["london", "us"]) {
+      for (const key of ["london"]) {
         if (!g[`${key}_enabled`]) continue;
         if (shiftHhmm(g[`${key}_send_time`], g[`${key}_scrape_before_min`]) === nowHhmm) {
           needScrape = true;
@@ -926,7 +953,7 @@ export async function runSessionBroadcasts(trigger = "tick") {
     let inWindow = 0;
     const candidates = [];
     for (const g of groups) {
-      for (const key of ["london", "us"]) {
+      for (const key of ["london"]) {
         if (!g[`${key}_enabled`]) continue;
         // Fire on any tick within [send_time, send_time + window). The per-day
         // claim below makes this send-once; the window is what survives a blip at
@@ -1001,7 +1028,7 @@ export async function runSessionBroadcasts(trigger = "tick") {
             groupJids: [g.group_jid],
             operatorId: null,
             senderProfile: NEWS_BOT_PROFILE,
-            formatFn: (evs) => formatSessionMessage(key, evs),
+            formatFn: formatMessage,
           });
           const r0 = results[0];
           if (r0 && r0.status === "failed") {

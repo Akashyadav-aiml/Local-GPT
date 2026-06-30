@@ -49,10 +49,10 @@ const SESSION_META: Record<
   { flag: string; title: string; short: string; sendHint: string }
 > = {
   london: {
-    flag: "🇬🇧",
-    title: "London Session News",
-    short: "London",
-    sendHint: "auto-sends ~11:00 AM UAE",
+    flag: "📊",
+    title: "Forex News Today",
+    short: "Daily",
+    sendHint: "auto-sends ~09:30 AM UAE (11:00 AM IST)",
   },
   us: {
     flag: "🇺🇸",
@@ -148,7 +148,7 @@ export default function ForexNewsConsole() {
             <div className="min-w-0">
               <h1 className="text-lg font-semibold text-text-primary tracking-tight">Forex News</h1>
               <p className="text-xs text-text-tertiary truncate">
-                London &amp; US sessions · separate delivery
+                Daily market news · all currencies · high · medium · holidays
               </p>
             </div>
           </div>
@@ -184,18 +184,11 @@ export default function ForexNewsConsole() {
         </div>
       </div>
 
-      {/* Body — two session panels */}
+      {/* Body — single daily panel */}
       <div className="flex-1 overflow-y-auto bg-bg-base">
         <div className="max-w-3xl mx-auto p-4 md:p-6 space-y-5">
           <SessionPanel
             sessionKey="london"
-            canSend={canSend}
-            groups={groups}
-            reloadKey={reloadKey}
-            onGroupsChanged={loadGroups}
-          />
-          <SessionPanel
-            sessionKey="us"
             canSend={canSend}
             groups={groups}
             reloadKey={reloadKey}
@@ -597,9 +590,9 @@ function ManageGroupsModal({
   );
 }
 
-// Per-session schedule controls for one group. Local draft state + a Save that
-// PATCHes only when something changed. Times are UAE; the bot sends at the exact
-// minute and scrapes `scrapeBeforeMin` ahead of it.
+// Per-group daily schedule. Local draft + a Save that PATCHes only when changed.
+// Time is UAE; the bot sends at the exact minute and scrapes `scrapeBeforeMin`
+// ahead of it. Backed by the london_* columns (the single daily broadcast slot).
 function GroupScheduleEditor({
   group,
   onSaved,
@@ -607,22 +600,18 @@ function GroupScheduleEditor({
   group: NewsGroup;
   onSaved: () => Promise<void> | void;
 }) {
-  const [london, setLondon] = useState<NewsSessionConfig>(group.london);
-  const [us, setUs] = useState<NewsSessionConfig>(group.us);
+  const [daily, setDaily] = useState<NewsSessionConfig>(group.london);
   const [saving, setSaving] = useState(false);
 
   const dirty =
-    london.enabled !== group.london.enabled ||
-    london.sendTime !== group.london.sendTime ||
-    london.scrapeBeforeMin !== group.london.scrapeBeforeMin ||
-    us.enabled !== group.us.enabled ||
-    us.sendTime !== group.us.sendTime ||
-    us.scrapeBeforeMin !== group.us.scrapeBeforeMin;
+    daily.enabled !== group.london.enabled ||
+    daily.sendTime !== group.london.sendTime ||
+    daily.scrapeBeforeMin !== group.london.scrapeBeforeMin;
 
   async function save() {
     setSaving(true);
     try {
-      await updateGroupSchedule(group.id, { london, us });
+      await updateGroupSchedule(group.id, { london: daily });
       toast.success("Schedule saved");
       await onSaved();
     } catch (e: any) {
@@ -634,8 +623,7 @@ function GroupScheduleEditor({
 
   return (
     <div className="mt-2.5 pt-2.5 border-t border-border-subtle space-y-2">
-      <SessionRow label="London" hint="EUR · GBP · CHF" cfg={london} onChange={setLondon} />
-      <SessionRow label="US" hint="USD · CAD" cfg={us} onChange={setUs} />
+      <SessionRow label="Daily" hint="all currencies" cfg={daily} onChange={setDaily} />
       <div className="flex justify-end">
         <button
           type="button"
