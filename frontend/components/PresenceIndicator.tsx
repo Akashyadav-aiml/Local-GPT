@@ -68,8 +68,8 @@ export default function PresenceIndicator() {
       type="button"
       role="switch"
       aria-checked={online}
-      aria-label={online ? "You're online. Tap to go offline." : "You're offline. Tap to go online."}
-      title={online ? "Online — tap to go offline" : "Offline — tap to go online"}
+      aria-label={online ? "Notifications on. Tap to turn off notifications." : "Notifications off. Tap to turn on notifications."}
+      title={online ? "Notifications On — tap to turn off notifications" : "Notifications Off — tap to turn on notifications"}
       disabled={busy}
       onClick={toggle}
       className={clsx(
