@@ -327,9 +327,9 @@ function fmtHeaderDate(d = new Date()) {
   });
 }
 
-// Fixed "as-of" time in the header — the Dubai time matching the 10:30 IST
-// generation (09:00 AM), NOT the send/wall-clock time. Override via NEWS_DISPLAY_TIME.
-const NEWS_DISPLAY_TIME = process.env.NEWS_DISPLAY_TIME || "09:00 AM";
+// Fixed "as-of" time printed in the header, NOT the send/wall-clock time.
+// Override via NEWS_DISPLAY_TIME.
+const NEWS_DISPLAY_TIME = process.env.NEWS_DISPLAY_TIME || "11:00 AM";
 
 // "Forecast: X · Prev: Y" for one event, dropping whichever value is missing.
 // Per the data-display spec: if forecast is unavailable show only "Prev: Y";
