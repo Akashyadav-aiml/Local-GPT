@@ -327,9 +327,24 @@ function fmtHeaderDate(d = new Date()) {
   });
 }
 
-// Fixed "as-of" time printed in the header, NOT the send/wall-clock time.
-// Override via NEWS_DISPLAY_TIME.
+// Fallback "as-of" time printed in the header when the caller doesn't supply
+// the group's configured trigger time. Override via NEWS_DISPLAY_TIME.
 const NEWS_DISPLAY_TIME = process.env.NEWS_DISPLAY_TIME || "11:00 AM";
+
+// "HH:MM" (24h schedule string, e.g. london_send_time) → "hh:mm AM/PM" for the
+// header's *Time* line: "11:00" → "11:00 AM", "14:30" → "02:30 PM",
+// "00:15" → "12:15 AM". Returns null for anything unparseable so callers fall
+// back to NEWS_DISPLAY_TIME instead of printing garbage.
+export function hhmmTo12h(hhmm) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || "").trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h > 23 || min > 59) return null;
+  const ampm = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${String(h12).padStart(2, "0")}:${String(min).padStart(2, "0")} ${ampm}`;
+}
 
 // "Forecast: X · Prev: Y" for one event, dropping whichever value is missing.
 // Per the data-display spec: if forecast is unavailable show only "Prev: Y";
@@ -464,7 +479,11 @@ export function selectNewsMessageEvents(events, max = NEWS_MESSAGE_MAX) {
  * Events are sorted by UAE time. Bold uses WhatsApp's single-asterisk syntax.
  * Actual values are never shown (Forecast/Previous only).
  */
-export function formatMessage(events, heading = "📊 *Forex News Today*") {
+export function formatMessage(
+  events,
+  heading = "📊 *Forex News Today*",
+  displayTime = NEWS_DISPLAY_TIME
+) {
   const valid = (events || []).filter((e) => e && String(e.title || "").trim());
   // Holidays first (all-day, no time), then the rest chronologically by UAE time.
   const sorted = valid.sort((a, b) => {
@@ -476,7 +495,7 @@ export function formatMessage(events, heading = "📊 *Forex News Today*") {
     heading,
     `*Date*: ${fmtHeaderDate()}`,
     "",
-    `*Time*: ${NEWS_DISPLAY_TIME} UAE TIME`,
+    `*Time*: ${displayTime} UAE TIME`,
     "",
   ];
   for (const ev of sorted) {
@@ -563,9 +582,11 @@ const NEWS_SESSION_HEADING = {
  * session the brief is for. Shared by the preview, the manual send, and the
  * auto-send so the wording never drifts.
  */
-export function formatSessionMessage(sessionKey, events) {
+export function formatSessionMessage(sessionKey, events, displayTime) {
   // Single daily broadcast — always the generic "Forex News Today" format.
-  return formatMessage(events);
+  // displayTime (e.g. "02:30 PM") puts the group's configured trigger time on
+  // the header's *Time* line; omitted → NEWS_DISPLAY_TIME fallback.
+  return formatMessage(events, undefined, displayTime);
 }
 
 /**
@@ -641,13 +662,21 @@ export async function sendSessionManually({ sessionId, key, groupJids, senderPro
   const selected = await buildSessionTodayList(sessionId, key);
   if (!selected.length) return { results: [], selected: [], reason: "no_eligible_news" };
 
+  // The header's *Time* line shows each group's own configured trigger time;
+  // a group without a schedule row falls back to NEWS_DISPLAY_TIME.
+  const scheduled = await listScheduledGroups(sessionId).catch(() => []);
+  const sendTimeByJid = new Map(
+    scheduled.map((g) => [g.group_jid, g[`${key}_send_time`]])
+  );
+
   const results = await sendNewsToGroups({
     sessionId,
     events: selected,
     groupJids,
     operatorId: senderProfile?.userId ?? null,
     senderProfile,
-    formatFn: (evs) => formatSessionMessage(key, evs),
+    formatFn: (evs, jid) =>
+      formatSessionMessage(key, evs, hhmmTo12h(sendTimeByJid.get(jid)) ?? undefined),
   });
 
   const anyOk = results.some((r) => r.status === "sent" || r.status === "queued");
@@ -709,7 +738,9 @@ export async function sendNewsToGroups({ sessionId, events, groupJids, operatorI
       }
       const claimedSet = new Set(claimedIds);
       const toSend = freshEvents.filter((e) => claimedSet.has(Number(e.id)));
-      const message = formatFn(toSend);
+      // formatFn also receives the groupJid so callers can render per-group
+      // headers (e.g. that group's configured trigger time on the *Time* line).
+      const message = formatFn(toSend, groupJid);
 
       logger.info(
         { sessionId, groupJid, events: claimedIds.length },
@@ -1028,7 +1059,10 @@ export async function runSessionBroadcasts(trigger = "tick") {
             groupJids: [g.group_jid],
             operatorId: null,
             senderProfile: NEWS_BOT_PROFILE,
-            formatFn: formatMessage,
+            // *Time* line = this group's configured trigger time (11:00 →
+            // "11:00 AM"); unparseable → NEWS_DISPLAY_TIME fallback.
+            formatFn: (evs) =>
+              formatMessage(evs, undefined, hhmmTo12h(g[`${key}_send_time`]) ?? undefined),
           });
           const r0 = results[0];
           if (r0 && r0.status === "failed") {

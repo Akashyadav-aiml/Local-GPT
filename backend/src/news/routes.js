@@ -42,6 +42,7 @@ import {
   buildSessionTodayList,
   sendSessionManually,
   formatSessionMessage,
+  hhmmTo12h,
   isNewsSession,
 } from "./service.js";
 
@@ -250,10 +251,18 @@ router.get(
     const todays = await buildSessionTodayList(session.id, key);
     const status = await getSessionStatus(session.id, key);
     const asOf = await getLastFetchedAt(session.id);
+    // Preview mirrors the sent header: *Time* = the configured trigger time of
+    // the first group opted into this slot (groups usually share one time);
+    // no opted-in group → NEWS_DISPLAY_TIME fallback.
+    const groups = await listGroups(session.id, { enabledOnly: true });
+    const enabledCol = key === "london" ? "london_enabled" : "us_enabled";
+    const timeCol = key === "london" ? "london_send_time" : "us_send_time";
+    const firstEnabled = groups.find((g) => g[enabledCol] === true);
+    const displayTime = hhmmTo12h(firstEnabled?.[timeCol]) ?? undefined;
     res.json({
       session: key,
       events: todays.map(rowToEvent),
-      message: todays.length ? formatSessionMessage(key, todays) : null,
+      message: todays.length ? formatSessionMessage(key, todays, displayTime) : null,
       status,
       asOf,
     });

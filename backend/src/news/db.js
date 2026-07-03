@@ -123,7 +123,7 @@ export async function initNewsSchema() {
   // DATE (UAE calendar day) is the once-per-day dedup guard for the scheduler.
   for (const [col, ddl] of [
     ["london_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"],
-    ["london_send_time", "TEXT NOT NULL DEFAULT '09:30'"],
+    ["london_send_time", "TEXT NOT NULL DEFAULT '11:00'"],
     ["london_scrape_before_min", "INTEGER NOT NULL DEFAULT 20"],
     ["london_last_sent_on", "DATE"],
     ["us_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"],
@@ -157,14 +157,15 @@ export async function initNewsSchema() {
   await pool.query(
     `UPDATE news_groups SET us_send_time = '17:00' WHERE us_send_time = '17:30'`
   );
-  // Single daily broadcast: the morning slot (london_*) now carries the all-currency
-  // daily, sent at 09:30 UAE (11:00 IST). Move the column default forward and migrate
-  // groups still on the OLD london default ('11:00') to 09:30; a custom time is left.
+  // Single daily broadcast: the morning slot (london_*) carries the all-currency
+  // daily, sent at 11:00 UAE (matching the fixed 11:00 AM header time). Move the
+  // column default forward and migrate groups still on the OLD default ('09:30')
+  // to 11:00; a custom time is left untouched.
   await pool.query(
-    `ALTER TABLE news_groups ALTER COLUMN london_send_time SET DEFAULT '09:30'`
+    `ALTER TABLE news_groups ALTER COLUMN london_send_time SET DEFAULT '11:00'`
   );
   await pool.query(
-    `UPDATE news_groups SET london_send_time = '09:30' WHERE london_send_time = '11:00'`
+    `UPDATE news_groups SET london_send_time = '11:00' WHERE london_send_time = '09:30'`
   );
 
   // --- news_deliveries ----------------------------------------------------

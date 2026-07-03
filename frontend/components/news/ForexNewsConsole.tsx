@@ -52,7 +52,7 @@ const SESSION_META: Record<
     flag: "📊",
     title: "Forex News Today",
     short: "Daily",
-    sendHint: "auto-sends ~09:30 AM UAE (11:00 AM IST)",
+    sendHint: "auto-sends ~11:00 AM UAE (12:30 PM IST)",
   },
   us: {
     flag: "🇺🇸",
