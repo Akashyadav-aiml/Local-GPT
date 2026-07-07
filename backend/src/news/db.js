@@ -24,12 +24,16 @@ export const DELIVERY_STATUSES = ["queued", "sent", "failed"];
 
 // Titles that are broadcast-eligible regardless of the feed's impact colour.
 // Forex Factory tags most Fed-speaker items ("FOMC Member Bowman Speaks",
-// "FOMC Member Williams Speaks") low/normal, but they move USD — so any title
-// matching one of these case-insensitive substrings passes the impact gate in
-// the daily-broadcast queries. Still scoped by the currency allow-list and
-// today's UAE date like every other event. Comma-separated substrings via
-// NEWS_TITLE_OVERRIDES; set it to an empty string to disable the override.
-const NEWS_TITLE_OVERRIDES = String(process.env.NEWS_TITLE_OVERRIDES ?? "FOMC")
+// "FOMC Member Williams Speaks") and the weekly energy prints (Crude Oil
+// Inventories, Natural Gas Storage) low/normal, but they move USD — so any
+// title matching one of these case-insensitive substrings passes the impact
+// gate in the daily-broadcast queries. Still scoped by the currency allow-list
+// and the news-day window like every other event. Comma-separated substrings
+// via NEWS_TITLE_OVERRIDES; set it to an empty string to disable the override.
+const NEWS_TITLE_OVERRIDES = String(
+  process.env.NEWS_TITLE_OVERRIDES ??
+    "FOMC,Crude Oil Inventories,Natural Gas Storage"
+)
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
