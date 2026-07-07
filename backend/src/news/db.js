@@ -22,6 +22,51 @@ const SKIP_DB = process.env.SKIP_DB === "1";
 export const NEWS_IMPACTS = ["high", "medium", "low", "holiday"];
 export const DELIVERY_STATUSES = ["queued", "sent", "failed"];
 
+// Titles that are broadcast-eligible regardless of the feed's impact colour.
+// Forex Factory tags most Fed-speaker items ("FOMC Member Bowman Speaks",
+// "FOMC Member Williams Speaks") low/normal, but they move USD — so any title
+// matching one of these case-insensitive substrings passes the impact gate in
+// the daily-broadcast queries. Still scoped by the currency allow-list and
+// today's UAE date like every other event. Comma-separated substrings via
+// NEWS_TITLE_OVERRIDES; set it to an empty string to disable the override.
+const NEWS_TITLE_OVERRIDES = String(process.env.NEWS_TITLE_OVERRIDES ?? "FOMC")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+// The "news day" boundary. The daily broadcast fires at ~11:00 UAE, so its
+// window runs 11:00 → 11:00 next day ("11am to 11am Dubai") instead of the
+// UAE calendar date — with a midnight boundary, events landing between
+// midnight and the send time would NEVER broadcast: they'd sit in the next
+// calendar day's list, and by that day's 11:00 send they'd already be past.
+// Minutes-past-midnight UAE via NEWS_DAY_START ("HH:MM", default "11:00").
+const NEWS_DAY_START_MIN = (() => {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(
+    String(process.env.NEWS_DAY_START ?? "11:00").trim()
+  );
+  if (!m) return 660;
+  const mins = Number(m[1]) * 60 + Number(m[2]);
+  return mins >= 0 && mins < 1440 ? mins : 660;
+})();
+
+// SQL predicate: the event falls in the CURRENT news day — the 24h window
+// anchored at NEWS_DAY_START that contains now(). Shifting both instants back
+// by the boundary offset turns "same news day" into plain date equality.
+// NEWS_DAY_START_MIN is a validated integer (never raw env), safe to inline.
+const NEWS_DAY_CLAUSE = `AND ((event_time AT TIME ZONE 'Asia/Dubai') - interval '${NEWS_DAY_START_MIN} minutes')::date
+            = ((now() AT TIME ZONE 'Asia/Dubai') - interval '${NEWS_DAY_START_MIN} minutes')::date`;
+
+// Shared impact predicate for the daily-broadcast queries: high/medium/holiday,
+// plus the NEWS_TITLE_OVERRIDES title escape hatch. Pushes the ILIKE patterns
+// onto `params` (mutates it) and returns the SQL fragment referencing them.
+function impactGateClause(params) {
+  if (!NEWS_TITLE_OVERRIDES.length) {
+    return "AND impact IN ('high', 'medium', 'holiday')";
+  }
+  params.push(NEWS_TITLE_OVERRIDES.map((s) => `%${s}%`));
+  return `AND (impact IN ('high', 'medium', 'holiday') OR title ILIKE ANY($${params.length}))`;
+}
+
 
 // Forex Factory's own front-end consumes this structured weekly JSON feed.
 // Pinned in a news_sources row so swapping it is a DB UPDATE, not a redeploy.
@@ -404,20 +449,21 @@ export async function updateGroupSchedule(sessionId, id, { london, us }) {
 }
 
 /**
- * Upcoming (not-yet-released) high/medium events for a set of currencies whose
- * UAE calendar date is today. Read-only; the session scheduler feeds the result
- * through the same priority-cap selector the manual send uses.
+ * Upcoming (not-yet-released) high/medium events for a set of currencies inside
+ * the current news day (the NEWS_DAY_START-anchored 24h window, default 11:00 →
+ * 11:00 UAE). Read-only; the session scheduler feeds the result through the
+ * same priority-cap selector the manual send uses.
  */
 export async function listUpcomingTodayByCurrency(
   sessionId,
   currencies,
   { excludeLondonSent = false } = {}
 ) {
-  // The broadcast is scoped to the caller's currency allow-list (USD/EUR/GBP by
-  // default — see NEWS_CURRENCIES in service.js). Impact is high/medium/low — low
-  // ("yellow"/normal) IS included so the priority selector can fall through to it
-  // (high → medium → low) to fill the per-send cap; holiday is never sent. A
-  // null/empty `currencies` would mean "all currencies" (fallback).
+  // The broadcast is scoped to the caller's currency allow-list (USD/EUR/GBP/CAD
+  // by default — see NEWS_CURRENCIES in service.js). Impact is high/medium/holiday;
+  // 🟡 low/normal is excluded UNLESS the title matches NEWS_TITLE_OVERRIDES
+  // (default "FOMC" — Fed-speaker items the feed tags low). A null/empty
+  // `currencies` would mean "all currencies" (fallback).
   const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
   const params = [sessionId];
   let currencyClause = "";
@@ -425,15 +471,15 @@ export async function listUpcomingTodayByCurrency(
     params.push(currencies);
     currencyClause = `AND currency = ANY($${params.length})`;
   }
+  const impactClause = impactGateClause(params);
   const { rows } = await pool.query(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
-        AND impact IN ('high', 'medium', 'holiday')
+        ${impactClause}
         ${currencyClause}
         AND event_time >= now()
-        AND (event_time AT TIME ZONE 'Asia/Dubai')::date
-            = (now() AT TIME ZONE 'Asia/Dubai')::date
+        ${NEWS_DAY_CLAUSE}
         ${excludeLondonSent ? "AND london_sent = FALSE" : ""}
       ORDER BY event_time ASC, id ASC`,
     params
@@ -443,7 +489,8 @@ export async function listUpcomingTodayByCurrency(
 
 /**
  * Same as listUpcomingTodayByCurrency but WITHOUT the `event_time >= now()`
- * filter — returns ALL of today's session events (released + upcoming). Used by
+ * filter — returns ALL of the current news day's events (released + upcoming,
+ * 11:00 → 11:00 UAE by default). Used by
  * the Forex News section so the scraped/sent news stays visible all day instead
  * of disappearing once each event's time passes. The SEND path keeps using the
  * upcoming-only query, so a passed event is shown here but never re-sent.
@@ -454,7 +501,8 @@ export async function listTodayByCurrency(
   { excludeLondonSent = false } = {}
 ) {
   // Currency allow-list + impact high/medium/holiday (the single daily broadcast).
-  // 🟡 low/normal is excluded; 🎌 market holidays are included (rendered as a holiday
+  // 🟡 low/normal is excluded UNLESS the title matches NEWS_TITLE_OVERRIDES
+  // (default "FOMC"); 🎌 market holidays are included (rendered as a holiday
   // block). Actual is never surfaced (forecast/previous only).
   const hasCurrencyFilter = Array.isArray(currencies) && currencies.length > 0;
   const params = [sessionId];
@@ -463,14 +511,14 @@ export async function listTodayByCurrency(
     params.push(currencies);
     currencyClause = `AND currency = ANY($${params.length})`;
   }
+  const impactClause = impactGateClause(params);
   const { rows } = await pool.query(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
-        AND impact IN ('high', 'medium', 'holiday')
+        ${impactClause}
         ${currencyClause}
-        AND (event_time AT TIME ZONE 'Asia/Dubai')::date
-            = (now() AT TIME ZONE 'Asia/Dubai')::date
+        ${NEWS_DAY_CLAUSE}
         ${excludeLondonSent ? "AND london_sent = FALSE" : ""}
       ORDER BY event_time ASC, id ASC`,
     params

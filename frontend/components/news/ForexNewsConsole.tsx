@@ -62,8 +62,11 @@ const SESSION_META: Record<
   },
 };
 
+// UAE 24h time for status lines ("Sent 14:30 · 3 today") — every news-facing
+// time renders in Dubai time, never the browser's local zone.
 function fmtTime(ms: number) {
   return new Date(ms).toLocaleTimeString("en-GB", {
+    timeZone: "Asia/Dubai",
     hour: "2-digit",
     minute: "2-digit",
   });

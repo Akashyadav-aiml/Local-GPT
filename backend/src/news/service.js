@@ -183,20 +183,36 @@ export async function runNewsScrape(trigger = "interval") {
       }
       fetchedSources++;
       const fetchedAt = Date.now();
+      const evs = [];
       for (const raw of items) {
         const ev = normalizeItem(raw, src.id, sessionId, fetchedAt);
-        if (!ev) continue;
-        total++;
-        try {
-          const { inserted: isNew, changed } = await upsertEvent(ev);
-          if (isNew) inserted++;
-          else if (changed) updated++;
-        } catch (e) {
-          logger.warn(
-            { source: src.name, title: ev.title, err: e?.message },
-            "news_event_upsert_failed"
-          );
-        }
+        if (ev) evs.push(ev);
+      }
+      total += evs.length;
+      // Upsert with bounded concurrency. Strictly-sequential rows over a
+      // remote DB (Neon, ~400ms RTT) made one 75-item scrape take ~30s+,
+      // which blew past the Next dev-proxy timeout on the manual "Fetch
+      // latest" route (socket hang up → non_json_response in the UI).
+      // Chunks of 10 keep the same per-row upsert SQL, per-row error
+      // isolation (news_event_upsert_failed, loop continues), and counters;
+      // rows are independent single-statement ON CONFLICT upserts, so
+      // concurrent execution is safe.
+      const UPSERT_CHUNK = 10;
+      for (let i = 0; i < evs.length; i += UPSERT_CHUNK) {
+        await Promise.all(
+          evs.slice(i, i + UPSERT_CHUNK).map(async (ev) => {
+            try {
+              const { inserted: isNew, changed } = await upsertEvent(ev);
+              if (isNew) inserted++;
+              else if (changed) updated++;
+            } catch (e) {
+              logger.warn(
+                { source: src.name, title: ev.title, err: e?.message },
+                "news_event_upsert_failed"
+              );
+            }
+          })
+        );
       }
       logger.info(
         { trigger, source: src.name, items: items.length },
@@ -257,9 +273,15 @@ const NEWS_SESSION_MAX = (() => {
 })();
 
 function fmtTime(eventTime) {
-  // Server-local HH:mm — matches what the operator sees on the console.
+  // UAE HH:mm — every operator-facing time renders in the advisory timezone
+  // (Asia/Dubai), matching the console table and the broadcast 🕒 lines. A
+  // server/browser in another zone (e.g. IST dev host) must not leak through.
   const d = eventTime instanceof Date ? eventTime : new Date(eventTime);
-  return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleTimeString("en-GB", {
+    timeZone: NEWS_TIMEZONE,
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 // 12-hour clock in the advisory timezone (UAE), 2-digit hour — e.g. "04:30 PM" /
@@ -508,9 +530,9 @@ export function formatMessage(
 // --- scheduled session broadcast (Phase 2) ---------------------------------
 
 // Currency allow-list for the whole broadcast — applies to EVERY impact level
-// (high/medium/low). Default majors USD/EUR/GBP; override with NEWS_CURRENCIES
+// (high/medium/low). Default majors USD/EUR/GBP/CAD; override with NEWS_CURRENCIES
 // (comma-separated, e.g. "USD,EUR,GBP,JPY").
-const NEWS_CURRENCIES = (process.env.NEWS_CURRENCIES || "USD,EUR,GBP")
+const NEWS_CURRENCIES = (process.env.NEWS_CURRENCIES || "USD,EUR,GBP,CAD")
   .split(",")
   .map((s) => s.trim().toUpperCase())
   .filter(Boolean);
