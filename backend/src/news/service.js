@@ -386,18 +386,30 @@ function figureLine(ev) {
 //   • 🕒 *04:30 PM*
 //   • *Forecast 125K* | *Previous 139K*
 // Impact icon 🔴 high / 🟠 medium / 🎌 holiday; the heading bolds "<currency> <title>".
-// A 🎌 holiday renders as "🎌 *<CUR> Market Holiday*" + "• *<name>*" (no time/figures);
-// otherwise the 🕒 line shows the UAE release time and BOTH Forecast and Previous are
-// bold. A missing figure is dropped; an event with no figures (e.g. a "Speaks") shows
-// just the heading + time. Bold uses WhatsApp's SINGLE-asterisk syntax (*x*).
+// A 🎌 holiday renders as "🎌 *<CUR> Market Holiday*" + "• *<name>*" + a "• 📅 *<date>*"
+// line (the holiday's own UAE date, same "D Month YYYY" format as the header *Date*
+// line; no time/figures — holidays are all-day). The date line is omitted only if the
+// stored event_time is missing/invalid. Otherwise the 🕒 line shows the UAE release
+// time and BOTH Forecast and Previous are bold. A missing figure is dropped; an event
+// with no figures (e.g. a "Speaks") shows just the heading + time. Bold uses WhatsApp's
+// SINGLE-asterisk syntax (*x*).
 function eventBlockLines(ev) {
   const cur = (ev.currency || "").trim();
   const title = String(ev.title || "").trim();
   if (ev.impact === "holiday") {
-    return [
+    const lines = [
       `${NEWS_IMPACT_ICON.holiday} *${[cur, "Market Holiday"].filter(Boolean).join(" ")}*`,
       `• *${title}*`,
     ];
+    // Holidays carry no release time, so surface the holiday's DATE instead —
+    // same UAE "D Month YYYY" format as the header *Date* line. Guarded so a
+    // missing/invalid event_time simply omits the line (never "1 January 1970").
+    const when = ev.event_time ?? ev.eventTime;
+    const d = when == null ? null : new Date(when);
+    if (d && !Number.isNaN(d.getTime())) {
+      lines.push(`• 📅 *${fmtHeaderDate(d)}*`);
+    }
+    return lines;
   }
   const icon = NEWS_IMPACT_ICON[ev.impact] || NEWS_IMPACT_ICON.medium;
   const heading = `${icon} *${[cur, title].filter(Boolean).join(" ")}*`;
@@ -507,10 +519,13 @@ export function formatMessage(
   displayTime = NEWS_DISPLAY_TIME
 ) {
   const valid = (events || []).filter((e) => e && String(e.title || "").trim());
-  // Holidays first (all-day, no time), then the rest chronologically by UAE time.
+  // Timed events first (chronological by UAE time), then holidays LAST — a holiday
+  // is all-day (often the next calendar day, pulled in by the 11:00→11:00 news-day
+  // window), so it reads as a trailing note under the day's actual releases rather
+  // than sitting above them.
   const sorted = valid.sort((a, b) => {
-    const ha = a.impact === "holiday" ? 0 : 1;
-    const hb = b.impact === "holiday" ? 0 : 1;
+    const ha = a.impact === "holiday" ? 1 : 0;
+    const hb = b.impact === "holiday" ? 1 : 0;
     return ha - hb || byEventTime(a, b);
   });
   const lines = [
@@ -714,6 +729,36 @@ export async function sendSessionManually({ sessionId, key, groupJids, senderPro
 
 // --- send orchestration (the C3 hard line) ---------------------------------
 
+// Per-group serialization for the claim→send→mark critical section. The auto
+// scheduler tick and the manual "Send" button are two INDEPENDENT send paths;
+// only the auto path holds the per-day claimSessionSend lock, so nothing stops
+// the two from running sendNewsToGroups against the SAME group at the same time.
+// When they did (operator adds/enables groups mid-window and clicks Send while
+// the ~30s tick also fires), their per-event claimDeliveries INSERTs interleaved
+// and `ON CONFLICT DO NOTHING` PARTITIONED the day's events across the two
+// callers — so a freshly-added group with no prior delivery rows received TWO
+// messages that split the day's news between them. (Groups already sent to
+// earlier were immune: both callers saw their rows via getDeliveredEventIds and
+// skipped.) Serializing per JID makes the second caller run AFTER the first
+// commits its 'queued'/'sent' rows, so it reads them and cleanly skips. In-
+// process is sufficient — the backend runs single-instance under PM2 (fork),
+// and claimSessionSend still guards the auto path across processes. The chain
+// self-cleans when idle so the map never outgrows the groups sending right now.
+const _groupSendChains = new Map();
+
+function runExclusivePerGroup(groupJid, fn) {
+  const prev = _groupSendChains.get(groupJid) || Promise.resolve();
+  // Run after the previous holder settles (success OR failure). fn self-handles
+  // its errors (returns a result object), but chain on both settle paths anyway.
+  const run = prev.then(fn, fn);
+  const cleanup = () => {
+    if (_groupSendChains.get(groupJid) === tail) _groupSendChains.delete(groupJid);
+  };
+  const tail = run.then(cleanup, cleanup);
+  _groupSendChains.set(groupJid, tail);
+  return run;
+}
+
 /**
  * Dispatch the selected events to the selected groups. Per-group:
  *   1. drop events already delivered to that group (true "send once" semantics)
@@ -733,68 +778,73 @@ export async function sendNewsToGroups({ sessionId, events, groupJids, operatorI
     if (!first) await new Promise((r) => setTimeout(r, SEND_SPACING_MS));
     first = false;
 
-    // Hoisted so the catch only ever touches rows THIS group claimed — never
-    // an event that was already 'sent' to this group on an earlier dispatch.
-    let claimedIds = [];
-    try {
-      const already = await getDeliveredEventIds(groupJid, eventIds);
-      const freshEvents = events.filter((e) => !already.has(Number(e.id)));
-      if (!freshEvents.length) {
-        logger.info({ sessionId, groupJid }, "news_send_skip_dup");
-        results.push({ groupJid, status: "skipped-duplicate", count: 0 });
-        continue;
-      }
-
-      // Claim slots first; ON CONFLICT DO NOTHING means a racing double-click
-      // only sends what it actually claimed.
-      claimedIds = await claimDeliveries(
-        sessionId,
-        freshEvents.map((e) => Number(e.id)),
-        groupJid,
-        operatorId
-      );
-      if (!claimedIds.length) {
-        logger.info({ sessionId, groupJid }, "news_send_skip_dup");
-        results.push({ groupJid, status: "skipped-duplicate", count: 0 });
-        continue;
-      }
-      const claimedSet = new Set(claimedIds);
-      const toSend = freshEvents.filter((e) => claimedSet.has(Number(e.id)));
-      // formatFn also receives the groupJid so callers can render per-group
-      // headers (e.g. that group's configured trigger time on the *Time* line).
-      const message = formatFn(toSend, groupJid);
-
-      logger.info(
-        { sessionId, groupJid, events: claimedIds.length },
-        "news_send_attempt"
-      );
-      // C3: ONLY the public send method. No second send path, no direct Baileys.
-      // senderProfile attributes the bubble to the operator (Admin / Employee).
-      const sendResult = await sessionManager.sendText(sessionId, groupJid, message, senderProfile);
-      const waMessageId = sendResult?.id || null;
-      const status = sendResult?.queued ? "queued" : "sent";
-      await markDeliveries(claimedIds, groupJid, status, waMessageId);
-
-      logger.info(
-        { sessionId, groupJid, events: claimedIds.length, status, waMessageId },
-        "news_send_ok"
-      );
-      results.push({
-        groupJid,
-        status: status === "queued" ? "queued" : "sent",
-        count: claimedIds.length,
-      });
-    } catch (e) {
-      // Mark whatever we claimed for this group as failed (best effort) and
-      // report per-group — never 500 the whole request for one group.
-      logger.error({ sessionId, groupJid, err: e?.message }, "news_send_failed");
+    // The whole claim→send→mark critical section is serialized per group JID so
+    // a concurrent send path (manual Send vs. the auto tick) can't interleave its
+    // claimDeliveries with this one and split the day's events across two
+    // messages (see runExclusivePerGroup above).
+    const result = await runExclusivePerGroup(groupJid, async () => {
+      // Hoisted so the catch only ever touches rows THIS group claimed — never
+      // an event that was already 'sent' to this group on an earlier dispatch.
+      let claimedIds = [];
       try {
-        await markDeliveries(claimedIds, groupJid, "failed", null);
-      } catch {
-        /* ledger update is best-effort */
+        const already = await getDeliveredEventIds(groupJid, eventIds);
+        const freshEvents = events.filter((e) => !already.has(Number(e.id)));
+        if (!freshEvents.length) {
+          logger.info({ sessionId, groupJid }, "news_send_skip_dup");
+          return { groupJid, status: "skipped-duplicate", count: 0 };
+        }
+
+        // Claim slots first; ON CONFLICT DO NOTHING means a racing double-click
+        // only sends what it actually claimed.
+        claimedIds = await claimDeliveries(
+          sessionId,
+          freshEvents.map((e) => Number(e.id)),
+          groupJid,
+          operatorId
+        );
+        if (!claimedIds.length) {
+          logger.info({ sessionId, groupJid }, "news_send_skip_dup");
+          return { groupJid, status: "skipped-duplicate", count: 0 };
+        }
+        const claimedSet = new Set(claimedIds);
+        const toSend = freshEvents.filter((e) => claimedSet.has(Number(e.id)));
+        // formatFn also receives the groupJid so callers can render per-group
+        // headers (e.g. that group's configured trigger time on the *Time* line).
+        const message = formatFn(toSend, groupJid);
+
+        logger.info(
+          { sessionId, groupJid, events: claimedIds.length },
+          "news_send_attempt"
+        );
+        // C3: ONLY the public send method. No second send path, no direct Baileys.
+        // senderProfile attributes the bubble to the operator (Admin / Employee).
+        const sendResult = await sessionManager.sendText(sessionId, groupJid, message, senderProfile);
+        const waMessageId = sendResult?.id || null;
+        const status = sendResult?.queued ? "queued" : "sent";
+        await markDeliveries(claimedIds, groupJid, status, waMessageId);
+
+        logger.info(
+          { sessionId, groupJid, events: claimedIds.length, status, waMessageId },
+          "news_send_ok"
+        );
+        return {
+          groupJid,
+          status: status === "queued" ? "queued" : "sent",
+          count: claimedIds.length,
+        };
+      } catch (e) {
+        // Mark whatever we claimed for this group as failed (best effort) and
+        // report per-group — never 500 the whole request for one group.
+        logger.error({ sessionId, groupJid, err: e?.message }, "news_send_failed");
+        try {
+          await markDeliveries(claimedIds, groupJid, "failed", null);
+        } catch {
+          /* ledger update is best-effort */
+        }
+        return { groupJid, status: "failed", error: e?.message, count: 0 };
       }
-      results.push({ groupJid, status: "failed", error: e?.message, count: 0 });
-    }
+    });
+    results.push(result);
   }
   return results;
 }
