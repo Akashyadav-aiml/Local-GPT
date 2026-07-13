@@ -2,21 +2,20 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Start here
+
+4XBO Portal — an internal ops portal whose core is a **shared company WhatsApp inbox** (Baileys), wrapped in a support-CRM layer (claim/status/tags), RBAC, realtime presence, Web Push + native Android (FCM), a Forex-news broadcaster, and thin Capacitor-Android + Tauri-desktop shells around the live prod site. Backend = Node 20 / Express 4 / Socket.IO / Baileys 7 + PostgreSQL; frontend = Next.js 14 (App Router) / React 18 / Tailwind.
+
+- **Run it:** `npm run install:all`, then `npm run dev` (backend :4000, frontend :3000). Prefer `npm run dev` over `start.bat`/PM2 locally — those launch the prod profile and hit the cookie redirect-loop gotcha (see Gotchas).
+- **Verify a change:** `npm --prefix frontend exec -- tsc -p frontend --noEmit`. There is **no test framework** and no backend lint — confirm behavior by driving the actual flow.
+- **Schema:** no migration tool — every table auto-creates on boot via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema`.
+- **Go deeper:** `ARCHITECTURE.md` (deepest system writeup, companion to this file), `project.md` (product), plus `FCM_PUSH.md`, `ANDROID_CAPACITOR.md`, `docs/deploy.md`, `docs/backup-restore.md`, `docs/runbook.md`.
+
 ## Engineering Contract
 
-Act as Principal Engineer / Senior Full Stack Dev / Systems Architect / Production Debugging Specialist / QA Lead. Think like an owner.
+**Core rules:** debug before coding, prove root cause with evidence, smallest safe fix wins, preserve working systems, reuse existing helpers/pipelines, minimize blast radius, challenge assumptions (don't agree automatically). For any non-trivial change, lead with PLAN / ROOT CAUSE / RISKS / EDGE CASES / ROLLBACK before implementing. Realtime work: watch for duplicate events, ordering, reconnect, stale state, memory leaks. DB work: watch query perf, existing indexes, transactions, lock risk, duplicate prevention.
 
-**Core rules:** debug before coding, prove root cause with evidence, smallest safe fix wins, preserve working systems, reuse existing architecture, minimize blast radius, challenge assumptions, do not agree automatically.
-
-**Workflow:** investigate (expected vs current behavior, repro, scope, recent changes) → impact analysis (side effects, perf, DB, realtime, races, security, deployment, memory) → file scope (modify list + don't-touch list with reasons) → implementation (production-ready, no pseudocode, no placeholders, preserve APIs, reuse helpers).
-
-**Surgical mode — do not touch unless the issue explicitly requires it:** authentication, RBAC, message persistence pipeline, notification system, Socket.IO architecture, WhatsApp session handling, DB schema, existing APIs, historical repair jobs, chat flow, contact logic, delivery logic.
-
-**Realtime checks:** duplicate events, ordering, reconnect, stale state, memory leaks, duplicate messages, socket reconnect.
-
-**DB checks:** query perf, existing indexes, transactions, lock risk, consistency, duplicate prevention.
-
-**Final output template:** PLAN / ROOT CAUSE / WHY THIS WORKS / RISKS / EDGE CASES / TEST CASES / ROLLBACK STRATEGY.
+**Surgical mode — do not touch unless the issue explicitly requires it:** authentication, RBAC, the message-persistence pipeline (`_persistIncomingMessage`), the notification gate (`service.js` → `shouldNotify` / `maybeEmitNotification`), Socket.IO event names + rooms, WhatsApp session handling, DB schema, existing public APIs, historical repair jobs, chat/contact/delivery logic.
 
 ## Project
 
