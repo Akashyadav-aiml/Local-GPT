@@ -864,6 +864,13 @@ router.get(
           c.verified_name || c.notify ||
           p.name || p.notify || p.verifiedName || null,
         profilePhotoUrl: c.avatar_url || null,
+        // Additive: the @s.whatsapp.net JID to rename this member by (their PN
+        // form; null when only a privacy LID is known — the UI then hides the
+        // rename control). Consumed by the admin per-member custom-name control
+        // via the EXISTING PUT /contacts/:jid/name route; custom_name already
+        // wins in this list and in chat bubbles, so no resolver logic changes.
+        pnJid:
+          p.jid && p.jid.endsWith("@s.whatsapp.net") ? p.jid : pnJid || null,
         isAdmin: !!p.isAdmin,
         isSuperAdmin: !!p.isSuperAdmin,
       };
@@ -1029,6 +1036,80 @@ router.put(
 
     const chat = await getChatById(sess.id, chatId);
     res.json({ ok: true, chat });
+  })
+);
+
+// Admin-only rename of a GROUP MEMBER. Sibling of /contacts/:chatId/name but
+// for participants inside a group — including "Unknown" members known only by a
+// privacy LID. Delegates to the live session's applyMemberCustomName, which
+// handles the LID/PN duality (writes the override onto every known JID form and
+// arms _cacheLid to carry it onto the phone JID once learned). Emits so the
+// member list + open group thread relabel without a manual reload.
+router.put(
+  "/groups/:groupId/members/:jid/name",
+  requireAuth(),
+  requireRole("admin"),
+  requireCsrf(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess) return sendError(res, 503, "no company session paired yet");
+    const groupId = req.params.groupId;
+    const jid = req.params.jid;
+    if (!groupId || !groupId.endsWith("@g.us")) {
+      return sendError(res, 400, "not a group");
+    }
+    if (!jid || jid.endsWith("@g.us")) {
+      return sendError(res, 400, "invalid member jid");
+    }
+    if (!jid.endsWith("@s.whatsapp.net") && !jid.endsWith("@lid")) {
+      return sendError(res, 400, "unsupported member jid");
+    }
+    const raw = req.body?.customName;
+    const customName =
+      raw === null || raw === undefined ? null : String(raw).trim().slice(0, 200);
+
+    const live = sessionManager.get(sess.id);
+    if (!live) return sendError(res, 503, "session not live");
+    const { forms } = await live.applyMemberCustomName(
+      groupId,
+      jid,
+      customName || null,
+      req.user?.id || null
+    );
+
+    // Relabel the open group thread + refresh the member list for everyone.
+    const io = req.app.get("io");
+    if (io) {
+      io.to(`wa:${sess.id}`).emit("history_updated", {
+        sessionId: sess.id,
+        chatId: groupId,
+      });
+      io.to(`wa:${sess.id}`).emit("group_members_updated", { groupId });
+    }
+
+    logger.info(
+      {
+        sessionId: sess.id,
+        groupId,
+        jid,
+        forms,
+        hasCustom: !!customName,
+        by: req.user?.id || null,
+      },
+      "[GROUP_MEMBER_RENAMED]"
+    );
+    try {
+      await recordActivity({
+        userId: req.user.id,
+        kind: customName ? "wa.member.rename" : "wa.member.rename.clear",
+        detail: { sessionId: sess.id, groupId, jid, customName: customName || null },
+      });
+    } catch (e) {
+      logger.error({ err: e?.message }, "member_rename_audit_failed");
+    }
+
+    res.json({ ok: true, jid, forms, customName: customName || null });
   })
 );
 
@@ -1200,6 +1281,53 @@ router.post(
       req.params.msgId,
       emoji,
       senderProfile
+    );
+    res.json(r);
+  })
+);
+
+// ---------------- POST /api/wa/company/messages/:chatId/:msgId/edit ----------------
+//
+// Outbound edit. Sends a Baileys `edit` message so the change ALSO shows on
+// WhatsApp (within WhatsApp's ~15-min edit window), then updates the local
+// row + fan-outs message-update via sessionManager.editMessage. Same
+// middleware stack + role gate as /react.
+
+router.post(
+  "/messages/:chatId/:msgId/edit",
+  requireAuth(),
+  requireRole("admin", "operator"),
+  sendLimiter,
+  requireCsrf(),
+  loadCompanySession,
+  requireCompanyConnected,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    if (!text) {
+      const e = new Error("text required");
+      e.status = 400;
+      throw e;
+    }
+    // Optional `mentions: [{ jid, name }]` — same contract as the text send.
+    // Lets an edited message re-tag participants so WhatsApp shows the mention
+    // (name) instead of the raw number. Sanitized to well-formed JIDs.
+    const mentions = Array.isArray(req.body?.mentions)
+      ? req.body.mentions
+          .slice(0, 50)
+          .map((m) => ({
+            jid: String(m?.jid || "").slice(0, 200),
+            name: String(m?.name || "").slice(0, 200),
+          }))
+          .filter((m) => /@(s\.whatsapp\.net|lid|c\.us)$/.test(m.jid))
+      : [];
+    const r = await sessionManager.editMessage(
+      sess.id,
+      req.params.chatId,
+      req.params.msgId,
+      text,
+      mentions.length ? mentions : null,
+      req.user?.id ?? null
     );
     res.json(r);
   })

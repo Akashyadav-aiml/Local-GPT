@@ -30,6 +30,9 @@ import {
   AlertCircle,
   ChevronDown,
   Reply,
+  Pencil,
+  X,
+  Plus,
 } from "lucide-react";
 import type { Chat, Message } from "@/lib/types";
 import { linkify } from "@/lib/linkify";
@@ -87,6 +90,13 @@ const ACCEPT_FILES =
 // the paperclip attach button (validated by isAllowedFile): images, PDF, Office
 // docs, txt, csv and JSON. Other clipboard content is ignored, so pasting plain
 // selected text behaves exactly as before.
+
+// Await a delay without a raw Promise executor (see ts-promise-with-resolvers).
+function delay(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, ms);
+  return promise;
+}
 
 // Human-readable size for the pasted-attachment preview chip.
 function formatBytes(n: number): string {
@@ -219,6 +229,10 @@ export default function ChatPanel({
   // Forward target (Phase 3B). When set, open ForwardModal which loads
   // /api/wa/company/chats and lets the user pick destinations.
   const [forwardTarget, setForwardTarget] = useState<Message | null>(null);
+  // Edit target. When set, open EditModal to edit an own outbound text
+  // message; the edit is sent to WhatsApp (~15-min window) and the bubble
+  // updates in place via the existing message-update event.
+  const [editTarget, setEditTarget] = useState<Message | null>(null);
   // Voice recording state (Phase 3A). MediaRecorder owns the actual
   // capture; we just track UI flags here. Recorder is started on
   // mic-click and stopped on click again (or auto-stop on tab hide).
@@ -509,33 +523,51 @@ export default function ChatPanel({
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
-  // --- Clipboard paste attachment (additive) --------------------------------
-  // A single pasted image/PDF staged in the composer until the user hits Enter /
-  // Send. Sending reuses the existing sendFile() media pipeline unchanged (the
-  // composer text becomes the caption), so there is NO API or message-flow change.
-  // `url` is an object URL for the image thumbnail (null for PDF), always revoked
-  // on remove / send / chat-switch / unmount to avoid leaks.
-  const [pastedAttachment, setPastedAttachment] = useState<{
+  // --- Clipboard paste attachments (additive) -------------------------------
+  // One or more pasted images/PDFs/docs staged in the composer until the user
+  // hits Enter / Send. A multi-file clipboard paste stages every supported file
+  // (WhatsApp-style). Sending reuses the existing send/media pipeline unchanged,
+  // one upload per file (the composer text becomes the caption on the FIRST
+  // file only), so there is NO API or message-flow change. Each entry gets a
+  // stable `id` (list key + per-item remove) and an `url` object URL for the
+  // image thumbnail (null for non-images), always revoked on remove / send /
+  // chat-switch / unmount to avoid leaks.
+  type PastedAttachment = {
+    id: string;
     file: File;
     url: string | null;
     isImage: boolean;
-  } | null>(null);
-  const pastedUrlRef = useRef<string | null>(null);
+  };
+  const [pastedAttachments, setPastedAttachments] = useState<PastedAttachment[]>(
+    []
+  );
+  // Which staged paste is the large preview in the WhatsApp-style gallery.
+  // A plain derive (find by id, fallback to first) keeps it valid as items
+  // are added/removed — no effect needed.
+  const [activePasteId, setActivePasteId] = useState<string | null>(null);
+  // Hidden multi-file input behind the gallery's "add more" (+) tile — stages
+  // more files into the SAME batch (does not send, unlike the paperclip).
+  const pasteAddRef = useRef<HTMLInputElement>(null);
+  // Mirror of every live preview object URL so the unmount cleanup can revoke
+  // them all without depending on state (stale in the unmount closure).
+  const pastedUrlsRef = useRef<string[]>([]);
   useEffect(() => {
-    pastedUrlRef.current = pastedAttachment?.url ?? null;
-  }, [pastedAttachment]);
+    pastedUrlsRef.current = pastedAttachments
+      .map((a) => a.url)
+      .filter((u): u is string => !!u);
+  }, [pastedAttachments]);
   // Drop a half-composed paste when the active chat changes (it belonged to the
   // previous conversation) and revoke its preview URL.
   useEffect(() => {
-    setPastedAttachment((cur) => {
-      if (cur?.url) URL.revokeObjectURL(cur.url);
-      return null;
+    setPastedAttachments((cur) => {
+      for (const a of cur) if (a.url) URL.revokeObjectURL(a.url);
+      return [];
     });
   }, [chat.id]);
-  // Final memory-leak guard: revoke the last preview URL on unmount.
+  // Final memory-leak guard: revoke every remaining preview URL on unmount.
   useEffect(
     () => () => {
-      if (pastedUrlRef.current) URL.revokeObjectURL(pastedUrlRef.current);
+      for (const u of pastedUrlsRef.current) URL.revokeObjectURL(u);
     },
     []
   );
@@ -796,8 +828,36 @@ export default function ChatPanel({
     // Snapshot the reply target so an async race (user clicks X mid-send)
     // doesn't lose the quote.
     const replyingTo = replyTo;
+    // Resolve @-mentions up front (reconciled against the sent body) so the
+    // optimistic bubble stores the WhatsApp-WIRE text ("@Name" -> "@<digits>")
+    // that the backend persists and the socket echoes. mergeIncoming dedups the
+    // echo onto the optimistic row by EXACT text — storing the display "@Name"
+    // instead made a mention send flash a duplicate "ghost bubble" for 1-2s until
+    // reconcile/refetch collapsed it. The bubble still renders "@Name" because it
+    // carries `mentions` (MessageBodyText resolves the "@<digits>" token).
+    const reconciledMentions = reconcileMentions(body, mentionTracked);
+    let optimisticText = body;
+    const optimisticMentions: NonNullable<Message["mentions"]> = [];
+    for (const m of [...reconciledMentions]
+      .filter((mm) => mm.jid && mm.displayName)
+      .sort(
+        (a, b) =>
+          (b.displayName as string).length - (a.displayName as string).length
+      )) {
+      const digits = String(m.jid).split("@")[0];
+      if (!digits) continue;
+      optimisticText = optimisticText
+        .split("@" + m.displayName)
+        .join("@" + digits);
+      optimisticMentions.push({
+        digits,
+        jid: m.jid as string,
+        name: m.displayName as string,
+        phone: null,
+      });
+    }
     // Optimistic insert: render the bubble immediately. The server-side
-    // `message` event will dedupe by id when it arrives.
+    // `message` event dedupes by id (or by wire text, above) when it arrives.
     const tempId = `local-${Date.now()}`;
     const optimistic: Message = {
       id: tempId,
@@ -805,7 +865,7 @@ export default function ChatPanel({
       fromMe: true,
       ts: Date.now(),
       type: "text",
-      text: body,
+      text: optimisticText,
       status: 1,
       // Mirror the attribution the backend will freeze on this row so the
       // sender label renders instantly. The hr_employees.name (friendlier
@@ -813,6 +873,7 @@ export default function ChatPanel({
       senderRole: user?.role,
       senderId: user?.id,
       senderName: user?.username,
+      ...(optimisticMentions.length ? { mentions: optimisticMentions } : {}),
       quoted: replyingTo
         ? {
             id: replyingTo.id,
@@ -824,9 +885,6 @@ export default function ChatPanel({
         : null,
     };
     optimisticAdd(optimistic);
-    // Snapshot the picked mentions before clearing composer state; reconcile
-    // against the actual sent body so a deleted @name is not transmitted.
-    const reconciledMentions = reconcileMentions(body, mentionTracked);
     // WhatsApp mention metadata — participant mentions carry a JID. Sent to the
     // backend so the outbound WAMessage tags the participant for real.
     const waMentions = reconciledMentions
@@ -939,22 +997,26 @@ export default function ChatPanel({
     }
   }
 
-  async function sendFile(file: File) {
-    if (!isAllowedFile(file)) {
-      alert("Only images and documents are supported.");
-      if (fileRef.current) fileRef.current.value = "";
-      return;
-    }
-    notifyTyping(false);
-    setSending(true);
-    const caption = text.trim();
-    const tempId = `local-${Date.now()}`;
+  // Core single-file upload used by BOTH the paperclip send and the staged-paste
+  // send. Adds an optimistic bubble and posts to the existing /send/media route.
+  // `caption` rides only where the caller wants it; `tsOffset` staggers the
+  // optimistic timestamp so a batch of files keeps paste order (compareMessages
+  // sorts by ts, then id). Never touches `sending` / `text` / the file input —
+  // the caller owns those.
+  async function uploadOneFile(
+    file: File,
+    caption: string,
+    tsOffset = 0
+  ): Promise<void> {
+    const tempId = `local-${Date.now()}-${tsOffset}-${Math.random()
+      .toString(36)
+      .slice(2, 7)}`;
     const isImage = (file.type || "").startsWith("image/");
     const optimistic: Message = {
       id: tempId,
       chatId: chat.id,
       fromMe: true,
-      ts: Date.now(),
+      ts: Date.now() + tsOffset,
       type: isImage ? "image" : "document",
       text: caption,
       filename: file.name,
@@ -966,58 +1028,103 @@ export default function ChatPanel({
       senderName: user?.username,
     };
     optimisticAdd(optimistic);
+    // Anti-ban pacing: /send/media is rate-capped (token bucket, 20 burst +
+    // 5/s per user). On a 429 we honour Retry-After and retry the SAME file
+    // instead of surfacing a failure, so a large multi-image paste paces
+    // itself and every image still lands. Bounded so a wedged limiter gives up.
+    const MAX_RATE_RETRIES = 8;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const fd = new FormData();
+        fd.append("chatId", chat.id);
+        fd.append("file", file);
+        if (caption) fd.append("caption", caption);
+        const resp = (await postForm(`/api/wa/company/send/media`, fd)) as
+          | { ok?: boolean; id?: string | null }
+          | undefined;
+        if (resp?.id) reconcileId(tempId, resp.id);
+        return;
+      } catch (e) {
+        const err = (typeof e === "object" && e !== null ? e : {}) as {
+          status?: number;
+          body?: { retryAfter?: number };
+        };
+        if (err.status === 429 && attempt < MAX_RATE_RETRIES) {
+          const secs = err.body?.retryAfter ?? 1;
+          const waitMs = Math.min(30_000, Math.max(500, (secs + 0.3) * 1000));
+          await delay(waitMs);
+          continue;
+        }
+        rollback(tempId);
+        alert("upload failed: " + (e instanceof Error ? e.message : String(e)));
+        return;
+      }
+    }
+  }
+
+  // Paperclip single-file send (immediate, no staging) — behavior preserved.
+  async function sendFile(file: File) {
+    if (!isAllowedFile(file)) {
+      alert("Only images and documents are supported.");
+      if (fileRef.current) fileRef.current.value = "";
+      return;
+    }
+    notifyTyping(false);
+    setSending(true);
+    const caption = text.trim();
     setText("");
     try {
-      const fd = new FormData();
-      fd.append("chatId", chat.id);
-      fd.append("file", file);
-      if (caption) fd.append("caption", caption);
-      const resp = (await postForm(
-        `/api/wa/company/send/media`,
-        fd
-      )) as { ok?: boolean; id?: string | null } | undefined;
-      if (resp?.id) reconcileId(tempId, resp.id);
-    } catch (e: any) {
-      rollback(tempId);
-      alert("upload failed: " + e.message);
+      await uploadOneFile(file, caption);
     } finally {
       setSending(false);
       if (fileRef.current) fileRef.current.value = "";
     }
   }
 
-  // Remove the staged paste (X button); revoke its preview URL.
-  function clearPastedAttachment() {
-    setPastedAttachment((cur) => {
-      if (cur?.url) URL.revokeObjectURL(cur.url);
-      return null;
+  // Remove one staged paste (per-chip X button) by id; revoke its preview URL.
+  function clearPastedAttachment(id: string) {
+    setPastedAttachments((cur) => {
+      const hit = cur.find((a) => a.id === id);
+      if (hit?.url) URL.revokeObjectURL(hit.url);
+      return cur.filter((a) => a.id !== id);
     });
   }
 
-  // Turn a clipboard blob into a staged attachment. Reuses isAllowedFile so the
-  // same allow-list/limits as the paperclip apply; screenshots arrive unnamed, so
-  // synthesize a filename. Returns true when it staged something.
+  // Clear the whole staged batch (gallery close X); revoke every preview URL.
+  function clearAllPastedAttachments() {
+    setPastedAttachments((cur) => {
+      for (const a of cur) if (a.url) URL.revokeObjectURL(a.url);
+      return [];
+    });
+  }
+
+  // Turn a clipboard blob into a staged attachment appended to the list. Reuses
+  // isAllowedFile so the same allow-list/limits as the paperclip apply;
+  // screenshots arrive unnamed, so synthesize a unique filename. Returns true
+  // when it staged something.
   function stagePastedFile(blob: File): boolean {
     const type = blob.type || "";
     const isImage = type.startsWith("image/");
+    const id = `paste-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     let file = blob;
     if (!file.name) {
       const ext = type === "application/pdf" ? "pdf" : type.split("/")[1] || "bin";
-      file = new File([blob], `pasted-${Date.now()}.${ext}`, { type });
+      file = new File([blob], `pasted-${id}.${ext}`, { type });
     }
     if (!isAllowedFile(file)) return false;
-    setPastedAttachment((cur) => {
-      if (cur?.url) URL.revokeObjectURL(cur.url);
-      return { file, url: isImage ? URL.createObjectURL(file) : null, isImage };
-    });
+    setPastedAttachments((cur) => [
+      ...cur,
+      { id, file, url: isImage ? URL.createObjectURL(file) : null, isImage },
+    ]);
     return true;
   }
 
-  // Composer paste handler. Stages the first supported file on the clipboard —
-  // same allow-list as the attach button (images, PDF, docs, txt, csv, JSON).
-  // Never calls preventDefault, so accompanying plain text still pastes into the
-  // textarea (preserve-text requirement); a file item inserts nothing into a
-  // textarea by default, so there's no duplicate content.
+  // Composer paste handler. Stages EVERY supported file on the clipboard (a
+  // multi-image/-document paste stages them all) — same allow-list as the attach
+  // button (images, PDF, docs, txt, csv, JSON). Never calls preventDefault, so
+  // accompanying plain text still pastes into the textarea (preserve-text
+  // requirement); a file item inserts nothing into a textarea by default, so
+  // there's no duplicate content.
   function onComposerPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     const items = e.clipboardData?.items;
     if (!items) return;
@@ -1025,21 +1132,43 @@ export default function ChatPanel({
       const it = items[i];
       if (it.kind !== "file") continue;
       const blob = it.getAsFile();
-      if (blob && stagePastedFile(blob)) break;
+      if (blob) stagePastedFile(blob);
     }
   }
 
-  // Unified send for Enter / Send button. With a staged paste it routes through
-  // the existing sendFile() (caption = composer text); otherwise the existing
-  // sendText(). The staged preview is cleared optimistically (mirrors how the text
-  // input clears on send); sendFile's own try/catch handles upload failures.
+  // Send every staged paste sequentially through the shared uploadOneFile path.
+  // The composer text becomes the caption on the FIRST file only (WhatsApp-style);
+  // ts is staggered so the bubbles keep paste order. `sending` is managed once
+  // around the whole batch.
+  async function sendStagedAttachments(
+    list: PastedAttachment[],
+    caption: string
+  ) {
+    notifyTyping(false);
+    setSending(true);
+    try {
+      for (let i = 0; i < list.length; i++) {
+        await uploadOneFile(list[i].file, i === 0 ? caption : "", i);
+      }
+    } finally {
+      setSending(false);
+    }
+  }
+
+  // Unified send for Enter / Send button. With staged pastes it routes through
+  // uploadOneFile (caption = composer text on the first file); otherwise the
+  // existing sendText(). The staged previews are cleared optimistically (mirrors
+  // how the text input clears on send); uploadOneFile's own try/catch handles
+  // per-file upload failures.
   function sendComposer() {
     if (sending) return;
-    const staged = pastedAttachment;
-    if (staged) {
-      setPastedAttachment(null);
-      if (staged.url) URL.revokeObjectURL(staged.url);
-      sendFile(staged.file);
+    const staged = pastedAttachments;
+    if (staged.length) {
+      setPastedAttachments([]);
+      for (const a of staged) if (a.url) URL.revokeObjectURL(a.url);
+      const caption = text.trim();
+      setText("");
+      sendStagedAttachments(staged, caption);
       return;
     }
     sendText();
@@ -1119,7 +1248,10 @@ export default function ChatPanel({
         onScroll={onScroll}
         // Tight side padding on mobile so a 360px viewport gives bubbles
         // room to breathe. Desktop keeps the WhatsApp-Web-style 8% gutter.
-        className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-2 sm:px-4 md:px-[8%] py-4 wa-chat-bg overscroll-contain"
+        className={clsx(
+          "flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-2 sm:px-4 md:px-[8%] py-4 wa-chat-bg overscroll-contain",
+          pastedAttachments.length > 0 && "hidden"
+        )}
       >
         {messages.length > 0 && hasMoreHistory && (
           <div className="flex justify-center pb-3">
@@ -1162,6 +1294,12 @@ export default function ChatPanel({
             })
             .map((m, i, arr) => {
             const prev = arr[i - 1];
+            // Album grouping — a run of consecutive captionless image/video
+            // messages from the same sender collapses into one WhatsApp-style
+            // grid rendered at the run's lead; later members are skipped here
+            // (the lead's AlbumBubble draws them).
+            const albumRun = getAlbumRun(arr, i);
+            if (albumRun && albumRun[0].id !== m.id) return null;
             const showDate = shouldShowDateSeparator(m, prev);
             // Day boundary breaks the visual grouping — a "TODAY" pill in
             // the middle of a same-author run would look wrong if the
@@ -1181,6 +1319,14 @@ export default function ChatPanel({
               <Fragment key={m.id}>
                 {showDate && <DateSeparator label={formatDateSeparator(m.ts)} />}
                 {isFirstUnread && <FirstUnreadSeparator />}
+                {albumRun ? (
+                  <AlbumBubble
+                    items={albumRun}
+                    me={m.fromMe}
+                    grouped={grouped}
+                    sessionId={sessionId}
+                  />
+                ) : (
                 <Bubble
                   sessionId={sessionId}
                   m={m}
@@ -1227,12 +1373,115 @@ export default function ChatPanel({
                   }
                   onForward={() => setForwardTarget(m)}
                   onRetry={() => retryMessage(m)}
+                  onEdit={
+                    m.fromMe && m.type === "text" && !m.deletedForEveryoneAt && m.senderId != null && m.senderId === user?.id && Date.now() - m.ts < 15 * 60 * 1000
+                      ? () => setEditTarget(m)
+                      : undefined
+                  }
                 />
+                )}
               </Fragment>
             );
           })}
         </div>
       </div>
+
+      {pastedAttachments.length > 0 && (() => {
+        const active =
+          pastedAttachments.find((a) => a.id === activePasteId) ??
+          pastedAttachments[0];
+        return (
+          <div className="flex-1 min-h-0 flex flex-col bg-wa-chat wa-chat-bg">
+            <div className="flex items-center justify-between px-4 py-2 border-b border-wa-divider bg-wa-header">
+              <button
+                type="button"
+                onClick={clearAllPastedAttachments}
+                className="min-w-9 min-h-9 inline-flex items-center justify-center rounded-full text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+                aria-label="cancel"
+                title="cancel"
+              >
+                <X size={20} />
+              </button>
+              <span className="text-[13px] text-wa-text-muted">
+                {pastedAttachments.length}{" "}
+                {pastedAttachments.length === 1 ? "file" : "files"}
+              </span>
+              <span className="w-9" />
+            </div>
+            <div className="flex-1 min-h-0 flex items-center justify-center p-4">
+              {active.isImage && active.url ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={active.url}
+                  alt={active.file.name}
+                  className="max-h-full max-w-full object-contain rounded-lg"
+                />
+              ) : (
+                <div className="flex flex-col items-center gap-3 text-wa-text-muted">
+                  <FileText size={72} />
+                  <div className="text-sm text-wa-text max-w-[70%] truncate">
+                    {active.file.name}
+                  </div>
+                  <div className="text-xs">
+                    {pastedKindLabel(active.file, active.isImage)}
+                    {active.file.size
+                      ? ` · ${formatBytes(active.file.size)}`
+                      : ""}
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2 px-4 py-3 overflow-x-auto border-t border-wa-divider bg-wa-header">
+              {pastedAttachments.map((att) => (
+                <div key={att.id} className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setActivePasteId(att.id)}
+                    className={clsx(
+                      "block h-14 w-14 rounded-md overflow-hidden border-2",
+                      att.id === active.id
+                        ? "border-[var(--wa-primary)]"
+                        : "border-transparent"
+                    )}
+                    title={att.file.name}
+                  >
+                    {att.isImage && att.url ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={att.url}
+                        alt={att.file.name}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="h-full w-full bg-wa-panel flex items-center justify-center">
+                        <FileText size={20} className="text-wa-text-muted" />
+                      </div>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => clearPastedAttachment(att.id)}
+                    className="absolute -top-1.5 -right-1.5 h-5 w-5 rounded-full bg-wa-panel border border-wa-divider text-wa-text-muted hover:text-wa-text flex items-center justify-center text-xs leading-none"
+                    aria-label={`remove ${att.file.name}`}
+                    title="remove"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={() => pasteAddRef.current?.click()}
+                className="shrink-0 h-14 w-14 rounded-md border-2 border-dashed border-wa-divider text-wa-text-muted hover:text-wa-text hover:border-wa-out flex items-center justify-center"
+                aria-label="add more"
+                title="add more"
+              >
+                <Plus size={22} />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       <TypingIndicatorRow users={typingUsers} />
 
@@ -1301,41 +1550,6 @@ export default function ChatPanel({
               taRef.current?.focus();
             }}
           />
-        </div>
-      )}
-      {pastedAttachment && (
-        <div className="bg-wa-header px-3 py-2 border-t border-wa-divider flex items-center gap-3">
-          {pastedAttachment.isImage && pastedAttachment.url ? (
-            <img
-              src={pastedAttachment.url}
-              alt={pastedAttachment.file.name}
-              className="w-12 h-12 rounded-md object-cover border border-wa-divider shrink-0"
-            />
-          ) : (
-            <div className="w-12 h-12 rounded-md bg-wa-panel border border-wa-divider flex items-center justify-center shrink-0">
-              <FileText size={22} className="text-wa-text-muted" />
-            </div>
-          )}
-          <div className="flex-1 min-w-0">
-            <div className="text-[13px] text-wa-text truncate">
-              {pastedAttachment.file.name}
-            </div>
-            <div className="text-[11px] text-wa-text-muted">
-              {pastedKindLabel(pastedAttachment.file, pastedAttachment.isImage)}
-              {pastedAttachment.file.size
-                ? ` · ${formatBytes(pastedAttachment.file.size)}`
-                : ""}
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={clearPastedAttachment}
-            className="text-wa-text-muted hover:text-wa-text shrink-0"
-            aria-label="remove attachment"
-            title="remove attachment"
-          >
-            ×
-          </button>
         </div>
       )}
       <div className="bg-wa-header flex items-end gap-1.5 sm:gap-2 px-2 sm:px-4 pt-2.5 pb-[max(env(safe-area-inset-bottom),0.625rem)]">
@@ -1417,6 +1631,18 @@ export default function ChatPanel({
           onChange={(e) => {
             const f = e.target.files?.[0];
             if (f) sendFile(f);
+          }}
+        />
+        <input
+          ref={pasteAddRef}
+          type="file"
+          multiple
+          className="hidden"
+          accept={ACCEPT_FILES}
+          onChange={(e) => {
+            const files = e.target.files;
+            if (files) for (const f of Array.from(files)) stagePastedFile(f);
+            e.target.value = "";
           }}
         />
         {recState === "recording" || recState === "uploading" ? (
@@ -1568,7 +1794,7 @@ export default function ChatPanel({
         )}
         {/* Phase 3A — mic button replaces send when no text. Click toggles
             recording; while recording, click sends (stop & upload). */}
-        {(recState === "recording" || recState === "uploading" || (text.trim().length === 0 && !pastedAttachment)) ? (
+        {(recState === "recording" || recState === "uploading" || (text.trim().length === 0 && pastedAttachments.length === 0)) ? (
           <button
             onClick={toggleRecording}
             disabled={recState === "uploading"}
@@ -1591,10 +1817,10 @@ export default function ChatPanel({
             {recState === "recording" ? <Send size={18} /> : recState === "uploading" ? <Mic size={22} /> : <Mic size={22} />}
           </button>
         ) : null}
-        {recState === "idle" && (text.trim().length > 0 || !!pastedAttachment) && (
+        {recState === "idle" && (text.trim().length > 0 || pastedAttachments.length > 0) && (
         <button
           onClick={sendComposer}
-          disabled={sending || (!text.trim() && !pastedAttachment)}
+          disabled={sending || (!text.trim() && pastedAttachments.length === 0)}
           // `--wa-primary` resolves to WhatsApp green (#00A884) in light
           // mode and the same deep teal in dark, so the send affordance
           // reads as a real CTA in both themes. `--wa-primary-fg` is
@@ -1614,6 +1840,9 @@ export default function ChatPanel({
           excludeChatId={chat.id}
           onClose={() => setForwardTarget(null)}
         />
+      )}
+      {editTarget && (
+        <EditModal source={editTarget} onClose={() => setEditTarget(null)} />
       )}
       {contactModalOpen && (
         <ContactShareModal
@@ -1776,6 +2005,116 @@ function ForwardModal({
             className="text-sm px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
           >
             {busy ? "Sending…" : "Forward"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Edit box shows mentions as "@Name" (like the composer + bubble) instead of
+// the stored WhatsApp-wire "@<digits>"; save reverses it to the wire form and
+// hands the surviving mentions to the API so the edit still TAGS the participant
+// on WhatsApp (contextInfo.mentionedJid) rather than showing a bare number.
+function mentionWireToDisplay(raw: string, mentions?: Message["mentions"]): string {
+  let s = raw;
+  for (const m of mentions || []) {
+    if (m.name && m.digits) s = s.split("@" + m.digits).join("@" + m.name);
+  }
+  return s;
+}
+function mentionDisplayToWire(
+  disp: string,
+  mentions?: Message["mentions"]
+): { text: string; mentions: Array<{ jid: string; name: string }> } {
+  let s = disp;
+  const kept: Array<{ jid: string; name: string }> = [];
+  // Longest name first so "@Ann Marie" wins over "@Ann".
+  const ordered = [...(mentions || [])]
+    .filter((m) => m.name && m.digits)
+    .sort((a, b) => (b.name as string).length - (a.name as string).length);
+  for (const m of ordered) {
+    const token = "@" + (m.name as string);
+    if (s.includes(token)) {
+      s = s.split(token).join("@" + m.digits);
+      kept.push({ jid: m.jid, name: m.name as string });
+    }
+  }
+  return { text: s, mentions: kept };
+}
+
+function EditModal({
+  source,
+  onClose,
+}: {
+  source: Message;
+  onClose: () => void;
+}) {
+  const [text, setText] = useState(
+    mentionWireToDisplay(source.text || "", source.mentions)
+  );
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function save() {
+    const disp = text.trim();
+    if (!disp || busy) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const { text: wire, mentions } = mentionDisplayToWire(disp, source.mentions);
+      await postJSON(
+        `/api/wa/company/messages/${encodeURIComponent(source.chatId)}/${encodeURIComponent(source.id)}/edit`,
+        mentions.length ? { text: wire, mentions } : { text: wire }
+      );
+      onClose();
+    } catch (e) {
+      const err = e as { body?: { error?: string }; message?: string };
+      setErr(err?.body?.error || err?.message || "edit failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
+      <div
+        className="bg-bg-surface border border-border-subtle rounded-lg shadow-xl w-full max-w-md flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-4 py-3 border-b border-border-subtle">
+          <div className="text-sm font-semibold text-text-primary">Edit message</div>
+          <div className="text-[12px] text-text-tertiary mt-0.5">
+            Edits sync to WhatsApp within ~15 minutes of sending.
+          </div>
+        </div>
+        <div className="px-4 py-3">
+          <textarea
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            rows={4}
+            autoFocus
+            className="w-full text-[13.5px] rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent resize-none"
+          />
+        </div>
+        <div className="px-4 py-3 border-t border-border-subtle flex items-center gap-2">
+          {err && (
+            <span className="text-[12px] text-red-500 flex-1 truncate">{err}</span>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-sm px-3 py-1.5 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated ml-auto"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={busy || !text.trim()}
+            onClick={save}
+            className="text-sm px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90 disabled:opacity-50"
+          >
+            {busy ? "Saving…" : "Save"}
           </button>
         </div>
       </div>
@@ -2219,6 +2558,7 @@ function Bubble({
   onDelete,
   onUndoDelete,
   onForward,
+  onEdit,
   onRetry,
   teamNames,
   memberByDigits,
@@ -2234,6 +2574,7 @@ function Bubble({
   onDelete?: (scope: "me" | "everyone") => void;
   onUndoDelete?: () => void;
   onForward?: () => void;
+  onEdit?: () => void;
   onRetry?: () => void;
   teamNames?: Set<string>;
   memberByDigits?: Map<string, string>;
@@ -2442,6 +2783,20 @@ function Bubble({
                 >
                   <Reply size={16} className="opacity-80" />
                   Reply
+                </button>
+              )}
+              {onEdit && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onEdit();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                >
+                  <Pencil size={16} className="opacity-80" />
+                  Edit
                 </button>
               )}
               {onForward && (
@@ -3236,5 +3591,147 @@ function Dot({ delay }: { delay: string }) {
       className="inline-block w-1 h-1 rounded-full bg-wa-text-muted animate-bounce"
       style={{ animationDelay: delay, animationDuration: "900ms" }}
     />
+  );
+}
+
+// ---- WhatsApp-style photo album (grouped media) --------------------------
+// A run of consecutive captionless image/video messages from the same sender
+// renders as ONE grid bubble (1/2/3/4 tiles, "+N" on the 4th when there are
+// more), mirroring WhatsApp. Baileys already delivers an album as N separate
+// media rows (plus a filtered-out "[album × N]" stub), and our own multi-file
+// paste sends one message per file — so both collapse into this grid with no
+// backend change. Captioned or optimistic (local-*) media stay individual.
+const ALBUM_GAP_MS = 60_000;
+
+function isAlbumMedia(m: Message): boolean {
+  if (m.type !== "image" && m.type !== "video") return false;
+  if (m.text && m.text.trim()) return false; // a caption → its own bubble
+  if (m.deletedForEveryoneAt) return false; // deleted placeholder, not a tile
+  if (m.quoted) return false; // reply context — keep the quoted block
+  if (m.reactions && m.reactions.length > 0) return false; // keep reactions visible
+  if (m.isForwarded) return false; // keep the "↪ Forwarded" label
+  if (m.failed) return false; // failed send needs its retry affordance
+  if (String(m.id).startsWith("local-")) return false; // optimistic, no URL yet
+  return true;
+}
+
+function albumAdjacent(a: Message, b: Message): boolean {
+  return (
+    a.fromMe === b.fromMe &&
+    !shouldShowDateSeparator(b, a) &&
+    Math.abs(Number(b.ts) - Number(a.ts)) < ALBUM_GAP_MS
+  );
+}
+
+// The full album run (length >= 2) that arr[i] belongs to, else null.
+function getAlbumRun(arr: Message[], i: number): Message[] | null {
+  if (!isAlbumMedia(arr[i])) return null;
+  let s = i;
+  while (s > 0 && isAlbumMedia(arr[s - 1]) && albumAdjacent(arr[s - 1], arr[s])) s--;
+  let e = i;
+  while (
+    e < arr.length - 1 &&
+    isAlbumMedia(arr[e + 1]) &&
+    albumAdjacent(arr[e], arr[e + 1])
+  )
+    e++;
+  return e - s + 1 >= 2 ? arr.slice(s, e + 1) : null;
+}
+
+function albumTileSrc(sessionId: string, m: Message): string {
+  return m.mediaUrl && m.mediaDownloaded !== false
+    ? mediaUrl(m.mediaUrl)
+    : lazyMediaUrl(sessionId, m.chatId, m.id);
+}
+
+function AlbumBubble({
+  items,
+  me,
+  grouped,
+  sessionId,
+}: {
+  items: Message[];
+  me: boolean;
+  grouped: boolean;
+  sessionId: string;
+}) {
+  const n = items.length;
+  const tiles = items.slice(0, 4);
+  const extra = n - 4;
+  return (
+    <div
+      className={clsx(
+        "flex px-1 sm:px-2",
+        me ? "justify-end" : "justify-start",
+        grouped ? "mt-0.5" : "mt-2"
+      )}
+    >
+      <div className="grid grid-cols-2 gap-0.5 w-full max-w-[320px] rounded-lg overflow-hidden">
+        {tiles.map((m, idx) => (
+          <AlbumTile
+            key={m.id}
+            m={m}
+            me={me}
+            sessionId={sessionId}
+            wide={n === 3 && idx === 0}
+            plus={idx === 3 && extra > 0 ? extra : null}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// One album grid tile — its own component so a failed media load (TTL-expired
+// / uncached media the lazy fetch can't recover) degrades to a placeholder
+// instead of a broken <img>, and doesn't force per-tile state up into the grid.
+function AlbumTile({
+  m,
+  me,
+  sessionId,
+  wide,
+  plus,
+}: {
+  m: Message;
+  me: boolean;
+  sessionId: string;
+  wide: boolean;
+  plus: number | null;
+}) {
+  const viewer = useMediaViewer();
+  const [failed, setFailed] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={() => viewer?.open(m)}
+      className={clsx(
+        "relative block overflow-hidden bg-black/10",
+        wide ? "col-span-2 aspect-[16/9]" : "aspect-square"
+      )}
+    >
+      {failed ? (
+        <div className="h-full w-full flex items-center justify-center bg-black/30 text-white/70">
+          <ImageIcon size={26} />
+        </div>
+      ) : (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={albumTileSrc(sessionId, m)}
+          alt=""
+          loading="lazy"
+          onError={() => setFailed(true)}
+          className="h-full w-full object-cover"
+        />
+      )}
+      {plus != null && (
+        <div className="absolute inset-0 flex items-center justify-center bg-black/50 text-white text-2xl font-semibold">
+          +{plus}
+        </div>
+      )}
+      <span className="absolute bottom-1 right-1 flex items-center gap-0.5 rounded bg-black/45 px-1.5 py-0.5 text-[10px] text-white">
+        {formatMessageTime(m.ts)}
+        <StatusTick status={m.status} me={me} />
+      </span>
+    </button>
   );
 }

@@ -480,3 +480,69 @@ function rowToSession(r) {
     isCompanyDefault: !!r.is_company_default,
   };
 }
+
+// Admin custom-name override for a GROUP MEMBER, keyed by the participant's
+// own JID — either their phone JID (@s.whatsapp.net) OR their privacy LID
+// (@lid). Additive sibling of setContactCustomName (backend/db.js), which only
+// accepts phone JIDs; group members frequently exist ONLY as a LID (no resolved
+// phone) until they message, and the admin needs to label them before that.
+// Rejects @g.us (group subjects are WhatsApp-owned). The member list and chat
+// bubbles both lead their COALESCE with custom_name, so the label surfaces in
+// both. Strips control chars only — full Unicode (Hindi, emoji) is preserved
+// (this deployment's DB is UTF8). Mirrors setContactCustomName's insert shape.
+export async function setMemberCustomName(sessionId, jid, customName, updatedBy) {
+  if (SKIP_DB || !sessionId) return false;
+  if (!jid || typeof jid !== "string") return false;
+  if (jid.endsWith("@g.us")) return false;
+  if (!jid.endsWith("@s.whatsapp.net") && !jid.endsWith("@lid")) return false;
+  const cleaned =
+    typeof customName === "string"
+      ? customName.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200)
+      : "";
+  const value = cleaned === "" ? null : cleaned;
+  const phone = jid.endsWith("@s.whatsapp.net") ? jid.split("@")[0] : null;
+  await pool.query(
+    `INSERT INTO contacts (session_id, jid, custom_name, updated_by, phone, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (session_id, jid) DO UPDATE SET
+       custom_name = EXCLUDED.custom_name,
+       updated_by  = EXCLUDED.updated_by,
+       phone       = COALESCE(contacts.phone, EXCLUDED.phone),
+       updated_at  = EXCLUDED.updated_at`,
+    [sessionId, jid, value, updatedBy || null, phone, Date.now()]
+  );
+  return true;
+}
+
+// Boot-load helper: every admin custom_name for this session (phone-JID AND
+// LID rows) so a session can re-seed its in-memory _customNames map after a
+// restart — keeping the LIVE socket sender name in sync with the REST read
+// (which leads its COALESCE with custom_name). Bounded by renamed members.
+export async function getAllCustomNames(sessionId) {
+  if (SKIP_DB || !sessionId) return [];
+  const { rows } = await pool.query(
+    `SELECT jid, custom_name FROM contacts
+      WHERE session_id = $1
+        AND custom_name IS NOT NULL AND custom_name <> ''`,
+    [sessionId]
+  );
+  return rows.map((r) => ({ jid: r.jid, customName: r.custom_name }));
+}
+
+// Durably record a participant's phone on their contact row. Used to backfill
+// the phone for privacy-LID group members once their LID->PN mapping is learned
+// from a live message, so the member list keeps showing the number across
+// restarts even when WhatsApp's group metadata omits it (see sessionManager
+// _cacheLid). Only fills a MISSING phone — never overwrites a known one — and
+// no-ops when the contact row does not exist yet.
+export async function setContactPhone(sessionId, jid, phone) {
+  if (SKIP_DB || !sessionId || !jid || !phone) return false;
+  const digits = String(phone).replace(/\D/g, "");
+  if (!digits) return false;
+  const res = await pool.query(
+    `UPDATE contacts SET phone = $3, updated_at = $4
+      WHERE session_id = $1 AND jid = $2 AND (phone IS NULL OR phone = '')`,
+    [sessionId, jid, digits, Date.now()]
+  );
+  return (res.rowCount || 0) > 0;
+}

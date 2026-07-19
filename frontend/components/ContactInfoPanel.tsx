@@ -121,6 +121,7 @@ type ContactInfo = {
 
 type GroupParticipant = {
   jid: string;
+  pnJid: string | null;
   phoneNumber: string | null;
   displayName: string | null;
   profilePhotoUrl: string | null;
@@ -157,6 +158,11 @@ export default function ContactInfoPanel({
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [memberQuery, setMemberQuery] = useState("");
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const [editingMemberJid, setEditingMemberJid] = useState<string | null>(null);
+  const [memberNameDraft, setMemberNameDraft] = useState("");
+  const [savingMember, setSavingMember] = useState(false);
 
   // Latest-chat ref so socket handlers ignore events for chats the user
   // already navigated away from.
@@ -167,6 +173,7 @@ export default function ContactInfoPanel({
     if (!chatId) return;
     setLoading(true);
     setMemberQuery("");
+    setEditingMemberJid(null);
     try {
       const i = await getJSON<ContactInfo>(
         `/api/wa/company/contacts/${encodeURIComponent(chatId)}/info`
@@ -288,6 +295,48 @@ export default function ContactInfoPanel({
     } catch (e: any) {
       // eslint-disable-next-line no-console
       console.warn("[ContactInfoPanel] rename failed:", e?.message);
+    }
+  }
+
+  // Admin-only per-member custom name inside a group. Renames ANY member —
+  // including "Unknown" members known only by a privacy LID — via the
+  // group-member route, which resolves the LID/PN duality server-side so the
+  // label shows in the member list now and on that person's chat bubbles once
+  // they message (see backend applyMemberCustomName + _cacheLid).
+  async function saveMemberName(memberJid: string) {
+    if (!chatId) return;
+    const name = memberNameDraft.trim().slice(0, 200);
+    setSavingMember(true);
+    try {
+      await putJSON(
+        `/api/wa/company/groups/${encodeURIComponent(
+          chatId
+        )}/members/${encodeURIComponent(memberJid)}/name`,
+        { customName: name }
+      );
+      setEditingMemberJid(null);
+      if (name) {
+        // Optimistic: reflect the new custom name in the list immediately.
+        setGroupInfo((cur) =>
+          cur
+            ? {
+                ...cur,
+                participants: cur.participants.map((x) =>
+                  x.jid === memberJid ? { ...x, displayName: name } : x
+                ),
+              }
+            : cur
+        );
+      } else {
+        // Cleared — re-resolve so the saved/push name comes back.
+        await refetchGroupInfo();
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      // eslint-disable-next-line no-console
+      console.warn("[ContactInfoPanel] member rename failed:", msg);
+    } finally {
+      setSavingMember(false);
     }
   }
 
@@ -485,44 +534,111 @@ export default function ContactInfoPanel({
                       {filterParticipants(
                         groupInfo.participants,
                         memberQuery
-                      ).map((p) => (
-                        <li
-                          key={p.jid}
-                          className="flex items-center gap-3 py-1.5 rounded-md hover:bg-wa-hover px-1"
-                        >
-                          <Avatar
-                            src={p.profilePhotoUrl}
-                            alt={p.displayName || p.phoneNumber || p.jid}
-                            initials={chatInitials(
-                              p.displayName || `+${p.phoneNumber || ""}`
-                            )}
-                            size={36}
-                          />
-                          <div className="flex-1 min-w-0">
-                            <div className="text-[14px] text-wa-text truncate">
-                              {p.displayName ||
-                                (p.phoneNumber ? `+${p.phoneNumber}` : "Unknown")}
-                            </div>
-                            {p.displayName && p.phoneNumber && (
-                              <div className="text-[11.5px] text-wa-text-muted truncate">
-                                +{p.phoneNumber}
+                      ).map((p) => {
+                        const renameJid = p.jid;
+                        const isEditing = editingMemberJid === renameJid;
+                        return (
+                          <li
+                            key={p.jid}
+                            className="group flex items-center gap-3 py-1.5 rounded-md hover:bg-wa-hover px-1"
+                          >
+                            <Avatar
+                              src={p.profilePhotoUrl}
+                              alt={p.displayName || p.phoneNumber || p.jid}
+                              initials={chatInitials(
+                                p.displayName || `+${p.phoneNumber || ""}`
+                              )}
+                              size={36}
+                            />
+                            {isEditing ? (
+                              <div className="flex-1 min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                <input
+                                  value={memberNameDraft}
+                                  onChange={(e) =>
+                                    setMemberNameDraft(e.target.value)
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter")
+                                      saveMemberName(renameJid);
+                                    if (e.key === "Escape")
+                                      setEditingMemberJid(null);
+                                  }}
+                                  autoFocus
+                                  maxLength={200}
+                                  placeholder="Custom name"
+                                  className="flex-1 min-w-0 bg-wa-panel border border-wa-divider rounded-md px-2 py-1 text-[13px] text-wa-text outline-none focus:border-[var(--wa-primary)]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => saveMemberName(renameJid)}
+                                  disabled={savingMember}
+                                  className="h-7 px-2 rounded-md text-[12px] font-semibold bg-[var(--wa-primary)] text-[var(--wa-primary-fg)] hover:opacity-90 disabled:opacity-50 shrink-0"
+                                >
+                                  Save
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingMemberJid(null)}
+                                  className="h-7 px-2 rounded-md text-[12px] text-wa-text-muted hover:bg-wa-hover shrink-0"
+                                >
+                                  Cancel
+                                </button>
+                                </div>
+                                {(p.phoneNumber || p.jid) && (
+                                  <div className="mt-1 text-[11px] text-wa-text-muted truncate">
+                                    {p.phoneNumber
+                                      ? `+${p.phoneNumber}`
+                                      : p.jid.split("@")[0]}
+                                  </div>
+                                )}
                               </div>
+                            ) : (
+                              <>
+                                <div className="flex-1 min-w-0">
+                                  <div className="text-[14px] text-wa-text truncate">
+                                    {p.displayName ||
+                                      (p.phoneNumber
+                                        ? `+${p.phoneNumber}`
+                                        : "Unknown")}
+                                  </div>
+                                  {p.displayName && p.phoneNumber && (
+                                    <div className="text-[11.5px] text-wa-text-muted truncate">
+                                      +{p.phoneNumber}
+                                    </div>
+                                  )}
+                                </div>
+                                {(p.isAdmin || p.isSuperAdmin) && (
+                                  <span
+                                    className={
+                                      "text-[10.5px] font-semibold px-1.5 py-0.5 rounded shrink-0 " +
+                                      (p.isSuperAdmin
+                                        ? "bg-[var(--wa-primary)]/20 text-[var(--wa-primary)]"
+                                        : "bg-wa-header text-wa-text-muted")
+                                    }
+                                  >
+                                    {p.isSuperAdmin ? "Super Admin" : "Admin"}
+                                  </span>
+                                )}
+                                {isAdmin && renameJid && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingMemberJid(renameJid);
+                                      setMemberNameDraft(p.displayName || "");
+                                    }}
+                                    className="shrink-0 min-w-8 min-h-8 inline-flex items-center justify-center rounded-full text-wa-text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-wa-hover hover:text-wa-text transition-opacity"
+                                    aria-label="Set custom name"
+                                    title="Set custom name"
+                                  >
+                                    <Pencil size={14} />
+                                  </button>
+                                )}
+                              </>
                             )}
-                          </div>
-                          {(p.isAdmin || p.isSuperAdmin) && (
-                            <span
-                              className={
-                                "text-[10.5px] font-semibold px-1.5 py-0.5 rounded " +
-                                (p.isSuperAdmin
-                                  ? "bg-[var(--wa-primary)]/20 text-[var(--wa-primary)]"
-                                  : "bg-wa-header text-wa-text-muted")
-                              }
-                            >
-                              {p.isSuperAdmin ? "Super Admin" : "Admin"}
-                            </span>
-                          )}
-                        </li>
-                      ))}
+                          </li>
+                        );
+                      })}
                       {filterParticipants(
                         groupInfo.participants,
                         memberQuery

@@ -36,6 +36,7 @@ export async function verifyPassword(plain, hash) {
 export function validatePasswordPolicy(plain) {
   if (typeof plain !== "string") return "password required";
   if (plain.length < 12) return "password must be at least 12 characters";
+  if (plain.length > 24) return "password must be at most 24 characters";
   let classes = 0;
   if (/[a-z]/.test(plain)) classes++;
   if (/[A-Z]/.test(plain)) classes++;

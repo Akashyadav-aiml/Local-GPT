@@ -102,6 +102,7 @@ export default function NewEmployeePage() {
               value={form.password}
               onChange={(e) => set("password", e.target.value)}
               minLength={12}
+              maxLength={24}
               required
               autoComplete="new-password"
               className="input pr-10"

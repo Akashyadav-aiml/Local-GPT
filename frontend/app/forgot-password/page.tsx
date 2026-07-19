@@ -137,6 +137,7 @@ export default function ForgotPasswordPage() {
                   value={pw}
                   onChange={(e) => setPw(e.target.value)}
                   minLength={12}
+                  maxLength={24}
                   required
                   autoComplete="new-password"
                   className={inputCls + " pr-10"}
@@ -152,7 +153,7 @@ export default function ForgotPasswordPage() {
                 </button>
               </div>
               <div className="text-xs text-text-tertiary mt-1.5">
-                ≥ 12 chars, 3 of: lowercase, uppercase, digit, symbol
+                12-24 chars, 3 of: lowercase, uppercase, digit, symbol
               </div>
             </label>
 

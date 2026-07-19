@@ -66,9 +66,10 @@ export default function ChangePasswordPage() {
             className={inputCls}
             autoComplete="new-password"
             minLength={12}
+            maxLength={24}
             required
           />
-          <div className="text-xs text-text-tertiary mt-1.5">≥ 12 chars, 3 of: lowercase, uppercase, digit, symbol</div>
+          <div className="text-xs text-text-tertiary mt-1.5">12-24 chars, 3 of: lowercase, uppercase, digit, symbol</div>
         </label>
         <label className="block">
           <div className={labelCls}>Confirm new password</div>

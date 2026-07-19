@@ -69,6 +69,9 @@ import {
   startSyncLog,
   finishSyncLog,
   upsertGroupMetadata,
+  setMemberCustomName,
+  getAllCustomNames,
+  setContactPhone,
 } from "./db.js";
 import { downloadAndPersistMedia } from "./media.js";
 import {
@@ -400,6 +403,18 @@ class WhatsAppSession {
     // from `group_metadata.participants[]` by the boot warmer and every
     // groups.upsert/update/group-participants.update handler.
     this._groupParticipantPn = new Map();
+    // jid -> admin custom name (any form: phone JID @s.whatsapp.net OR privacy
+    // LID @lid). Authoritative in-memory source for the admin rename on the
+    // LIVE path — checked first in _normalize so socket bubbles resolve the
+    // same custom name the REST read leads its COALESCE with (no live-vs-
+    // refetch drift, and unlike contactNames it is never clobbered by a
+    // saved/push name). Seeded at start() from the DB; updated on every rename
+    // via setCustomContactName. _cacheLid also reads it to carry a LID override
+    // onto the phone JID the instant that member's LID->PN mapping is learned.
+    this._customNames = new Map();
+    // LID (@lid) already phone-persisted this session — one durable phone
+    // backfill per LID (see _cacheLid) keeps the hot path write-free after.
+    this._lidPhonePersisted = new Set();
     // Pending edits: targetId -> { chatId, text, editedAt }. Holds edit
     // payloads that arrived BEFORE the original message row was persisted
     // (rare race during reconnect / history backfill). Flushed inside
@@ -805,6 +820,34 @@ class WhatsAppSession {
       if (oldest !== undefined) this.lidToPn.delete(oldest);
     }
     this.lidToPn.set(lid, pn);
+    // Durably backfill the participant's phone onto their LID contact row the
+    // first time we learn their LID->PN mapping from a live message. WhatsApp's
+    // group metadata often omits the PN for privacy LIDs, so without this the
+    // member-list number vanishes after a restart wipes the in-memory map.
+    // Once per LID per session (Set guard) so the hot path stays write-free.
+    if (
+      typeof lid === "string" &&
+      lid.endsWith("@lid") &&
+      pn.endsWith("@s.whatsapp.net") &&
+      !this._lidPhonePersisted.has(lid)
+    ) {
+      this._lidPhonePersisted.add(lid);
+      setContactPhone(this.id, lid, pn.split("@")[0]).catch(() => {});
+    }
+    // Carry an admin custom-name from a renamed LID onto the freshly-learned
+    // phone JID so a member labelled while "Unknown" (LID-only) shows that name
+    // once their messages arrive under the PN. O(1) guard on the hot path; the
+    // contactNames equality check makes repeat calls a no-op after the first.
+    const carriedName = this._customNames.get(lid);
+    if (
+      carriedName &&
+      pn.endsWith("@s.whatsapp.net") &&
+      this._customNames.get(pn) !== carriedName
+    ) {
+      this._customNames.set(pn, carriedName);
+      this.contactNames.set(pn, carriedName);
+      setMemberCustomName(this.id, pn, carriedName, null).catch(() => {});
+    }
   }
 
   // Per-chat LID→PN durable fallback. Same LID can in theory map to different
@@ -863,6 +906,22 @@ class WhatsAppSession {
       this.log.info({ groups, warmed }, "lid_to_pn_warmed_from_group_meta");
     } catch (e) {
       this.log.warn({ err: e?.message }, "lid_to_pn_warm_failed");
+    }
+  }
+
+  // Boot-load the LID->custom-name pending map from the DB so member renames
+  // done in a previous process still propagate onto the phone JID the next
+  // time the member's LID->PN mapping is learned. One small SELECT (renamed
+  // LID members only). Runs in start() right after the LID->PN warmer.
+  async _loadCustomNames() {
+    try {
+      const rows = await getAllCustomNames(this.id);
+      for (const r of rows) {
+        if (r.jid && r.customName) this._customNames.set(r.jid, r.customName);
+      }
+      this.log.info({ count: rows.length }, "custom_names_loaded");
+    } catch (e) {
+      this.log.warn({ err: e?.message }, "custom_names_load_failed");
     }
   }
 
@@ -981,6 +1040,7 @@ class WhatsAppSession {
     // can fire `connection.update` during the few-ms gap and the event is
     // lost. Pure DB read, no socket dependency, so it's safe to run here.
     await this._warmLidToPnFromGroupMeta();
+    await this._loadCustomNames();
 
     this.sock = makeWASocket({
       version,
@@ -1485,13 +1545,49 @@ class WhatsAppSession {
   setCustomContactName(jid, customName) {
     if (!jid) return;
     if (customName) {
+      this._customNames.set(jid, customName);
       this.contactNames.set(jid, customName);
     } else {
+      this._customNames.delete(jid);
       const fallback = this.savedNames.get(jid) || null;
       if (fallback) this.contactNames.set(jid, fallback);
       else this.contactNames.delete(jid);
     }
     this.log.debug({ jid, hasCustom: !!customName }, "live_name_map_updated");
+  }
+
+  /**
+   * Admin rename of a GROUP MEMBER, robust to WhatsApp's LID/PN duality.
+   * Writes the custom name onto the member's own JID and (when known) its
+   * partner phone-JID form, updates the in-memory name map for live bubbles,
+   * and registers a LID->name so a currently-"Unknown" (LID-only) member still
+   * gets the label applied to their phone JID the moment their LID->PN mapping
+   * is learned (see _cacheLid). `jid` is @lid or @s.whatsapp.net; an empty
+   * `customName` clears the override. Returns the JID forms written.
+   */
+  async applyMemberCustomName(groupId, jid, customName, updatedBy) {
+    if (!jid || jid.endsWith("@g.us")) return { forms: [] };
+    const name =
+      typeof customName === "string" && customName.trim()
+        ? customName.trim()
+        : null;
+    const forms = new Set([jid]);
+    if (isLidJid(jid)) {
+      const pn =
+        this.lidToPn.get(jid) ||
+        this._groupParticipantPn.get(groupId)?.get(jid) ||
+        null;
+      if (pn && pn.endsWith("@s.whatsapp.net")) forms.add(pn);
+    }
+    for (const form of forms) {
+      try {
+        await setMemberCustomName(this.id, form, name, updatedBy);
+      } catch (e) {
+        this.log.warn({ err: e?.message, form }, "member_custom_name_write_failed");
+      }
+      this.setCustomContactName(form, name);
+    }
+    return { forms: [...forms] };
   }
 
   async _applySavedContacts(contacts) {
@@ -2947,7 +3043,18 @@ class WhatsAppSession {
       }
     }
     const pushName = m.pushName || "";
-    const senderName = this.contactNames.get(sender) || pushName || null;
+    const senderName =
+      this._customNames.get(sender) || this.contactNames.get(sender) || pushName || null;
+    // Mirror the REST read's `sender_is_saved` on the LIVE path: true when the
+    // sender has a real saved identity (admin custom OR address-book/verified/
+    // notify name), NOT merely a Baileys push_name. The frontend gates the
+    // clean-name-vs-"+phone ~pushName" bubble header on this flag (Issue #4),
+    // so without it a live message from a renamed member showed the number
+    // until refresh. _customNames = admin renames, savedNames = saved/verified/
+    // notify — exactly the columns the REST expression checks.
+    const senderIsSaved = !!(
+      this._customNames.get(sender) || this.savedNames.get(sender)
+    );
 
     // Group sender-resolution trace. True system events (join/leave/subject/
     // encryption) are dropped earlier (SKIP_MESSAGE_KEYS / unwrap-null), so a
@@ -3226,6 +3333,7 @@ class WhatsAppSession {
       sender,
       pushName,
       senderName,
+      senderIsSaved,
       ts,
       type,
       text,
@@ -4100,6 +4208,115 @@ class SessionManager {
       chatId,
       deletedForEveryoneAt: now,
     });
+    return { ok: true };
+  }
+
+  /**
+   * Edit a message for everyone (Baileys edit). Restricted to the company's
+   * OWN outbound TEXT messages, and only within WhatsApp's ~15-minute edit
+   * window — outside that window WhatsApp silently drops the edit, so we
+   * reject it here to keep the portal and WhatsApp consistent. Reuses
+   * applyMessageEdit (the same helper the inbound edit path uses) to update
+   * the row in place + stamp raw_message.__edit, then emits the existing
+   * `message-update` event so every connected client swaps the bubble and
+   * shows the "edited" tag.
+   */
+  async editMessage(sessionId, chatId, msgId, newText, mentions = null, actingUserId = null) {
+    const sess = this.sessions.get(sessionId);
+    if (!sess?.sock || !sess.connected) {
+      throw Object.assign(new Error("session not connected"), { status: 503 });
+    }
+    const origin = await getMessageRaw(sessionId, chatId, msgId);
+    if (!origin) {
+      throw Object.assign(new Error("target message not found"), { status: 404 });
+    }
+    if (!origin.fromMe) {
+      throw Object.assign(new Error("only your own messages can be edited"), { status: 400 });
+    }
+    if (origin.type !== "text") {
+      throw Object.assign(new Error("only text messages can be edited"), { status: 400 });
+    }
+    // getMessageRaw does not return `ts`, so read the send time directly to
+    // enforce WhatsApp's ~15-min edit window. Fail OPEN when ts is missing
+    // (let WhatsApp be the authority) rather than falsely blocking an edit.
+    const { rows: tsRows } = await pool.query(
+      `SELECT ts, replied_by_user_id FROM messages WHERE session_id = $1 AND chat_id = $2 AND id = $3`,
+      [sessionId, chatId, msgId]
+    );
+    // Edit ownership is PERSONAL: only the portal user who actually sent the
+    // message (messages.replied_by_user_id) may edit it. A shared inbox means
+    // every agent sees the same outbound row, but one agent must not edit
+    // another's — admins included. This is the authoritative gate (the UI hides
+    // the affordance too). Skipped only when the caller passes no actingUserId.
+    const repliedBy = tsRows[0]?.replied_by_user_id;
+    if (
+      actingUserId != null &&
+      (repliedBy == null || Number(repliedBy) !== Number(actingUserId))
+    ) {
+      throw Object.assign(new Error("you can only edit messages you sent"), {
+        status: 403,
+      });
+    }
+    const sentAt = Number(tsRows[0]?.ts || 0);
+    if (sentAt && Date.now() - sentAt > 15 * 60 * 1000) {
+      throw Object.assign(new Error("edit window expired (15 minutes)"), { status: 400 });
+    }
+    const key = { remoteJid: chatId, id: msgId, fromMe: true };
+    // Re-tag mentions so an edited message shows "@Name" on the recipient's
+    // WhatsApp instead of a bare "@<number>". The edited text is the WhatsApp-wire
+    // form ("@<digits>"); RE-RESOLVE it through the SAME resolver the send/socket
+    // path uses — this works even when the client sends no `mentions` (e.g. a
+    // stale bundle) and handles LID/PN. Also honour any caller-supplied jids whose
+    // "@<digits>" token is still present.
+    const editBody = { text: newText, edit: key };
+    const mentionedJid = [];
+    if (typeof newText === "string" && newText.includes("@")) {
+      try {
+        const resolved = await resolveMentionsForText(sessionId, newText, chatId);
+        for (const r of resolved || []) {
+          if (r?.jid && !mentionedJid.includes(r.jid)) mentionedJid.push(r.jid);
+        }
+      } catch (e) {
+        sess.log.warn({ err: e?.message, msgId }, "wa_edit_mention_resolve_failed");
+      }
+      if (Array.isArray(mentions)) {
+        for (const m of mentions) {
+          const jid = String(m?.jid || "");
+          const digits = jid.split("@")[0];
+          if (jid && digits && newText.includes("@" + digits) && !mentionedJid.includes(jid)) {
+            mentionedJid.push(jid);
+          }
+        }
+      }
+    }
+    if (mentionedJid.length) {
+      // Baileys' `mentions` shorthand — NOT a top-level `contextInfo`. In
+      // generateWAMessageContent, `mentions` is applied to the inner text message
+      // BEFORE the edit is wrapped into protocolMessage.editedMessage, so
+      // mentionedJid lands in editedMessage.extendedTextMessage.contextInfo (where
+      // WhatsApp reads it). A top-level `contextInfo` is merged AFTER the wrap onto
+      // protocolMessage and ignored → recipient sees a bare "@<number>".
+      editBody.mentions = mentionedJid;
+      sess.log.info({ msgId, chatId, mentionedJid }, "wa_edit_mentions_attached");
+    }
+    await sess.sock.sendMessage(chatId, editBody);
+    const editedAt = Date.now();
+    try {
+      const applied = await applyMessageEdit(sessionId, chatId, msgId, newText, editedAt);
+      if (applied?.applied) {
+        const actualChatId = applied.chat_id || chatId;
+        sess.emit("message-update", {
+          id: msgId,
+          chatId: actualChatId,
+          text: applied.text,
+          preview: applied.preview,
+          editedAt,
+        });
+        sess.log.info({ msgId, chatId: actualChatId, editedAt }, "wa_message_edited_outbound");
+      }
+    } catch (e) {
+      sess.log.warn({ err: e?.message, msgId }, "edit_local_apply_failed");
+    }
     return { ok: true };
   }
 

@@ -34,8 +34,8 @@ export function validateBootEnv() {
     if (recovery && recovery.length < 32)
       errs.push("AUTH_RECOVERY_SECRET, if set, must be ≥ 32 chars");
     const bootstrapPass = process.env.BOOTSTRAP_ADMIN_PASSWORD || "";
-    if (bootstrapPass && bootstrapPass.length < 12)
-      errs.push("BOOTSTRAP_ADMIN_PASSWORD must be ≥ 12 chars and meet password policy");
+    if (bootstrapPass && (bootstrapPass.length < 12 || bootstrapPass.length > 24))
+      errs.push("BOOTSTRAP_ADMIN_PASSWORD must be 12-24 chars and meet password policy");
   }
   return errs;
 }
