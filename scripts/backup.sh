@@ -35,10 +35,21 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # BACKUP_DIR overrides flow through.
 ENV_FILE="${ENV_FILE:-$ROOT_DIR/backend/.env}"
 if [ -f "$ENV_FILE" ]; then
-  set -a
-  # shellcheck disable=SC1090
-  . "$ENV_FILE"
-  set +a
+  # Parse KEY=VALUE literally — never `source`: values like the Neon
+  # DATABASE_URL carry `&`/`?`, which the shell treats as operators and
+  # silently blank DATABASE_URL (dropping us to the PGHOST branch → line 77).
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    _line="${_line%$'\r'}"                                 # strip CR (Windows checkout)
+    case "$_line" in ''|'#'*) continue ;; esac             # skip blanks + comments
+    _key="${_line%%=*}"
+    _val="${_line#*=}"
+    case "$_key" in ''|*[!A-Za-z0-9_]*) continue ;; esac   # valid var names only
+    case "$_val" in
+      \"*\") _val="${_val#\"}"; _val="${_val%\"}" ;;
+      \'*\') _val="${_val#\'}"; _val="${_val%\'}" ;;
+    esac
+    export "$_key=$_val"
+  done < "$ENV_FILE"
 fi
 
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/4xbo}"
