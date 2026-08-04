@@ -84,12 +84,12 @@ const ACCEPT_FILES =
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet," +
   "application/vnd.ms-powerpoint," +
   "application/vnd.openxmlformats-officedocument.presentationml.presentation," +
-  "text/plain,text/csv,application/json";
+  "text/plain,text/csv,application/json,text/html";
 
 // Clipboard-paste attachment support (additive). Paste accepts the SAME files as
 // the paperclip attach button (validated by isAllowedFile): images, PDF, Office
-// docs, txt, csv and JSON. Other clipboard content is ignored, so pasting plain
-// selected text behaves exactly as before.
+// docs, txt, csv, JSON and HTML. Other clipboard content is ignored, so pasting
+// plain selected text behaves exactly as before.
 
 // Await a delay without a raw Promise executor (see ts-promise-with-resolvers).
 function delay(ms: number): Promise<void> {
@@ -126,6 +126,7 @@ function isAllowedFile(f: File) {
   if (m === "application/vnd.openxmlformats-officedocument.presentationml.presentation") return true;
   if (m === "text/plain" || m === "text/csv") return true;
   if (m === "application/json") return true;
+  if (m === "text/html") return true;
   return false;
 }
 
@@ -478,10 +479,19 @@ export default function ChatPanel({
     shortcut: string;
     body: string;
   }>>([]);
+  // Reset the composer + transient chat-scoped UI whenever the active chat
+  // changes. Clearing `text` and the mention state here is load-bearing: the
+  // component stays MOUNTED across chat switches (only the `chat` prop swaps),
+  // so a half-typed draft (and its tracked @mentions) from the previous
+  // conversation would otherwise leak into the chat the user just opened.
+  // Mirrors the post-send clear in `sendComposer`.
   useEffect(() => {
     setFirstUnreadAnchor(chat.lastReadTs || 0);
     setReplyTo(null);
     setEmojiOpen(false);
+    setText("");
+    setMentionTracked([]);
+    setMentionTok(null);
   }, [chat.id]);
   useEffect(() => {
     getJSON<Array<{ id: number; shortcut: string; body: string }>>(

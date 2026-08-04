@@ -109,6 +109,7 @@ const ALLOWED_DOC_MIMES = new Set([
   "text/plain",
   "text/csv",
   "application/json",
+  "text/html",
 ]);
 function classifyMedia(mime) {
   if (mime && mime.startsWith("image/")) return "image";
