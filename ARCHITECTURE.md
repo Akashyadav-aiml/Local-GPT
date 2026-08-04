@@ -124,7 +124,7 @@ Frontend libraries already vendored (prefer before adding new): `sonner` (toasts
 │   ├── server.js                # HTTP + Socket.IO + media static + boot phases + shutdown + DLQ scheduling
 │   ├── db.js                    # PG pool; chats/messages helpers; safeText; reactions/edits; purge
 │   ├── package.json             # type:module; baileys 7, express, socket.io, pg, pino, sharp, web-push
-│   ├── scripts/                 # media-cleanup.js (uploads sweep), media-clean-cache.mjs, reset-admin-password.mjs
+│   ├── scripts/                 # media-cleanup.js (uploads sweep), reset-admin-password.mjs
 │   └── src/
 │       ├── index.js             # Phase 1 mount (auth + HR + presence routers)
 │       ├── auth/                # config (env gates), sessions, lockout, audit, bootstrap admin
@@ -442,19 +442,18 @@ Root `layout.tsx` wraps every route: `ThemeProvider` → `AuthGate` → `AppShel
 - **Auth/shell:** `AuthGate` (loads `/api/auth/me`, redirects to `/login` on 401, wires `NotificationProvider` + service-worker registration + push auto-resubscribe), `shell/{AppShell, Sidebar, Topbar}`.
 - **Inbox:** `WhatsAppWidget` (inline full-page two-pane: `ChatList` + `ChatPanel`), `ChatList`, `ChatPanel`, `ChatHeaderMenu` (claim/tags/mute/rename), `ContactInfoPanel`, `MediaViewer` (lightbox), `inbox/{FilterBar, BulkActionBar}` (status/tag/claim filters + bulk toolbar over support endpoints), `QRLogin`.
 - **Presence/notifications:** `PresenceCard`, `PresenceIndicator`, `NotificationSettings`, `Avatar`.
-- **UI primitives:** `ui/{Card, Skeleton, EmptyState, ActivityTimeline, StatCard}`.
-- **Legacy (not on the primary inbox path):** `WhatsAppFab`, `WhatsAppWindow` — the floating-window predecessors to the inline `WhatsAppWidget`.
+- **UI primitives:** `ui/{Card, Skeleton, EmptyState, RouteLoader, PageSkeletons, AppBootScreen}`.
 
 ### State & data layer (`frontend/lib/`)
 - **Context providers:**
   - `RealtimeProvider` (`realtime.tsx`) — owns the single Socket.IO connection; exposes `useConnectionState`, `useSocketEvent(event, handler)`, `useOnReconnect(cb)`.
   - `CompanySessionProvider` (`company-session.tsx`) — resolves the shared company session (`paired`, `connected`, `qr`, `isAdmin`, `canSend`); REST seed + live patch on `status`/`ready`/`qr`/`reset`.
-  - `WhatsAppSessionProvider` (`session-context.tsx`) — the **legacy multi-account** session switcher (localStorage `wa.activeSessionId`, `wa:subscribe`/`wa:unsubscribe`); retained for back-compat alongside the company-session model.
+  - (The legacy multi-account `WhatsAppSessionProvider` in `session-context.tsx` has been deleted along with the old floating-widget components — the company-session model is the only session surface.)
   - `NotificationProvider` (`notification-context.tsx`) — the **single** `new_notification` subscriber; owns unread counts, desktop popups, sound, tab title, and DND policy.
   - `ThemeProvider` (`theme.tsx`) — dark/light token switch via `html[data-theme]`.
 - **API & socket:** `api.ts` (typed fetch wrapper, CSRF header injection, 401→`/login`), `auth.ts` (login/logout/me/change-password/recovery), `socket.ts` (Socket.IO singleton).
 - **Notifications:** `notification-sound.ts` (debounced chime), `notification-desktop.ts` (OS popups), `push.ts` (Web Push client / SW registration), `notify.ts`.
-- **Domain helpers:** `types.ts` (shared `Chat`/`Message`/`Role`/`Employee` types), `presence.ts`, `activity.ts`, `sessions.ts`, `sender.ts`, `datetime.ts`.
+- **Domain helpers:** `types.ts` (shared `Chat`/`Message`/`Role`/`Employee` types), `presence.ts`, `activity.ts`, `sender.ts`, `datetime.ts`.
 
 ### Hooks (`frontend/lib/hooks/`)
 `useChats`, `useMessages`, `useSyncState`, `useChatLock`, `useTypingIndicator`, `useViewingByChat`, `useNotifications`, `useRepairState`.
