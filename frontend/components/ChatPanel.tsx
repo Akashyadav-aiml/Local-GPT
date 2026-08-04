@@ -84,12 +84,13 @@ const ACCEPT_FILES =
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet," +
   "application/vnd.ms-powerpoint," +
   "application/vnd.openxmlformats-officedocument.presentationml.presentation," +
-  "text/plain,text/csv,application/json,text/html";
+  "text/plain,text/csv,application/json,text/html," +
+  "application/zip,application/x-zip-compressed";
 
 // Clipboard-paste attachment support (additive). Paste accepts the SAME files as
 // the paperclip attach button (validated by isAllowedFile): images, PDF, Office
-// docs, txt, csv, JSON and HTML. Other clipboard content is ignored, so pasting
-// plain selected text behaves exactly as before.
+// docs, txt, csv, JSON, HTML and ZIP. Other clipboard content is ignored, so
+// pasting plain selected text behaves exactly as before.
 
 // Await a delay without a raw Promise executor (see ts-promise-with-resolvers).
 function delay(ms: number): Promise<void> {
@@ -127,6 +128,9 @@ function isAllowedFile(f: File) {
   if (m === "text/plain" || m === "text/csv") return true;
   if (m === "application/json") return true;
   if (m === "text/html") return true;
+  // Chrome/Firefox report .zip as application/zip; Windows registers it as
+  // application/x-zip-compressed — accept both.
+  if (m === "application/zip" || m === "application/x-zip-compressed") return true;
   return false;
 }
 
