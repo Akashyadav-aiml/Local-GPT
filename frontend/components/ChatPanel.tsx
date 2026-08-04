@@ -85,12 +85,14 @@ const ACCEPT_FILES =
   "application/vnd.ms-powerpoint," +
   "application/vnd.openxmlformats-officedocument.presentationml.presentation," +
   "text/plain,text/csv,application/json,text/html," +
-  "application/zip,application/x-zip-compressed";
+  "application/zip,application/x-zip-compressed," +
+  "text/xml,application/xml,application/vnd.android.package-archive," +
+  ".xml,.apk,.exe";
 
 // Clipboard-paste attachment support (additive). Paste accepts the SAME files as
 // the paperclip attach button (validated by isAllowedFile): images, PDF, Office
-// docs, txt, csv, JSON, HTML and ZIP. Other clipboard content is ignored, so
-// pasting plain selected text behaves exactly as before.
+// docs, txt, csv, JSON, HTML, ZIP, XML, APK and EXE. Other clipboard content is
+// ignored, so pasting plain selected text behaves exactly as before.
 
 // Await a delay without a raw Promise executor (see ts-promise-with-resolvers).
 function delay(ms: number): Promise<void> {
@@ -131,6 +133,16 @@ function isAllowedFile(f: File) {
   // Chrome/Firefox report .zip as application/zip; Windows registers it as
   // application/x-zip-compressed — accept both.
   if (m === "application/zip" || m === "application/x-zip-compressed") return true;
+  if (m === "text/xml" || m === "application/xml") return true;
+  if (m === "application/vnd.android.package-archive") return true;
+  if (m === "application/x-msdownload" || m === "application/x-msdos-program") return true;
+  if (m === "application/vnd.microsoft.portable-executable") return true;
+  // .apk/.exe (and sometimes .xml) surface as application/octet-stream or an
+  // EMPTY type depending on the OS registry — fall back to the extension.
+  // Mirrors ALLOWED_DOC_EXTS in backend company-routes.js.
+  const dot = f.name.lastIndexOf(".");
+  const ext = dot >= 0 ? f.name.slice(dot).toLowerCase() : "";
+  if (ext === ".xml" || ext === ".apk" || ext === ".exe") return true;
   return false;
 }
 

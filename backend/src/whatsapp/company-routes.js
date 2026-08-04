@@ -112,10 +112,22 @@ const ALLOWED_DOC_MIMES = new Set([
   "text/html",
   "application/zip",
   "application/x-zip-compressed",
+  "text/xml",
+  "application/xml",
+  "application/vnd.android.package-archive",
+  "application/x-msdownload",
+  "application/x-msdos-program",
+  "application/vnd.microsoft.portable-executable",
 ]);
-function classifyMedia(mime) {
+// Extension fallback: browsers report .apk/.exe (and sometimes .xml) as
+// application/octet-stream or an EMPTY type depending on the OS registry, so
+// MIME alone can't gate them. Only consulted when the MIME check missed.
+const ALLOWED_DOC_EXTS = new Set([".xml", ".apk", ".exe"]);
+function classifyMedia(mime, filename = "") {
   if (mime && mime.startsWith("image/")) return "image";
   if (mime && ALLOWED_DOC_MIMES.has(mime)) return "document";
+  if (ALLOWED_DOC_EXTS.has(path.extname(String(filename)).toLowerCase()))
+    return "document";
   return null;
 }
 
@@ -538,7 +550,7 @@ router.post(
         throw e;
       }
       const mime = file.mimetype || "";
-      const kind = classifyMedia(mime);
+      const kind = classifyMedia(mime, file.originalname || "");
       if (!kind) {
         cleanup();
         const e = new Error("unsupported file type — only images and documents are allowed");
@@ -558,7 +570,9 @@ router.post(
           ? { image: buffer, caption: caption || "" }
           : {
               document: buffer,
-              mimetype: mime,
+              // Never hand Baileys an empty mimetype (ext-fallback files can
+              // arrive with type "") — octet-stream is the generic document.
+              mimetype: mime || "application/octet-stream",
               fileName: file.originalname,
               caption: caption || "",
             };
