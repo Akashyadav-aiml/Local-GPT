@@ -368,6 +368,22 @@ export function hhmmTo12h(hhmm) {
   return `${String(h12).padStart(2, "0")}:${String(min).padStart(2, "0")} ${ampm}`;
 }
 
+// UAE calendar-date key "YYYY-MM-DD" (en-CA locale = ISO order) for same-day
+// comparisons in UAE time — never compare raw Date days across timezones.
+function dubaiDateKey(d) {
+  return d.toLocaleDateString("en-CA", { timeZone: NEWS_TIMEZONE });
+}
+
+// Short "Wed, 05 Aug" (UAE) label for the 📅 day-group heading.
+function fmtShortDate(d) {
+  return d.toLocaleDateString("en-GB", {
+    timeZone: NEWS_TIMEZONE,
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+  });
+}
+
 // "Forecast: X · Prev: Y" for one event, dropping whichever value is missing.
 // Per the data-display spec: if forecast is unavailable show only "Prev: Y";
 // if neither exists (e.g. a "Speaks" event) return "" so the caller omits the
@@ -390,7 +406,9 @@ function figureLine(ev) {
 // line (the holiday's own UAE date, same "D Month YYYY" format as the header *Date*
 // line; no time/figures — holidays are all-day). The date line is omitted only if the
 // stored event_time is missing/invalid. Otherwise the 🕒 line shows the UAE release
-// time and BOTH Forecast and Previous are bold. A missing figure is dropped; an event
+// time (time only — events on a later UAE calendar day are grouped under a 📅
+// date heading by formatMessage, so the block itself never repeats the date).
+// BOTH Forecast and Previous are bold. A missing figure is dropped; an event
 // with no figures (e.g. a "Speaks") shows just the heading + time. Bold uses WhatsApp's
 // SINGLE-asterisk syntax (*x*).
 function eventBlockLines(ev) {
@@ -506,11 +524,20 @@ export function selectNewsMessageEvents(events, max = NEWS_MESSAGE_MAX) {
  *   🔴 *AUD CPI y/y*
  *   • 🕒 *5:30 AM*
  *   • *Forecast 4.3%* | Previous 4.2%
+ *   ━━━━━━━━━━━━
+ *   📅 *Tomorrow — Wed 05 Aug*
+ *
+ *   🟡 *USD FOMC Member Schmid Speaks*
+ *   • 🕒 *04:15 AM*
  *   ...
  *   Best regards,
  *   *4XBO Team*
  *
- * Events are sorted by UAE time. Bold uses WhatsApp's single-asterisk syntax.
+ * Events are sorted by UAE time and GROUPED by UAE calendar day: the send day's
+ * events render first (no extra heading), then each later day — the 11:00→11:00
+ * news day crosses midnight — gets a divider + 📅 date heading ("Tomorrow — …"
+ * for exactly the next day) so post-midnight events never read as today's.
+ * Bold uses WhatsApp's single-asterisk syntax.
  * Actual values are never shown (Forecast/Previous only).
  */
 export function formatMessage(
@@ -535,8 +562,34 @@ export function formatMessage(
     `*Time*: ${displayTime} UAE TIME`,
     "",
   ];
+  // Group by UAE calendar day, ascending. The send day's group carries no
+  // heading; every other day gets the divider + 📅 heading. Rows with a
+  // missing/invalid event_time fold into the send-day group (never a bogus
+  // "1 Jan 1970" section). Within a group the global sort is preserved:
+  // chronological, that day's holidays last.
+  const todayKey = dubaiDateKey(new Date());
+  const tomorrowKey = dubaiDateKey(new Date(Date.now() + 86_400_000));
+  const groups = new Map();
   for (const ev of sorted) {
-    lines.push(...eventBlockLines(ev), "");
+    const when = ev.event_time ?? ev.eventTime;
+    const d = when == null ? null : new Date(when);
+    const ok = d && !Number.isNaN(d.getTime());
+    const key = ok ? dubaiDateKey(d) : todayKey;
+    if (!groups.has(key)) groups.set(key, { date: ok ? d : null, events: [] });
+    groups.get(key).events.push(ev);
+  }
+  for (const key of [...groups.keys()].sort()) {
+    const g = groups.get(key);
+    if (key !== todayKey && g.date) {
+      const label =
+        key === tomorrowKey
+          ? `Tomorrow — ${fmtShortDate(g.date)}`
+          : fmtShortDate(g.date);
+      lines.push(NEWS_DIVIDER, `📅 *${label}*`, "");
+    }
+    for (const ev of g.events) {
+      lines.push(...eventBlockLines(ev), "");
+    }
   }
   lines.push("Best regards,", "*4XBO Team*");
   return lines.join("\n");
