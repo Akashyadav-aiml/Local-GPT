@@ -25,7 +25,6 @@ import {
   Ban,
   SmilePlus,
   MapPin,
-  Contact,
   RefreshCw,
   AlertCircle,
   ChevronDown,
@@ -37,13 +36,15 @@ import {
 import type { Chat, Message } from "@/lib/types";
 import { linkify } from "@/lib/linkify";
 import { isNativeApp } from "@/lib/native/capacitor";
-import { getJSON, postJSON, postForm, mediaUrl, lazyMediaUrl } from "@/lib/api";
+import { toast } from "sonner";
+import { getJSON, postJSON, postForm, postFormWithProgress, mediaUrl, lazyMediaUrl } from "@/lib/api";
 import { notify } from "@/lib/notify";
 import { useMessages } from "@/lib/hooks/useMessages";
 import {
   formatTypingLabel,
   useTypingIndicator,
 } from "@/lib/hooks/useTypingIndicator";
+import { useWaTyping, type WaTypingEntry } from "@/lib/hooks/useWaTyping";
 import {
   formatDateSeparator,
   formatMessageTime,
@@ -62,6 +63,7 @@ import { useGroupParticipants } from "@/lib/hooks/useGroupParticipants";
 import type { MentionCandidate } from "@/lib/hooks/useMentionableUsers";
 import Avatar from "./Avatar";
 import MentionDropdown from "./mentions/MentionDropdown";
+import EmojiPicker from "./EmojiPicker";
 import MentionInputOverlay from "./mentions/MentionInputOverlay";
 import { useAuth } from "./AuthGate";
 import ChatHeaderMenu from "./ChatHeaderMenu";
@@ -75,24 +77,24 @@ const SUPPORTED_TYPES = new Set(["text", "image", "document"]);
 const COMPOSER_TYPO = "px-3 sm:px-4 py-2 text-base md:text-[15px] leading-5";
 const COMPOSER_MENTION_LISTBOX = "composer-mentions";
 
-const ACCEPT_FILES =
+// Attach menu splits the picker in two (WhatsApp parity). "Photos & videos"
+// pre-filters the dialog to media; "Document" and the paste "add more" input
+// use an EMPTY accept, i.e. every file type shows and every file type sends.
+const ACCEPT_MEDIA =
   "image/png,image/jpeg,image/webp,image/gif," +
-  "application/pdf," +
-  "application/msword," +
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document," +
-  "application/vnd.ms-excel," +
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet," +
-  "application/vnd.ms-powerpoint," +
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation," +
-  "text/plain,text/csv,application/json,text/html," +
-  "application/zip,application/x-zip-compressed," +
-  "text/xml,application/xml,application/vnd.android.package-archive," +
-  ".xml,.apk,.exe";
+  "video/mp4,video/quicktime,video/webm,video/3gpp,video/x-matroska," +
+  ".png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.webm,.3gp,.mkv";
 
-// Clipboard-paste attachment support (additive). Paste accepts the SAME files as
-// the paperclip attach button (validated by isAllowedFile): images, PDF, Office
-// docs, txt, csv, JSON, HTML, ZIP, XML, APK and EXE. Other clipboard content is
-// ignored, so pasting plain selected text behaves exactly as before.
+const ACCEPT_AUDIO =
+  "audio/mpeg,audio/mp4,audio/aac,audio/ogg,audio/wav,audio/flac,audio/amr," +
+  ".mp3,.m4a,.aac,.ogg,.opus,.wav,.flac,.amr";
+
+// "" = no filter. Deliberate: there is no allow-list on either side any more.
+const ACCEPT_DOCS = "";
+const ACCEPT_FILES = "";
+
+// Clipboard paste stages any file the clipboard carries — the `kind === "file"`
+// guard in onComposerPaste is what keeps a plain-text paste behaving as before.
 
 // Await a delay without a raw Promise executor (see ts-promise-with-resolvers).
 function delay(ms: number): Promise<void> {
@@ -118,33 +120,14 @@ function pastedKindLabel(file: File, isImage: boolean): string {
 }
 
 function isAllowedFile(f: File) {
-  const m = f.type || "";
-  if (m.startsWith("image/")) return true;
-  if (m === "application/pdf") return true;
-  if (m === "application/msword") return true;
-  if (m === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") return true;
-  if (m === "application/vnd.ms-excel") return true;
-  if (m === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") return true;
-  if (m === "application/vnd.ms-powerpoint") return true;
-  if (m === "application/vnd.openxmlformats-officedocument.presentationml.presentation") return true;
-  if (m === "text/plain" || m === "text/csv") return true;
-  if (m === "application/json") return true;
-  if (m === "text/html") return true;
-  // Chrome/Firefox report .zip as application/zip; Windows registers it as
-  // application/x-zip-compressed — accept both.
-  if (m === "application/zip" || m === "application/x-zip-compressed") return true;
-  if (m === "text/xml" || m === "application/xml") return true;
-  if (m === "application/vnd.android.package-archive") return true;
-  if (m === "application/x-msdownload" || m === "application/x-msdos-program") return true;
-  if (m === "application/vnd.microsoft.portable-executable") return true;
-  // .apk/.exe (and sometimes .xml) surface as application/octet-stream or an
-  // EMPTY type depending on the OS registry — fall back to the extension.
-  // Mirrors ALLOWED_DOC_EXTS in backend company-routes.js.
-  const dot = f.name.lastIndexOf(".");
-  const ext = dot >= 0 ? f.name.slice(dot).toLowerCase() : "";
-  if (ext === ".xml" || ext === ".apk" || ext === ".exe") return true;
-  return false;
+  // No allow-list: every file type may be sent. The server mirrors this —
+  // classifyMedia in company-routes.js falls back to "document" for anything
+  // it doesn't recognise as a photo or video, so nothing 415s. Kept as a
+  // function (rather than deleted) so the paste + picker call sites stay put
+  // and a future restriction has one place to live.
+  return !!f && f.size >= 0;
 }
+
 
 function prettyName(name: string) {
   if (!name) return "";
@@ -178,10 +161,18 @@ export default function ChatPanel({
   sessionId,
   chat,
   embedded = false,
+  jumpRef,
 }: {
   sessionId: string;
   chat: Chat;
   embedded?: boolean;
+  /**
+   * Filled with a `jumpToMessage(id)` function so the search panel can scroll
+   * this thread without the parent owning message state. A ref rather than a
+   * prop-drilled id: jumping to the SAME message twice must re-flash it, which
+   * a value prop cannot express.
+   */
+  jumpRef?: React.MutableRefObject<((messageId: string) => void) | null>;
 }) {
   const {
     messages,
@@ -194,6 +185,23 @@ export default function ChatPanel({
   } = useMessages(sessionId, chat.id);
   const { user } = useAuth();
   const { typingUsers, notifyTyping } = useTypingIndicator(chat.id);
+  // The CONTACT typing on WhatsApp (distinct from a teammate typing here).
+  const waTyping = useWaTyping();
+  // digits -> display name, harvested from the messages already on screen.
+  // The group-participant roster (memberByDigits) keys off `mentionJid`, which
+  // misses a participant whose presence arrives under a different JID form
+  // (LID alias, or a `:device` suffix) — the sender names WhatsApp already
+  // resolved for the visible bubbles cover those cases.
+  const senderNameByDigits = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const msg of messages) {
+      if (!msg.sender || msg.fromMe) continue;
+      const digits = String(msg.sender).split("@")[0].split(":")[0];
+      const name = (msg.senderName || "").trim();
+      if (digits && name && !m.has(digits)) m.set(digits, name);
+    }
+    return m;
+  }, [messages]);
   const { lock, mine: lockMine, heldByOther, acquire: takeOverLock } =
     useChatLock(chat.id);
   // Reply state — `replyTo` is the message being replied to. Set via the
@@ -547,6 +555,20 @@ export default function ChatPanel({
   // Reset on chat switch.
   const [hasMoreHistory, setHasMoreHistory] = useState(true);
   const fileRef = useRef<HTMLInputElement>(null);
+  const docRef = useRef<HTMLInputElement>(null);
+  const audioRef = useRef<HTMLInputElement>(null);
+  // Live transfer state per optimistic message id. Cleared on success/failure
+  // so a finished bubble shows its tick, not a stale ring. `abort` cancels the
+  // in-flight XHR when the user hits the X.
+  const [uploads, setUploads] = useState<
+    Record<string, { pct: number; size: number; abort?: () => void }>
+  >({});
+  // A failed media send must be retryable, so the File has to outlive the
+  // failed attempt — the retry path re-reads it from here (m.mediaUrl is not
+  // usable: nothing was ever persisted server-side).
+  const pendingUploadsRef = useRef<Map<string, { file: File; caption: string }>>(
+    new Map()
+  );
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   // --- Clipboard paste attachments (additive) -------------------------------
@@ -995,7 +1017,20 @@ export default function ChatPanel({
   //                   (works for text AND media, even after a backend restart).
   async function retryMessage(m: Message) {
     if (String(m.id).startsWith("local-")) {
-      if (m.type !== "text") return;
+      // Media: the original File was kept alive on failure, so re-run the very
+      // same upload under the same id. Previously this bailed out ("the File is
+      // gone") and a failed attachment could not be retried at all.
+      if (m.type !== "text") {
+        const held = pendingUploadsRef.current.get(String(m.id));
+        if (!held) {
+          alert(
+            "This attachment can no longer be retried — the file was released when the page reloaded. Please attach it again."
+          );
+          return;
+        }
+        await uploadOneFile(held.file, held.caption, 0, String(m.id));
+        return;
+      }
       markPending(m.id);
       try {
         const resp = await postJSON<{ ok: boolean; id?: string | null }>(
@@ -1023,6 +1058,81 @@ export default function ChatPanel({
     }
   }
 
+  // ----- search: scroll to a message and flash it -----
+  // `nonce` forces the highlight to replay when the SAME message is jumped to
+  // twice: React bails on an identical state value, so the CSS animation would
+  // never restart and the second tap would look like nothing happened.
+  const [flash, setFlash] = useState<{ id: string; nonce: number } | null>(null);
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const jumpToMessage = useCallback((messageId: string) => {
+    const el = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-msg-id="${CSS.escape(messageId)}"]`
+    );
+    if (!el) {
+      // Not rendered yet — the target is older than the loaded window. Common
+      // when tapping a reply to an old message, so this must stay a quiet
+      // toast: a blocking alert() on every such tap would be worse than the
+      // missing jump.
+      toast("That message isn't loaded yet", {
+        description: "Use Re-sync Recent History to pull in older messages.",
+      });
+      return;
+    }
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    setFlash({ id: messageId, nonce: Date.now() });
+    if (flashTimer.current) clearTimeout(flashTimer.current);
+    flashTimer.current = setTimeout(() => setFlash(null), 1600);
+  }, []);
+
+  useEffect(() => {
+    if (jumpRef) jumpRef.current = jumpToMessage;
+    return () => {
+      if (jumpRef) jumpRef.current = null;
+      if (flashTimer.current) clearTimeout(flashTimer.current);
+    };
+  }, [jumpRef, jumpToMessage]);
+
+  /**
+   * Insert an emoji at the CURRENT caret position rather than appending to the
+   * end, and leave the caret directly after it so a run of picks reads in the
+   * order they were clicked. Replaces any active selection, matching how typing
+   * behaves. The picker stays open (WhatsApp parity).
+   */
+  function insertEmoji(emoji: string) {
+    const ta = taRef.current;
+    if (!ta) {
+      setText((cur) => cur + emoji);
+      return;
+    }
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? start;
+    setText((cur) => cur.slice(0, start) + emoji + cur.slice(end));
+    // The caret must be restored AFTER React has painted the new value,
+    // otherwise setting selectionStart here is overwritten by the re-render.
+    const caret = start + emoji.length;
+    requestAnimationFrame(() => {
+      const el = taRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(caret, caret);
+    });
+  }
+
+  function clearUpload(id: string) {
+    setUploads((cur) => {
+      if (!(id in cur)) return cur;
+      const next = { ...cur };
+      delete next[id];
+      return next;
+    });
+  }
+
+  // X on the ring — abort the request; the catch below rolls the bubble away.
+  function cancelUpload(id: string) {
+    uploads[id]?.abort?.();
+  }
+
   // Core single-file upload used by BOTH the paperclip send and the staged-paste
   // send. Adds an optimistic bubble and posts to the existing /send/media route.
   // `caption` rides only where the caller wants it; `tsOffset` staggers the
@@ -1032,18 +1142,31 @@ export default function ChatPanel({
   async function uploadOneFile(
     file: File,
     caption: string,
-    tsOffset = 0
+    tsOffset = 0,
+    reuseId?: string
   ): Promise<void> {
-    const tempId = `local-${Date.now()}-${tsOffset}-${Math.random()
-      .toString(36)
-      .slice(2, 7)}`;
-    const isImage = (file.type || "").startsWith("image/");
+    const tempId =
+      reuseId ??
+      `local-${Date.now()}-${tsOffset}-${Math.random()
+        .toString(36)
+        .slice(2, 7)}`;
+    // Retry re-enters with the SAME id so the existing failed bubble flips back
+    // to uploading in place instead of a second bubble appearing.
+    pendingUploadsRef.current.set(tempId, { file, caption });
+    setUploads((cur) => ({ ...cur, [tempId]: { pct: 0, size: file.size } }));
+    const mimeKind = (file.type || "").startsWith("image/")
+      ? "image"
+      : (file.type || "").startsWith("video/")
+        ? "video"
+        : (file.type || "").startsWith("audio/")
+          ? "audio"
+          : "document";
     const optimistic: Message = {
       id: tempId,
       chatId: chat.id,
       fromMe: true,
       ts: Date.now() + tsOffset,
-      type: isImage ? "image" : "document",
+      type: mimeKind,
       text: caption,
       filename: file.name,
       mimetype: file.type,
@@ -1053,7 +1176,8 @@ export default function ChatPanel({
       senderId: user?.id,
       senderName: user?.username,
     };
-    optimisticAdd(optimistic);
+    if (!reuseId) optimisticAdd(optimistic);
+    else markPending(tempId);
     // Anti-ban pacing: /send/media is rate-capped (token bucket, 20 burst +
     // 5/s per user). On a 429 we honour Retry-After and retry the SAME file
     // instead of surfacing a failure, so a large multi-image paste paces
@@ -1065,9 +1189,20 @@ export default function ChatPanel({
         fd.append("chatId", chat.id);
         fd.append("file", file);
         if (caption) fd.append("caption", caption);
-        const resp = (await postForm(`/api/wa/company/send/media`, fd)) as
-          | { ok?: boolean; id?: string | null }
-          | undefined;
+        const resp = (await postFormWithProgress(
+          `/api/wa/company/send/media`,
+          fd,
+          (pct) =>
+            setUploads((cur) =>
+              cur[tempId] ? { ...cur, [tempId]: { ...cur[tempId], pct } } : cur
+            ),
+          (abort) =>
+            setUploads((cur) =>
+              cur[tempId] ? { ...cur, [tempId]: { ...cur[tempId], abort } } : cur
+            )
+        )) as { ok?: boolean; id?: string | null } | undefined;
+        pendingUploadsRef.current.delete(tempId);
+        clearUpload(tempId);
         if (resp?.id) reconcileId(tempId, resp.id);
         return;
       } catch (e) {
@@ -1078,11 +1213,25 @@ export default function ChatPanel({
         if (err.status === 429 && attempt < MAX_RATE_RETRIES) {
           const secs = err.body?.retryAfter ?? 1;
           const waitMs = Math.min(30_000, Math.max(500, (secs + 0.3) * 1000));
+          setUploads((cur) =>
+            cur[tempId] ? { ...cur, [tempId]: { ...cur[tempId], pct: 0 } } : cur
+          );
           await delay(waitMs);
           continue;
         }
-        rollback(tempId);
-        alert("upload failed: " + (e instanceof Error ? e.message : String(e)));
+        // NEVER drop the bubble. The file stays in pendingUploadsRef so the
+        // Retry affordance can re-run this exact upload; the old behaviour
+        // (rollback + alert) discarded the attachment and the user had to
+        // find the file again.
+        clearUpload(tempId);
+        // Deliberate cancel (X) — drop the bubble entirely rather than leaving
+        // a failed row the user never wanted.
+        if ((err as any).body?.error === "aborted") {
+          pendingUploadsRef.current.delete(tempId);
+          rollback(tempId);
+          return;
+        }
+        markFailed(tempId);
         return;
       }
     }
@@ -1091,8 +1240,10 @@ export default function ChatPanel({
   // Paperclip single-file send (immediate, no staging) — behavior preserved.
   async function sendFile(file: File) {
     if (!isAllowedFile(file)) {
-      alert("Only images and documents are supported.");
+      alert("That file could not be read.");
       if (fileRef.current) fileRef.current.value = "";
+      if (docRef.current) docRef.current.value = "";
+      if (audioRef.current) audioRef.current.value = "";
       return;
     }
     notifyTyping(false);
@@ -1104,6 +1255,8 @@ export default function ChatPanel({
     } finally {
       setSending(false);
       if (fileRef.current) fileRef.current.value = "";
+      if (docRef.current) docRef.current.value = "";
+      if (audioRef.current) audioRef.current.value = "";
     }
   }
 
@@ -1345,6 +1498,21 @@ export default function ChatPanel({
               <Fragment key={m.id}>
                 {showDate && <DateSeparator label={formatDateSeparator(m.ts)} />}
                 {isFirstUnread && <FirstUnreadSeparator />}
+                {/* Anchor + flash target for search jumps. A wrapper rather
+                    than an attribute on Bubble/AlbumBubble so both render
+                    paths get it without either component learning about
+                    search. */}
+                <div
+                  data-msg-id={m.id}
+                  // key changes with the nonce, so React remounts this wrapper
+                  // and the animation restarts from 0% on every jump.
+                  key={flash?.id === m.id ? `flash-${flash.nonce}` : undefined}
+                  className={clsx(
+                    "rounded-lg",
+                    flash?.id === m.id &&
+                      "animate-[wa-jump-flash_1600ms_ease-out]"
+                  )}
+                >
                 {albumRun ? (
                   <AlbumBubble
                     items={albumRun}
@@ -1399,6 +1567,9 @@ export default function ChatPanel({
                   }
                   onForward={() => setForwardTarget(m)}
                   onRetry={() => retryMessage(m)}
+                  onJumpToMessage={jumpToMessage}
+                  upload={uploads[m.id]}
+                  onCancelUpload={() => cancelUpload(m.id)}
                   onEdit={
                     m.fromMe && m.type === "text" && !m.deletedForEveryoneAt && m.senderId != null && m.senderId === user?.id && Date.now() - m.ts < 15 * 60 * 1000
                       ? () => setEditTarget(m)
@@ -1406,9 +1577,17 @@ export default function ChatPanel({
                   }
                 />
                 )}
+                </div>
               </Fragment>
             );
           })}
+          <WaTypingBubble
+            entries={waTyping[chat.id]}
+            isGroup={!!chat.isGroup}
+            memberByDigits={memberByDigits}
+            senderNameByDigits={senderNameByDigits}
+            chatName={chat.name || null}
+          />
         </div>
       </div>
 
@@ -1567,18 +1746,14 @@ export default function ChatPanel({
           </button>
         </div>
       )}
-      {emojiOpen && (
-        <div className="bg-wa-header px-2 pb-2 border-t border-wa-divider">
-          <EmojiPickerLazy
-            onPick={(emoji) => {
-              setText((cur) => cur + emoji);
-              setEmojiOpen(false);
-              taRef.current?.focus();
-            }}
-          />
-        </div>
-      )}
       <div className="bg-wa-header flex items-end gap-1.5 sm:gap-2 px-2 sm:px-4 pt-2.5 pb-[max(env(safe-area-inset-bottom),0.625rem)]">
+        <div className="relative shrink-0">
+        {emojiOpen && (
+          <EmojiPicker
+            onPick={insertEmoji}
+            onClose={() => setEmojiOpen(false)}
+          />
+        )}
         <button
           onClick={() => setEmojiOpen((v) => !v)}
           className={clsx(
@@ -1593,6 +1768,7 @@ export default function ChatPanel({
         >
           <Smile size={22} />
         </button>
+        </div>
         <div className="relative">
           <button
             onClick={() => setAttachMenuOpen((v) => !v)}
@@ -1619,31 +1795,32 @@ export default function ChatPanel({
                   type="button"
                   onClick={() => {
                     setAttachMenuOpen(false);
+                    docRef.current?.click();
+                  }}
+                  className="w-full text-left px-3 py-2 text-[13px] text-text-primary hover:bg-bg-elevated inline-flex items-center gap-2"
+                >
+                  <FileText size={14} className="text-text-accent" /> Document
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttachMenuOpen(false);
                     fileRef.current?.click();
                   }}
                   className="w-full text-left px-3 py-2 text-[13px] text-text-primary hover:bg-bg-elevated inline-flex items-center gap-2"
                 >
-                  <ImageIcon size={14} /> Photo or document
+                  <ImageIcon size={14} className="text-wa-link" /> Photos &amp;
+                  videos
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     setAttachMenuOpen(false);
-                    setContactModalOpen(true);
+                    audioRef.current?.click();
                   }}
                   className="w-full text-left px-3 py-2 text-[13px] text-text-primary hover:bg-bg-elevated inline-flex items-center gap-2"
                 >
-                  <Contact size={14} /> Contact card
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAttachMenuOpen(false);
-                    setLocationModalOpen(true);
-                  }}
-                  className="w-full text-left px-3 py-2 text-[13px] text-text-primary hover:bg-bg-elevated inline-flex items-center gap-2"
-                >
-                  <MapPin size={14} /> Location
+                  <Music size={14} className="text-status-online" /> Audio
                 </button>
               </div>
             </>
@@ -1653,7 +1830,27 @@ export default function ChatPanel({
           ref={fileRef}
           type="file"
           className="hidden"
-          accept={ACCEPT_FILES}
+          accept={ACCEPT_MEDIA}
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) sendFile(f);
+          }}
+        />
+        <input
+          ref={docRef}
+          type="file"
+          className="hidden"
+          accept={ACCEPT_DOCS}
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) sendFile(f);
+          }}
+        />
+        <input
+          ref={audioRef}
+          type="file"
+          className="hidden"
+          accept={ACCEPT_AUDIO}
           onChange={(e) => {
             const f = e.target.files?.[0];
             if (f) sendFile(f);
@@ -2586,6 +2783,9 @@ function Bubble({
   onForward,
   onEdit,
   onRetry,
+  onJumpToMessage,
+  upload,
+  onCancelUpload,
   teamNames,
   memberByDigits,
 }: {
@@ -2602,6 +2802,11 @@ function Bubble({
   onForward?: () => void;
   onEdit?: () => void;
   onRetry?: () => void;
+  /** Jump to a quoted message's original (tap-to-jump on the reply preview). */
+  onJumpToMessage?: (messageId: string) => void;
+  /** Live transfer state while this outgoing attachment uploads. */
+  upload?: { pct: number; size: number; abort?: () => void };
+  onCancelUpload?: () => void;
   teamNames?: Set<string>;
   memberByDigits?: Map<string, string>;
 }) {
@@ -2722,7 +2927,9 @@ function Bubble({
             <span>Forwarded</span>
           </div>
         )}
-        {m.quoted && <QuotedBlock quoted={m.quoted} me={me} />}
+        {m.quoted && (
+          <QuotedBlock quoted={m.quoted} me={me} onJump={onJumpToMessage} />
+        )}
         {isTouch && touchActionsOpen && (
           <div
             className="fixed inset-0 z-20"
@@ -2922,7 +3129,13 @@ function Bubble({
             {portalSenderLabel(m)}
           </div>
         )}
-        <MediaSlot sessionId={sessionId} m={m} me={me} />
+        <MediaSlot
+          sessionId={sessionId}
+          m={m}
+          me={me}
+          upload={upload}
+          onCancelUpload={onCancelUpload}
+        />
         {m.text && (
           <div
             className={clsx(
@@ -3178,9 +3391,12 @@ function MessageBodyText({
 function QuotedBlock({
   quoted,
   me,
+  onJump,
 }: {
   quoted: NonNullable<Message["quoted"]>;
   me: boolean;
+  /** Scroll to the quoted original and flash it (WhatsApp tap-to-jump). */
+  onJump?: (messageId: string) => void;
 }) {
   const previewText = renderMentionedText(quoted.preview, quoted.mentions);
   const typeMarker = quoted.type !== "text" ? `[${quoted.type}]` : "";
@@ -3189,10 +3405,28 @@ function QuotedBlock({
   // sender. Otherwise an orphan sender row renders on its own and looks
   // like a duplicate label stacked above the portal-sender badge.
   if (!body) return null;
+  // Tapping the quote jumps to the original, like WhatsApp. Rendered as a
+  // <button> only when we actually have an id AND a jump handler, so the block
+  // never advertises an affordance it cannot honour.
+  const canJump = !!quoted.id && !!onJump;
+  const Tag = canJump ? "button" : "div";
   return (
-    <div
+    <Tag
+      {...(canJump
+        ? {
+            type: "button" as const,
+            onClick: (e: React.MouseEvent) => {
+              // The bubble itself has click handlers (touch action menu) —
+              // jumping must not also toggle those.
+              e.stopPropagation();
+              onJump!(quoted.id!);
+            },
+            title: "Go to the replied message",
+          }
+        : {})}
       className={clsx(
-        "mb-1 rounded-md px-2 py-1 border-l-4 text-[12.5px] bg-black/10 dark:bg-white/5",
+        "mb-1 rounded-md px-2 py-1 border-l-4 text-[12.5px] bg-black/10 dark:bg-white/5 block w-full text-left",
+        canJump && "cursor-pointer hover:bg-black/20 dark:hover:bg-white/10 transition-colors",
         me ? "border-status-online" : "border-text-accent"
       )}
     >
@@ -3204,7 +3438,7 @@ function QuotedBlock({
             : "Message"}
       </div>
       <div className="text-wa-text-muted truncate">{body}</div>
-    </div>
+    </Tag>
   );
 }
 
@@ -3276,47 +3510,90 @@ function FirstUnreadSeparator() {
   );
 }
 
-// emoji-mart lazy loader — keeps the ~80KB picker out of first paint.
-let _emojiMod: any = null;
-function EmojiPickerLazy({ onPick }: { onPick: (emoji: string) => void }) {
-  const [mod, setMod] = useState<any>(_emojiMod);
-  useEffect(() => {
-    let alive = true;
-    if (mod) return;
-    Promise.all([
-      import("@emoji-mart/data").then((m) => m.default || m),
-      import("@emoji-mart/react").then((m) => m.default || m),
-    ])
-      .then(([data, Picker]) => {
-        if (!alive) return;
-        _emojiMod = { data, Picker };
-        setMod(_emojiMod);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [mod]);
-  if (!mod) {
-    return (
-      <div className="h-[260px] flex items-center justify-center text-wa-text-muted text-xs">
-        Loading emoji…
-      </div>
-    );
-  }
-  const { data, Picker } = mod;
+/**
+ * WhatsApp's in-flight attachment tile: file-type badge, name, size, and a
+ * cancel ring on the right whose stroke tracks real upload progress.
+ *
+ * It occupies the slot Open / Download use once the file exists somewhere
+ * fetchable — offering those while the bytes are still leaving this machine
+ * pointed at nothing. At 100% the browser has flushed the body but the backend
+ * is still handing the file to WhatsApp, so the ring spins rather than parking
+ * on a number that no longer moves.
+ */
+function UploadingTile({
+  m,
+  pct,
+  size,
+  onCancel,
+}: {
+  m: Message;
+  pct: number;
+  size: number;
+  onCancel?: () => void;
+}) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  const done = clamped >= 100;
+  const name = m.filename || "Attachment";
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot + 1).toUpperCase().slice(0, 4) : "";
+  const R = 15;
+  const C = 2 * Math.PI * R;
   return (
-    <div className="max-h-[min(320px,45vh)] max-w-[calc(100vw-1rem)] overflow-hidden">
-      <Picker
-        data={data}
-        previewPosition="none"
-        skinTonePosition="search"
-        navPosition="bottom"
-        dynamicWidth={true}
-        emojiSize={22}
-        emojiButtonSize={32}
-        onEmojiSelect={(e: any) => onPick(e.native || "")}
-      />
+    <div className="flex items-center gap-2.5 p-2.5 mb-1 bg-wa-panel w-[260px] max-w-full rounded">
+      <div className="w-9 h-9 shrink-0 rounded bg-wa-header flex flex-col items-center justify-center">
+        <FileText size={14} className="text-wa-text-muted" />
+        {ext ? (
+          <span className="text-[7px] font-bold leading-none text-wa-text-muted mt-0.5">
+            {ext}
+          </span>
+        ) : null}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="text-[13px] text-wa-text break-words line-clamp-2">
+          {name}
+        </div>
+        <div className="mt-0.5 text-[11px] text-wa-text-muted tabular-nums">
+          {formatBytes(size)}
+        </div>
+      </div>
+      <button
+        type="button"
+        onClick={onCancel}
+        title={done ? "Sending…" : `Uploading ${clamped}% — click to cancel`}
+        aria-label={done ? "Sending" : `Cancel upload, ${clamped} percent done`}
+        className="relative w-9 h-9 shrink-0 inline-flex items-center justify-center rounded-full hover:bg-wa-hover transition-colors"
+      >
+        <svg
+          width="36"
+          height="36"
+          viewBox="0 0 36 36"
+          className={clsx(
+            "absolute inset-0",
+            done ? "animate-spin" : "-rotate-90"
+          )}
+        >
+          <circle
+            cx="18"
+            cy="18"
+            r={R}
+            fill="none"
+            strokeWidth="2"
+            className="stroke-wa-divider"
+          />
+          <circle
+            cx="18"
+            cy="18"
+            r={R}
+            fill="none"
+            strokeWidth="2"
+            strokeLinecap="round"
+            className="stroke-wa-text-muted transition-[stroke-dashoffset] duration-200"
+            strokeDasharray={C}
+            strokeDashoffset={done ? C * 0.75 : C * (1 - clamped / 100)}
+          />
+        </svg>
+        <X size={15} className="text-wa-text-muted relative" />
+      </button>
     </div>
   );
 }
@@ -3325,14 +3602,34 @@ function MediaSlot({
   sessionId,
   m,
   me,
+  upload,
+  onCancelUpload,
 }: {
   sessionId: string;
   m: Message;
   me: boolean;
+  upload?: { pct: number; size: number };
+  onCancelUpload?: () => void;
 }) {
   const [loaded, setLoaded] = useState(false);
 
   if (m.type === "text") return null;
+
+  // Still uploading: an optimistic outgoing row has mediaDownloaded=false, so
+  // without this it fell through to the "not cached yet" branch and offered
+  // Open / Download for bytes that exist only on this machine. Show the
+  // transfer state in that row instead — the buttons come back once the send
+  // resolves and the real message replaces the optimistic one.
+  if (upload) {
+    return (
+      <UploadingTile
+        m={m}
+        pct={upload.pct}
+        size={upload.size}
+        onCancel={onCancelUpload}
+      />
+    );
+  }
 
   const hasCached = !!m.mediaUrl && m.mediaDownloaded !== false;
   if (hasCached) return <CachedMedia m={m} me={me} />;
@@ -3607,6 +3904,95 @@ function TypingIndicatorRow({
         <Dot delay="300ms" />
       </span>
       <span className="truncate">{label}</span>
+    </div>
+  );
+}
+
+/**
+ * The contacts' typing bubbles, rendered at the tail of the message list —
+ * WhatsApp's three bouncing dots on the incoming side, labelled with who.
+ *
+ * Renders ONE bubble PER typing participant (capped at MAX_TYPING_BUBBLES, with
+ * a "+N more" line beyond that) so a busy group shows everyone at once instead
+ * of only whoever happened to arrive first.
+ *
+ * Distinct from TypingIndicatorRow, which sits above the composer and reports
+ * TEAMMATES typing in the shared inbox. Both can be visible at once and mean
+ * different things, so they deliberately do not share a surface.
+ */
+const MAX_TYPING_BUBBLES = 3;
+
+function WaTypingBubble({
+  entries,
+  isGroup,
+  memberByDigits,
+  senderNameByDigits,
+  chatName,
+}: {
+  entries?: WaTypingEntry[];
+  isGroup: boolean;
+  memberByDigits?: Map<string, string>;
+  senderNameByDigits?: Map<string, string>;
+  chatName?: string | null;
+}) {
+  if (!entries || entries.length === 0) return null;
+
+  const nameFor = (e: WaTypingEntry) => {
+    const jid = e.participant || "";
+    const digits = jid.split("@")[0]?.split(":")[0] || "";
+    // A `<digits>@lid` alias is NOT a phone number — running it through
+    // formatPhoneNumber produced a plausible-looking but entirely fictional
+    // "+269 3803 8238 8364". Only format digits that came from a real PN JID.
+    const isPn = jid.endsWith("@s.whatsapp.net");
+    return (
+      e.name ||
+      memberByDigits?.get(digits) ||
+      senderNameByDigits?.get(digits) ||
+      (!isGroup ? chatName : null) ||
+      (isPn && digits ? formatPhoneNumber(digits) : null) ||
+      "Someone"
+    );
+  };
+
+  const shown = entries.slice(0, MAX_TYPING_BUBBLES);
+  const extra = entries.length - shown.length;
+
+  return (
+    <div aria-live="polite">
+      {shown.map((e) => {
+        const who = nameFor(e);
+        return (
+          <div key={e.participant} className="flex justify-start mb-1">
+            <div className="bg-wa-in rounded-lg px-3 py-2 max-w-[85%] shadow-sm">
+              <div className="text-[12px] font-medium text-text-accent mb-0.5 truncate">
+                {who}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="inline-flex items-center gap-0.5" aria-hidden>
+                  <Dot delay="0ms" />
+                  <Dot delay="150ms" />
+                  <Dot delay="300ms" />
+                </span>
+                <span className="sr-only">
+                  {`${who} is ${e.recording ? "recording audio" : "typing"}`}
+                </span>
+                {e.recording ? (
+                  <span className="text-[11px] text-wa-text-muted">
+                    recording…
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        );
+      })}
+      {extra > 0 ? (
+        <div className="flex justify-start mb-1">
+          <span className="text-[11px] text-wa-text-muted px-1">
+            +{extra} more typing…
+          </span>
+        </div>
+      ) : null}
     </div>
   );
 }

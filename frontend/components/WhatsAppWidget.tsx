@@ -6,6 +6,7 @@ import {
   Search,
   MessageSquare,
   ArrowLeft,
+  Search as SearchIcon,
   Lock,
   Phone,
   Wifi,
@@ -22,6 +23,7 @@ import { BrandedLoader } from "./ui/AppBootScreen";
 import ChatList from "./ChatList";
 import ChatPanel from "./ChatPanel";
 import ChatHeaderMenu from "./ChatHeaderMenu";
+import MessageSearchPanel from "./MessageSearchPanel";
 import { useAuth } from "./AuthGate";
 import { useChats } from "@/lib/hooks/useChats";
 import { useSyncState } from "@/lib/hooks/useSyncState";
@@ -103,6 +105,33 @@ export default function WhatsAppWidget() {
   // Contact-info side drawer. Opens on chat-header click. Closes on
   // chat switch so the drawer never displays a stale identity.
   const [contactInfoOpen, setContactInfoOpen] = useState(false);
+  // In-chat message search. `searchJumpRef` is filled by ChatPanel with its
+  // own scroll-to-message function, so the panel can drive the thread without
+  // this component holding any message state.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchJumpRef = useRef<((messageId: string) => void) | null>(null);
+
+  // Ctrl/Cmd+F opens the panel (the component focuses its own input on mount).
+  // Only while a chat is open, and we let the browser keep its own Find when
+  // no conversation is showing.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        if (!activeChatId) return;
+        e.preventDefault();
+        setSearchOpen(true);
+      } else if (e.key === "Escape") {
+        setSearchOpen((v) => (v ? false : v));
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeChatId]);
+
+  // Switching conversations closes search — results belong to one chat.
+  useEffect(() => {
+    setSearchOpen(false);
+  }, [activeChatId]);
   useEffect(() => {
     setContactInfoOpen(false);
   }, [activeChatId]);
@@ -138,15 +167,28 @@ export default function WhatsAppWidget() {
   }, [isAdmin, company.connected, company.paired, company.qr, connect]);
 
   const sessionId = company.sessionId || "company";
-  const ready = company.connected;
+  // `paired` means the account has been linked and its Baileys creds exist;
+  // `connected` is the CURRENT socket state, which drops on every WhatsApp
+  // reconnect, backend restart or brief network blip.
+  //
+  // The inbox is driven by PostgreSQL, not by the live socket: /chats and
+  // /messages carry no requireCompanyConnected gate (only the send routes do),
+  // so chats stay readable while the link is down. Gating the whole UI on
+  // `connected` meant a two-second reconnect blanked the entire inbox and
+  // replaced it with "an admin needs to scan the pairing QR" — alarming, and
+  // untrue. WhatsApp Web keeps the list up and shows a reconnect banner; so do
+  // we (ConnectionBanner already renders for exactly this state).
+  const ready = company.paired;
 
   const { chats, refetch } = useChats({
     sessionId,
     enabled: !!user && ready,
   });
   const sync = useSyncState(sessionId);
+  // First-sync splash still keys off a LIVE connection — history only arrives
+  // while the socket is up, so showing it during a drop would be misleading.
   const showInitialSync =
-    ready &&
+    company.connected &&
     chats.length === 0 &&
     (sync.active || (!sync.completedAt && !sync.isLatest));
 
@@ -304,8 +346,10 @@ export default function WhatsAppWidget() {
   // dropdown (admin-only). InboxHeader no longer needs an onDisconnect
   // handler.
 
-  // Mode selection
-  const pairing = !ready;
+  // Pairing view = "this account has never been linked", NOT "the socket is
+  // momentarily down". Keyed on `paired` so a transient disconnect can never
+  // surface the QR / "not connected" splash.
+  const pairing = !company.paired;
 
   return (
     <div className="h-full w-full flex bg-wa-panel text-wa-text">
@@ -523,9 +567,37 @@ export default function WhatsAppWidget() {
                         )}
                       </div>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setSearchOpen((v) => !v)}
+                      className={clsx(
+                        "min-w-9 min-h-9 inline-flex items-center justify-center rounded-full transition-colors",
+                        searchOpen
+                          ? "bg-wa-hover text-wa-text"
+                          : "text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+                      )}
+                      aria-label="Search messages"
+                      title="Search messages (Ctrl+F)"
+                    >
+                      <SearchIcon size={19} />
+                    </button>
                     <ChatHeaderMenu chat={activeChat} />
                   </div>
-                  <ChatPanel sessionId={sessionId} chat={activeChat} embedded />
+                  <div className="flex-1 min-h-0 flex">
+                    <ChatPanel
+                      sessionId={sessionId}
+                      chat={activeChat}
+                      embedded
+                      jumpRef={searchJumpRef}
+                    />
+                    {searchOpen ? (
+                      <MessageSearchPanel
+                        chat={activeChat}
+                        onJump={(messageId) => searchJumpRef.current?.(messageId)}
+                        onClose={() => setSearchOpen(false)}
+                      />
+                    ) : null}
+                  </div>
                 </>
               ) : (
                 <EmptyChatState />

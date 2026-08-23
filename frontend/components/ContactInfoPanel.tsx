@@ -39,7 +39,7 @@ import {
 
 import { getJSON, postJSON, putJSON, mediaUrl } from "@/lib/api";
 import { useSocketEvent } from "@/lib/realtime";
-import { senderDisplayLabel, chatInitials } from "@/lib/sender";
+import { senderDisplayLabel, chatInitials, formatPhoneNumber } from "@/lib/sender";
 import {
   getActiveMentionQuery,
   applyMention,
@@ -537,6 +537,7 @@ export default function ContactInfoPanel({
                       ).map((p) => {
                         const renameJid = p.jid;
                         const isEditing = editingMemberJid === renameJid;
+                        const who = resolveMemberIdentity(p);
                         return (
                           <li
                             key={p.jid}
@@ -544,10 +545,8 @@ export default function ContactInfoPanel({
                           >
                             <Avatar
                               src={p.profilePhotoUrl}
-                              alt={p.displayName || p.phoneNumber || p.jid}
-                              initials={chatInitials(
-                                p.displayName || `+${p.phoneNumber || ""}`
-                              )}
+                              alt={who.primary}
+                              initials={who.initials}
                               size={36}
                             />
                             {isEditing ? (
@@ -585,26 +584,32 @@ export default function ContactInfoPanel({
                                   Cancel
                                 </button>
                                 </div>
-                                {(p.phoneNumber || p.jid) && (
+                                {p.phoneNumber && (
                                   <div className="mt-1 text-[11px] text-wa-text-muted truncate">
-                                    {p.phoneNumber
-                                      ? `+${p.phoneNumber}`
-                                      : p.jid.split("@")[0]}
+                                    {formatPhoneNumber(p.phoneNumber)}
                                   </div>
                                 )}
                               </div>
                             ) : (
                               <>
                                 <div className="flex-1 min-w-0">
-                                  <div className="text-[14px] text-wa-text truncate">
-                                    {p.displayName ||
-                                      (p.phoneNumber
-                                        ? `+${p.phoneNumber}`
-                                        : "Unknown")}
+                                  <div
+                                    className={
+                                      "text-[14px] truncate " +
+                                      (who.hasIdentity
+                                        ? "text-wa-text"
+                                        : // No name and no number: WhatsApp gave
+                                          // us only a privacy alias. Muted so it
+                                          // reads as "not yet known" rather than
+                                          // as somebody's actual name.
+                                          "text-wa-text-muted italic")
+                                    }
+                                  >
+                                    {who.primary}
                                   </div>
-                                  {p.displayName && p.phoneNumber && (
+                                  {who.secondary && (
                                     <div className="text-[11.5px] text-wa-text-muted truncate">
-                                      +{p.phoneNumber}
+                                      {who.secondary}
                                     </div>
                                   )}
                                 </div>
@@ -1784,15 +1789,77 @@ function fmtRelativeShort(ts: number): string {
  * Filter participants by free-text query against display name + phone +
  * raw JID local-part. Case-insensitive, accepts partial digits.
  */
+/**
+ * One place that decides what a group member is CALLED, so the row, the avatar
+ * and the search box can never disagree.
+ *
+ * Priority (the backend has already applied saved-name -> push-name -> notify
+ * when producing `displayName`):
+ *   1. resolved name        -> name on line 1, formatted number on line 2
+ *   2. no name, has number  -> formatted number on line 1, no second line
+ *   3. neither              -> a neutral label + the last 4 of the participant id
+ *
+ * Case 3 exists because of WhatsApp privacy LIDs. A `<digits>@lid` participant
+ * is an ALIAS, not a phone number: `pn`, `name` and `notify` all come back null
+ * and there is no number to show. Rendering those digits as `+<lid>` would
+ * invent a real-looking phone number that belongs to someone else entirely
+ * (it previously produced things like "+269 3803 8238 8364"), so we never do
+ * it. The word "Unknown" is never rendered either.
+ */
+export function resolveMemberIdentity(p: GroupParticipant): {
+  primary: string;
+  secondary: string | null;
+  initials: string;
+  hasIdentity: boolean;
+} {
+  const name = p.displayName?.trim() || null;
+  const pretty = p.phoneNumber ? formatPhoneNumber(p.phoneNumber) : "";
+  const localPart = (p.jid || "").split("@")[0];
+
+  if (name) {
+    return {
+      primary: name,
+      secondary: pretty || null,
+      initials: chatInitials(name),
+      hasIdentity: true,
+    };
+  }
+  if (pretty) {
+    return {
+      primary: pretty,
+      // Number is already the headline — no redundant second line.
+      secondary: null,
+      // Last two digits, so nameless rows stay distinguishable at a glance.
+      initials: localPart.slice(-2) || "#",
+      hasIdentity: true,
+    };
+  }
+  return {
+    primary: `WhatsApp user ${localPart.slice(-4)}`,
+    secondary: null,
+    initials: localPart.slice(-2) || "#",
+    hasIdentity: false,
+  };
+}
+
+/** Strip everything that is not a letter or digit — so "+91 63066-12532",
+ *  "916306612532" and "91 63066 12532" all match one another. */
+function normalizeSearch(v: string): string {
+  return (v || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
 function filterParticipants(list: GroupParticipant[], query: string) {
-  const q = (query || "").trim().toLowerCase();
+  const raw = (query || "").trim().toLowerCase();
+  if (!raw) return list;
+  const q = normalizeSearch(raw);
   if (!q) return list;
-  const digits = q.replace(/\D/g, "");
   return list.filter((p) => {
-    if (p.displayName && p.displayName.toLowerCase().includes(q)) return true;
-    if (p.phoneNumber && (p.phoneNumber.includes(digits) || digits === ""))
-      return true;
-    if (p.jid && p.jid.toLowerCase().includes(q)) return true;
+    const { primary } = resolveMemberIdentity(p);
+    if (normalizeSearch(primary).includes(q)) return true;
+    if (p.displayName && normalizeSearch(p.displayName).includes(q)) return true;
+    // Match the raw number regardless of how the user typed the separators.
+    if (p.phoneNumber && normalizeSearch(p.phoneNumber).includes(q)) return true;
+    if (p.jid && normalizeSearch(p.jid.split("@")[0]).includes(q)) return true;
     return false;
   });
 }
