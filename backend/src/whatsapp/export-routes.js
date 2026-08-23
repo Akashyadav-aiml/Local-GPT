@@ -64,7 +64,7 @@ router.post(
         `SELECT m.id, m.ts, m.from_me, m.sender, m.push_name, m.type, m.text,
                 m.media_url, m.filename, m.sender_role, m.sender_name,
                 COALESCE(
-                  ct.custom_name, ct.name, ct.push_name, ct.verified_name,
+                  ct.custom_name, ct.push_name, ct.name, ct.verified_name,
                   ct.notify, m.push_name
                 ) AS incoming_sender_name
            FROM messages m

@@ -194,7 +194,12 @@ app.get("/", (_req, res) => {
   });
 });
 
-const UPLOAD_MAX_BYTES = Number(process.env.UPLOAD_MAX_BYTES) || 25 * 1024 * 1024;
+// 200 MB. Raised from 25 MB so large archives/videos send instead of being
+// rejected. The route buffers the whole file in memory (fsp.readFile), so
+// this is a RAM-per-concurrent-send ceiling — going much past this wants a
+// streaming upload, not a bigger number. Override with UPLOAD_MAX_BYTES.
+const UPLOAD_MAX_BYTES =
+  Number(process.env.UPLOAD_MAX_BYTES) || 200 * 1024 * 1024;
 const upload = multer({
   dest: UPLOAD_DIR,
   limits: {
@@ -848,6 +853,15 @@ io.on("connection", async (socket) => {
   // tracks its own active chat; push checks ALL sockets for a user.
   socket.on("presence:active_chat", (chatId, ack) => {
     socket.data.activeChatId = chatId && typeof chatId === "string" ? chatId : null;
+    // Opening a chat also subscribes it to WhatsApp presence, so a chat outside
+    // the boot-time top-N still gets typing indicators the moment it's viewed.
+    // Fire-and-forget: a failed subscribe must never break active-chat tracking.
+    const sid = companySessionRoom();
+    if (sid && socket.data.activeChatId) {
+      sessionManager
+        .subscribePresence(sid, socket.data.activeChatId)
+        .catch(() => {});
+    }
     ack?.({ ok: true });
   });
 
