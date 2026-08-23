@@ -17,6 +17,7 @@ import express from "express";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { requireCsrf } from "../middleware/requireCsrf.js";
 import { requireRole } from "../middleware/requireRole.js";
+import { rateLimit } from "../middleware/rateLimit.js";
 import { asyncRoute } from "../util/httpError.js";
 import { getCompanySession } from "../whatsapp/db.js";
 import { getSenderProfile } from "../../db.js";
@@ -320,11 +321,24 @@ router.post(
 // against overlapping runs (returns { ok:false, reason:"overlap" } if a scrape
 // is already in flight), so a button-mash can't fan out concurrent fetches at
 // the source. Read-from-source + idempotent upsert only; sends nothing.
+// Manual Refresh hits a THIRD-PARTY calendar feed, so it needs a cap of its
+// own: admin+CSRF stops strangers, not an admin holding the button down. The
+// service layer also enforces a persisted minimum interval, so this bucket is
+// about request volume while that one is about politeness to the upstream.
+// Reuses the shared middleware, so the 429 shape and Retry-After header are
+// identical to every other limiter in the app.
+const newsRefreshLimiter = rateLimit({
+  capacity: Number(process.env.NEWS_REFRESH_RATE_CAPACITY) || 3,
+  refillPerSec: Number(process.env.NEWS_REFRESH_RATE_REFILL_PER_SEC) || 1 / 60,
+  scope: "news-refresh",
+});
+
 router.post(
   "/refresh",
   requireAuth(),
   requireCsrf(),
   requireRole("admin"),
+  newsRefreshLimiter,
   asyncRoute(async (req, res) => {
     const result = await runNewsScrape("manual");
     res.json(result);

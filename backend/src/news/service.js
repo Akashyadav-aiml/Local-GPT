@@ -11,6 +11,9 @@ import { getCompanySession } from "../whatsapp/db.js";
 import { sessionManager } from "../whatsapp/sessionManager.js";
 import {
   getEnabledSources,
+  markSourceAttempt,
+  markSourceFailure,
+  markSourceSuccess,
   upsertEvent,
   getDeliveredEventIds,
   claimDeliveries,
@@ -24,6 +27,23 @@ import {
 } from "./db.js";
 
 const FETCH_TIMEOUT_MS = Number(process.env.NEWS_FETCH_TIMEOUT_MS || 12_000);
+// Outbound throttle against the calendar feed. The scheduler already ticks
+// every NEWS_SCRAPE_INTERVAL_MS, but boot scrapes and the manual Refresh button
+// bypass that, so the floor is enforced per-attempt and persisted.
+const MIN_FETCH_INTERVAL_MS = Math.max(
+  0,
+  Number(process.env.NEWS_MIN_FETCH_INTERVAL_MS) || 5 * 60_000
+);
+// Exponential backoff after a rejection, used only when the server sends no
+// Retry-After. Mirrors the outbox/reconnect ladder already used elsewhere.
+const FETCH_BACKOFF_MS = Math.max(
+  1_000,
+  Number(process.env.NEWS_FETCH_BACKOFF_MS) || 60_000
+);
+const FETCH_MAX_BACKOFF_MS = Math.max(
+  FETCH_BACKOFF_MS,
+  Number(process.env.NEWS_FETCH_MAX_BACKOFF_MS) || 30 * 60_000
+);
 const SEND_SPACING_MS = Number(process.env.NEWS_SEND_SPACING_MS || 600);
 
 // Guard against overlapping scrape ticks (a slow fetch + a fast interval).
@@ -85,10 +105,21 @@ async function fetchJson(url) {
         signal: ctrl.signal,
         headers: { accept: "application/json", "user-agent": "4xbo-portal-news/1.0" },
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status}`);
+        err.status = res.status;
+        // Honour the server's own pacing instruction when it gives one.
+        const ra = Number(res.headers.get("retry-after"));
+        if (Number.isFinite(ra) && ra > 0) err.retryAfterMs = ra * 1000;
+        throw err;
+      }
       return await res.json();
     } catch (e) {
       lastErr = e;
+      // NEVER retry a rate-limit rejection inline. The old code slept 1.5s and
+      // fired again, which doubled the request count against a server that had
+      // just asked us to slow down. Throttling is the caller's job now.
+      if (e?.status === 429 || e?.status === 503) break;
       if (attempt === 1) await new Promise((r) => setTimeout(r, 1500));
     } finally {
       clearTimeout(timer);
@@ -162,7 +193,45 @@ export async function runNewsScrape(trigger = "interval") {
     let updated = 0;
     let fetchedSources = 0;
     let failedSources = 0;
+    let throttledSources = 0;
     for (const src of sources) {
+      // ---- outbound throttle gate (persisted, so restarts inherit it) ----
+      const now = Date.now();
+      if (src.cooldown_until && now < Number(src.cooldown_until)) {
+        throttledSources++;
+        logger.info(
+          {
+            trigger,
+            source: src.name,
+            waitMs: Number(src.cooldown_until) - now,
+            reason: "cooldown",
+          },
+          "news_fetch_throttled"
+        );
+        continue;
+      }
+      if (
+        MIN_FETCH_INTERVAL_MS > 0 &&
+        src.last_fetch_at &&
+        now - Number(src.last_fetch_at) < MIN_FETCH_INTERVAL_MS
+      ) {
+        throttledSources++;
+        logger.info(
+          {
+            trigger,
+            source: src.name,
+            sinceMs: now - Number(src.last_fetch_at),
+            minMs: MIN_FETCH_INTERVAL_MS,
+            reason: "min_interval",
+          },
+          "news_fetch_throttled"
+        );
+        continue;
+      }
+      // Stamp BEFORE the request, not after: a crash mid-fetch must still
+      // consume the budget, otherwise a crash loop is an unthrottled loop.
+      await markSourceAttempt(src.id, now).catch(() => {});
+
       logger.info({ trigger, source: src.name }, "news_fetch_start");
       let items;
       try {
@@ -170,8 +239,25 @@ export async function runNewsScrape(trigger = "interval") {
       } catch (e) {
         // D4: a down source must never crash the interval. Last good rows stay.
         failedSources++;
+        const streak = Number(src.fail_streak || 0) + 1;
+        // Server-supplied Retry-After wins; otherwise exponential backoff
+        // capped at FETCH_MAX_BACKOFF_MS.
+        const backoff =
+          e?.retryAfterMs ||
+          Math.min(
+            FETCH_MAX_BACKOFF_MS,
+            FETCH_BACKOFF_MS * Math.pow(2, Math.min(streak - 1, 8))
+          );
+        await markSourceFailure(src.id, streak, now + backoff).catch(() => {});
         logger.warn(
-          { trigger, source: src.name, err: e?.message },
+          {
+            trigger,
+            source: src.name,
+            err: e?.message,
+            status: e?.status || null,
+            streak,
+            cooldownMs: backoff,
+          },
           "news_fetch_failed"
         );
         continue;
@@ -182,6 +268,7 @@ export async function runNewsScrape(trigger = "interval") {
         continue;
       }
       fetchedSources++;
+      await markSourceSuccess(src.id).catch(() => {});
       const fetchedAt = Date.now();
       const evs = [];
       for (const raw of items) {

@@ -165,6 +165,27 @@ export async function initNewsSchema() {
     `CREATE UNIQUE INDEX IF NOT EXISTS ux_news_groups_jid
        ON news_groups (session_id, group_jid)`
   );
+
+  // Outbound-fetch throttle state, persisted on the SOURCE row.
+  //
+  // It has to live in the database, not in a module variable: the thing that
+  // actually hammered the feed was PROCESS RESTARTS. Every boot fires a warm
+  // scrape, so a `node --watch` session (or a crash loop, or a deploy) issues
+  // one request per restart and an in-memory cooldown resets with it. Storing
+  // the timestamps means a restart inherits the cooldown instead of clearing
+  // it. Additive columns; existing rows behave as "never fetched".
+  //   last_fetch_at  — last attempt, drives the minimum-interval gate
+  //   cooldown_until — hard stop after a 429/5xx, from Retry-After when given
+  //   fail_streak    — consecutive failures, drives exponential backoff
+  for (const [col, ddl] of [
+    ["last_fetch_at", "BIGINT"],
+    ["cooldown_until", "BIGINT"],
+    ["fail_streak", "INTEGER NOT NULL DEFAULT 0"],
+  ]) {
+    await pool.query(
+      `ALTER TABLE news_sources ADD COLUMN IF NOT EXISTS ${col} ${ddl}`
+    );
+  }
   // Per-group scheduled-session config (Phase 2 auto-broadcast). Additive
   // columns only — existing rows default to BOTH sessions DISABLED, so nothing
   // auto-sends until an admin opts a group in. Send/scrape times are stored as
@@ -239,9 +260,39 @@ export async function initNewsSchema() {
 
 // --- sources ---------------------------------------------------------------
 
+/**
+ * Throttle bookkeeping for a source row. Split into three tiny writers so the
+ * caller states its intent, and so a stamp can be taken BEFORE a request
+ * without implying success.
+ */
+export async function markSourceAttempt(id, at) {
+  await pool.query(`UPDATE news_sources SET last_fetch_at = $2 WHERE id = $1`, [
+    id,
+    at,
+  ]);
+}
+
+export async function markSourceFailure(id, streak, cooldownUntil) {
+  await pool.query(
+    `UPDATE news_sources SET fail_streak = $2, cooldown_until = $3 WHERE id = $1`,
+    [id, streak, cooldownUntil]
+  );
+}
+
+export async function markSourceSuccess(id) {
+  await pool.query(
+    `UPDATE news_sources SET fail_streak = 0, cooldown_until = NULL WHERE id = $1`,
+    [id]
+  );
+}
+
 export async function getEnabledSources() {
   const { rows } = await pool.query(
-    `SELECT id, name, url FROM news_sources WHERE enabled = TRUE ORDER BY id ASC`
+    // The throttle columns MUST be selected — runNewsScrape gates on
+    // src.cooldown_until / src.last_fetch_at, and an absent column reads as
+    // undefined, which silently disables both gates.
+    `SELECT id, name, url, last_fetch_at, cooldown_until, fail_streak
+       FROM news_sources WHERE enabled = TRUE ORDER BY id ASC`
   );
   return rows;
 }

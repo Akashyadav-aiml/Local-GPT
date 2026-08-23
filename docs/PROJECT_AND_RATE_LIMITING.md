@@ -116,6 +116,7 @@ fine, because the Baileys constraint forbids a second instance anyway.
 | `wa-search` | 6 | 1/s | 6 burst, then 1/s | global cross-chat search |
 | `wa-name-repair` | **1** | **1/120s** | 1 per 2 minutes | historical sender-name backfill |
 | `wa-maint` | **1** | **1/120s** | 1 per 2 minutes | `/api/whatsapp/{resync,recover}` |
+| `news-refresh` | **3** | **1/60s** | 3 burst, then 1/min | `POST /api/news/refresh` (manual calendar scrape) |
 
 **`send` covers** (`company-routes.js`): `POST /send/text`, `/send/media`,
 `/send/retry`, `/send/voice`, `/send/contact`, `/send/location`,
@@ -181,6 +182,45 @@ The map is swept on an interval at `4 × THROTTLE_WINDOW_MS`.
 > frontend decides whether to actually play a sound. Documenting this asymmetry
 > matters — it looks like an inconsistency and is in fact the design.
 
+### 2.5a Outbound throttle — the calendar feed
+
+The only place this system calls **out** to a third party, and the only limit
+here that is not about protecting us. It protects Forex Factory from us.
+
+`backend/src/news/service.js` + the throttle columns on `news_sources`.
+
+| Knob | Default | Env |
+|---|---|---|
+| Minimum gap between fetches | 5 min | `NEWS_MIN_FETCH_INTERVAL_MS` |
+| Backoff base after a rejection | 60s | `NEWS_FETCH_BACKOFF_MS` |
+| Backoff ceiling | 30 min | `NEWS_FETCH_MAX_BACKOFF_MS` |
+
+Three properties matter:
+
+1. **State is persisted, not in-memory.** `last_fetch_at`, `cooldown_until` and
+   `fail_streak` live on the `news_sources` row. This is the whole point: the
+   thing that actually earned us `HTTP 429`s was **process restarts** — every
+   boot fires a warm scrape, so a `node --watch` session, a crash loop or a
+   deploy issues one request per restart, and a module-level cooldown resets
+   right along with the process.
+2. **The attempt is stamped BEFORE the request.** A crash mid-fetch still
+   consumes the budget; otherwise a crash loop is an unthrottled loop.
+3. **A 429 is never retried inline.** `fetchJson` used to sleep 1.5s and fire
+   again, doubling the request count against a server that had just asked us to
+   slow down. It now breaks out, honours `Retry-After` when supplied, and falls
+   back to exponential backoff.
+
+Log keys: `news_fetch_throttled` (with `reason: cooldown | min_interval` and the
+remaining `waitMs`), and `news_fetch_failed` now carries `status`, `streak` and
+`cooldownMs`.
+
+> **Guide note.** This is the clearest example in the codebase of the difference
+> between a rate limiter and a throttle. The `news-refresh` bucket caps how
+> often a *human* may ask; the persisted cooldown caps how often we may *call
+> out*, regardless of who asked or how many times the process restarted. Both
+> were needed — the bucket alone would not have prevented the 429s, because
+> restarts never went through the route at all.
+
 ### 2.6 Backoff and retry budgets
 
 Not rate limits, but the same family — they bound how hard the system retries.
@@ -236,6 +276,9 @@ If the guide needs one organising idea, it is this:
 
 Sorted that way:
 
+**Protecting someone else's service** (politeness, and staying unblocked)
+The persisted calendar-feed cooldown and the `news-refresh` bucket.
+
 **Protecting the WhatsApp account** (ban risk — the existential one)
 `send` bucket · maintenance limiters · news send spacing · media/avatar
 concurrency · presence subscription cap · outbox backoff.
@@ -275,4 +318,5 @@ Login lockout · CSRF · notification throttle.
 | DLQ replay budget | `backend/src/whatsapp/dlq.js` |
 | Media / avatar concurrency | `backend/src/whatsapp/{media,avatars}.js` |
 | Client-side 429 handling | `frontend/components/ChatPanel.tsx` (`uploadOneFile`) |
+| News outbound throttle + `news-refresh` bucket | `backend/src/news/{service,routes,db}.js` |
 | Body and upload size | `backend/server.js`, `backend/src/whatsapp/company-routes.js` |
