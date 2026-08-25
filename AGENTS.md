@@ -42,7 +42,8 @@ Auth, RBAC, `_persistIncomingMessage`, the notification gate (`service.js` → `
 - Windows checkout: benign `LF→CRLF` git warnings; PowerShell needs `$env:VAR='v'; cmd`, not `VAR=v cmd`.
 
 ## Commit Attribution
-AI commits MUST include:
+AI commits MUST carry a `Co-Authored-By:` trailer naming the model that wrote them, e.g.
 ```
-Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>
+Co-Authored-By: Claude <noreply@anthropic.com>
 ```
+(Don't hard-code a model version here — it goes stale every release; use whatever your harness supplies.)
