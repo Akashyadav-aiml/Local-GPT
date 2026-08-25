@@ -7,6 +7,9 @@
 #   * AUTH_DIR  (Baileys WhatsApp creds; losing this = re-scan QR)
 #   * MEDIA_DIR (downloaded media files; ~14d Baileys URL TTL means lost files cannot be re-fetched)
 #   * DLQ_DIR   (dead-letter queue — small unless DB has been down)
+#   * the git repo itself, as a bundle (code + full history, ~5 MB) — the
+#     working tree on the VPS is production, and local commits may not have
+#     been pushed yet, so a disk loss would otherwise take them with it
 #
 # Output bundle:
 #   $BACKUP_DIR/4xbo-YYYY-MM-DD-HHMM.tar.gz
@@ -166,6 +169,21 @@ if [ -d "$DLQ_DIR" ]; then
   log "tar DLQ_DIR"
   if ! tar -czf "$WORK_DIR/dlq.tar.gz" -C "$(dirname "$DLQ_DIR")" "$(basename "$DLQ_DIR")"; then
     warn "dlq tar failed (non-fatal)"
+  fi
+fi
+
+# ---------- 4b. Git repo (code + history) ----------
+# Cheap insurance: the VPS working tree IS production and can hold commits that
+# were never pushed. A bundle is a single self-contained file that `git clone`
+# can restore from directly.
+if [ -d "$ROOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+  log "git bundle repo"
+  if ! git -C "$ROOT_DIR" bundle create "$WORK_DIR/repo.bundle" --all >/dev/null 2>&1; then
+    warn "git bundle failed (non-fatal)"
+  else
+    log "  repo.bundle: $(stat -c%s "$WORK_DIR/repo.bundle" 2>/dev/null) bytes"
+    git -C "$ROOT_DIR" log -1 --format='%H %s' > "$WORK_DIR/repo-head.txt" 2>/dev/null || true
+    git -C "$ROOT_DIR" status --porcelain > "$WORK_DIR/repo-dirty.txt" 2>/dev/null || true
   fi
 fi
 
