@@ -9,8 +9,6 @@ import {
   Bell,
   LogOut,
   ChevronDown,
-  RefreshCw,
-  Inbox,
   PowerOff,
   Loader2,
 } from "lucide-react";
@@ -30,6 +28,7 @@ const TITLES: Array<{ test: (p: string) => boolean; label: string }> = [
   { test: (p) => /^\/employees\/\d+/.test(p), label: "Employee" },
   { test: (p) => p === "/employees", label: "Employees" },
   { test: (p) => p === "/me", label: "My profile" },
+  { test: (p) => p === "/sync", label: "Sync & Recovery" },
   { test: (p) => p.startsWith("/me/change-password"), label: "Change password" },
   { test: (p) => p === "/admin/activity", label: "Activity" },
   { test: (p) => p === "/admin/users", label: "Users" },
@@ -52,73 +51,9 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  // WhatsApp maintenance buttons live in the Topbar center cluster so
-  // every logged-in user can self-service repair their inbox view from
-  // anywhere — without diving into the WhatsApp module sub-toolbar.
-  // Only rendered on the /whatsapp route so the buttons don't clutter
-  // unrelated pages (Employees, etc.).
-  const onWhatsApp = path === "/whatsapp" || path.startsWith("/whatsapp/");
-  const [syncing, setSyncing] = useState(false);
-  const [recovering, setRecovering] = useState(false);
-
-  async function onSync() {
-    if (syncing) return;
-    setSyncing(true);
-    try {
-      const r = await postJSON<{
-        ok: boolean;
-        chatsSynced?: number;
-        scheduledChats?: number;
-        avatarsChecked?: number;
-        avatarsScheduled?: number;
-      }>("/api/whatsapp/resync", {
-        // Always refresh avatars on user-triggered re-sync. force=true
-        // bypasses the 24h cache window since the admin clicked the
-        // button to explicitly poll WhatsApp again.
-        refreshAvatars: true,
-        forceAvatarCheck: true,
-      });
-      const chats = r?.chatsSynced ?? r?.scheduledChats ?? 0;
-      const avatars = r?.avatarsScheduled ?? 0;
-      notify.success(
-        chats
-          ? `Recent history synced · ${chats} chats · ${avatars} avatars checking`
-          : "Recent history synced successfully"
-      );
-    } catch (e: any) {
-      if (e?.status === 409) notify.info("Sync already running");
-      else if (e?.status === 429) notify.info("Please wait before retrying");
-      else if (e?.status === 503) notify.info("WhatsApp not connected");
-      else notify.error(e?.message || "Sync failed");
-    } finally {
-      // 2.5s lockout matches the legacy in-widget control. Backend rate
-      // limit is the real throttle; this just stops UI double-clicks.
-      setTimeout(() => setSyncing(false), 2500);
-    }
-  }
-
-  async function onRecover() {
-    if (recovering) return;
-    setRecovering(true);
-    try {
-      const r = await postJSON<{ ok: boolean; scheduledChats: number }>(
-        "/api/whatsapp/recover",
-        {}
-      );
-      notify.info(
-        r?.scheduledChats
-          ? `Recovering missing messages · ${r.scheduledChats} chats queued`
-          : "Recovery scheduled"
-      );
-    } catch (e: any) {
-      if (e?.status === 409) notify.info("Recovery already running");
-      else if (e?.status === 429) notify.info("Please wait before retrying");
-      else if (e?.status === 503) notify.info("WhatsApp not connected");
-      else notify.error(e?.message || "Recovery failed");
-    } finally {
-      setTimeout(() => setRecovering(false), 2500);
-    }
-  }
+  // Re-sync / Recover moved OUT of the Topbar to their own /sync page
+  // ("Sync & Recovery" in the sidebar). Nothing here calls those endpoints
+  // any more — the page owns them, so there is exactly one implementation.
 
   // Company WhatsApp disconnect — admin-only menu entry below the user
   // identity block. Reuses the same `disconnect()` from CompanySession
@@ -208,65 +143,6 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
         </h1>
       </div>
 
-      {/*
-        WhatsApp maintenance cluster — pill buttons with icon + label.
-        Centered horizontally between the left title and right controls
-        via the parent's `justify-between` + this flex child's own
-        flex-1 wrapper would over-stretch; instead we use a fixed flex
-        item that absolute-centers within the gap available. Hidden on
-        non-WhatsApp routes to avoid clutter elsewhere in the portal.
-
-        Responsive:
-          * desktop (lg+) : icon + full label
-          * tablet  (sm-md) : icon + short label ("Re-sync" / "Recover")
-          * mobile  (<sm)   : icon-only (text hidden)
-        Width never collapses past the icon — prevents layout shift when
-        the label flips between "Syncing…" and "Re-sync Recent History".
-      */}
-      {onWhatsApp && (
-        <div className="flex items-center gap-3 mx-auto">
-          <button
-            type="button"
-            onClick={onSync}
-            disabled={syncing}
-            aria-busy={syncing}
-            title="Re-sync Recent History"
-            aria-label="Re-sync recent history"
-            className="h-9 inline-flex items-center gap-2 px-2 sm:px-3 rounded-full border border-border-subtle bg-bg-surface hover:bg-bg-elevated text-text-secondary hover:text-text-primary disabled:opacity-60 disabled:cursor-not-allowed transition-colors text-sm font-medium"
-          >
-            <RefreshCw
-              size={14}
-              className={syncing ? "animate-spin" : undefined}
-            />
-            <span className="hidden lg:inline">
-              {syncing ? "Syncing…" : "Re-sync Recent History"}
-            </span>
-            <span className="hidden sm:inline lg:hidden">
-              {syncing ? "Syncing" : "Re-sync"}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={onRecover}
-            disabled={recovering}
-            aria-busy={recovering}
-            title="Recover Missing Messages"
-            aria-label="Recover missing messages"
-            className="h-9 inline-flex items-center gap-2 px-2 sm:px-3 rounded-full border border-border-subtle bg-bg-surface hover:bg-bg-elevated text-text-secondary hover:text-text-primary disabled:opacity-60 disabled:cursor-not-allowed transition-colors text-sm font-medium"
-          >
-            <Inbox
-              size={14}
-              className={recovering ? "animate-pulse" : undefined}
-            />
-            <span className="hidden lg:inline">
-              {recovering ? "Recovering…" : "Recover Missing Messages"}
-            </span>
-            <span className="hidden sm:inline lg:hidden">
-              {recovering ? "Recovering" : "Recover"}
-            </span>
-          </button>
-        </div>
-      )}
 
       <div className="flex items-center gap-2">
         <PresenceIndicator />

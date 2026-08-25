@@ -258,6 +258,31 @@ html[data-theme="light"] .wa-chat-bg {
 ::-webkit-scrollbar-thumb:hover { background: var(--text-tertiary); }
 ::-webkit-scrollbar-track { background: transparent; }
 
+/* Message-thread scrollbar — deliberately wider and higher-contrast than the
+   app-wide 7px one above, because this is the surface people actually DRAG to
+   move through a conversation. The global rule stays untouched so every other
+   pane keeps its hairline bar.
+
+   Token-only, so it inverts correctly with the theme: --text-disabled is a mid
+   grey in BOTH palettes (#6B7280 dark / #9A9A95 light), which reads against the
+   dark chat wallpaper and the light one alike.
+
+   The transparent border + padding-box clip insets the thumb, so a 12px-wide
+   track paints an 8px thumb with breathing room either side — easier to grab
+   than a flush 7px sliver without eating into the message gutter. */
+.wa-msg-scroll { scrollbar-width: thin; scrollbar-color: var(--text-disabled) transparent; }
+.wa-msg-scroll::-webkit-scrollbar { width: 12px; }
+.wa-msg-scroll::-webkit-scrollbar-track { background: transparent; }
+.wa-msg-scroll::-webkit-scrollbar-thumb {
+  background: var(--text-disabled);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
+  min-height: 44px; /* stays grabbable in a very long thread */
+}
+.wa-msg-scroll::-webkit-scrollbar-thumb:hover { background: var(--text-tertiary); background-clip: padding-box; }
+.wa-msg-scroll::-webkit-scrollbar-thumb:active { background: var(--text-secondary); background-clip: padding-box; }
+
 button, a, [role="button"] { cursor: pointer; }
 
 button:focus-visible,

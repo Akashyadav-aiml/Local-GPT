@@ -52,6 +52,7 @@ import {
 } from "./src/whatsapp/group-lid-backfill.js";
 import { replayDlq, pendingDlqCount } from "./src/whatsapp/dlq.js";
 import { drainOutbox, pendingOutboxCount } from "./src/whatsapp/outbox.js";
+import { mediaSweepTick } from "./src/whatsapp/media-sweeper.js";
 
 import {
   initWhatsAppSessionSchema,
@@ -1300,6 +1301,20 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
   };
   setTimeout(drainOutboxTick, 20_000).unref?.();
   setInterval(drainOutboxTick, OUTBOX_DRAIN_INTERVAL_MS).unref?.();
+
+  // Weekend large-media sweep. Same wall-clock-tick idiom as the news
+  // scheduler and the SLA aggregator (no cron, no Redis): the tick fires
+  // often, and mediaSweepTick itself decides whether the moment is inside the
+  // Sat/Sun-evening window and whether today's run already happened. Never
+  // throws, and paces its unlinks so a big cleanup can't starve inbound
+  // handling. See src/whatsapp/media-sweeper.js.
+  const MEDIA_SWEEP_TICK_MS =
+    Number(process.env.MEDIA_SWEEP_TICK_MS) || 15 * 60_000;
+  setInterval(() => {
+    mediaSweepTick(MEDIA_DIR).catch((e) =>
+      logger.error({ err: e?.message }, "media_sweep_tick_failed")
+    );
+  }, MEDIA_SWEEP_TICK_MS).unref?.();
 
   const NINETY_DAYS = 90 * 24 * 60 * 60 * 1000;
   setInterval(async () => {

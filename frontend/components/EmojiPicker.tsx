@@ -85,7 +85,12 @@ export default function EmojiPicker({
       if (target && !el.contains(target)) onClose();
     }
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        // Mark it consumed: the widget's window-level Esc handler treats an
+        // unclaimed Escape as "go back", which would close the chat behind us.
+        e.preventDefault();
+        onClose();
+      }
     }
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);

@@ -750,6 +750,16 @@ export default function ChatPanel({
   // up, the onScroll handler flips the flag false and subsequent appends
   // leave the scroll position alone.
   const wasNearBottomRef = useRef(true);
+  // Jump-to-latest affordance. `showJump` mirrors wasNearBottomRef as STATE
+  // because a ref can't drive a render; `unseenCount` is how many inbound
+  // messages landed while the user was scrolled up, so the pill can say "3"
+  // instead of just pointing down. `lastMsgIdRef` is what makes the count
+  // honest: it distinguishes a genuinely NEW tail message from a "Load
+  // earlier" prepend (which grows messages.length without adding anything at
+  // the bottom) and from our own outbound sends.
+  const [showJump, setShowJump] = useState(false);
+  const [unseenCount, setUnseenCount] = useState(0);
+  const lastMsgIdRef = useRef<string | null>(null);
   // Switching chats: reset to "stick to bottom" so opening a new chat
   // snaps to the latest message regardless of where the user had
   // scrolled in the previous chat. Also clear per-chat history state
@@ -760,12 +770,24 @@ export default function ChatPanel({
     setLoadingHistory(false);
     setHasMoreHistory(true);
     prependScrollRef.current = null;
+    // The pill is per-chat state: opening a new chat snaps to the bottom, so
+    // a stale "5 new" from the previous conversation must not ride along.
+    setShowJump(false);
+    setUnseenCount(0);
+    lastMsgIdRef.current = null;
   }, [chat.id]);
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    wasNearBottomRef.current =
-      el.scrollHeight - el.scrollTop - el.clientHeight < 200;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 200;
+    wasNearBottomRef.current = near;
+    // Same 200px threshold that governs auto-stick, so the pill appears at
+    // exactly the moment the thread stops following new messages — one rule,
+    // no window where it silently neither sticks nor offers the jump.
+    // Both setters are no-op re-renders when the value is unchanged, which is
+    // the common case for a scroll handler firing every frame.
+    setShowJump(!near);
+    if (near) setUnseenCount(0);
   }, []);
   useEffect(() => {
     const el = scrollRef.current;
@@ -789,10 +811,57 @@ export default function ChatPanel({
       prependScrollRef.current = null;
       return;
     }
+    // Did the TAIL change? Comparing the last id (not the length) keeps
+    // prepends and in-place edits from inflating the badge.
+    const last = messages[messages.length - 1];
+    const lastId = last ? String(last.id) : null;
+    if (lastId !== lastMsgIdRef.current) {
+      const firstPaint = lastMsgIdRef.current === null;
+      lastMsgIdRef.current = lastId;
+      // Only count what the user hasn't seen: someone else's message, arriving
+      // while they are scrolled away. Our own sends scroll into view anyway.
+      if (!firstPaint && !wasNearBottomRef.current && last && !last.fromMe) {
+        setUnseenCount((c) => c + 1);
+        setShowJump(true);
+      }
+    }
     if (wasNearBottomRef.current) {
       el.scrollTo({ top: el.scrollHeight });
     }
   }, [messages.length, chat.id]);
+
+  // Picking "Reply" should leave you ready to TYPE — the reply bar appearing
+  // with focus still on the (now dismissed) action menu means the next
+  // keystroke goes nowhere, so you have to click the box before writing.
+  //
+  // The focus is deferred one frame on purpose: `setReplyTo` re-renders the
+  // panel with the reply bar inserted above the composer, and the menu's
+  // overlay unmounts in that same commit. Focusing synchronously would target
+  // the textarea at its pre-shift position and can be undone by the dismissal
+  // stealing focus back. rAF runs after that commit is painted.
+  const startReply = useCallback((m: Message) => {
+    setReplyTo(m);
+    requestAnimationFrame(() => {
+      const ta = taRef.current;
+      if (!ta) return;
+      ta.focus();
+      // Caret to the end, so replying with a half-typed draft appends rather
+      // than dropping the cursor at position 0.
+      const end = ta.value.length;
+      ta.setSelectionRange(end, end);
+    });
+  }, []);
+
+  // Tapping the pill: smooth-scroll to the newest message and hand control
+  // back to the auto-stick path, so the thread follows live traffic again.
+  const jumpToLatest = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    wasNearBottomRef.current = true;
+    setUnseenCount(0);
+    setShowJump(false);
+  }, []);
 
   useEffect(() => {
     const ta = taRef.current;
@@ -1422,15 +1491,25 @@ export default function ChatPanel({
         </div>
       )}
 
+      {/*
+        Positioning context for the jump-to-latest pill. The pill must anchor
+        to the MESSAGE AREA, not the panel, or it would float over the
+        composer as the textarea grows. The paste-gallery `hidden` lives on
+        this wrapper (not the scroller) so the whole region still collapses
+        out of the flex column when a staged gallery replaces it.
+      */}
+      <div
+        className={clsx(
+          "relative flex-1 min-w-0 min-h-0 flex flex-col",
+          pastedAttachments.length > 0 && "hidden"
+        )}
+      >
       <div
         ref={scrollRef}
         onScroll={onScroll}
         // Tight side padding on mobile so a 360px viewport gives bubbles
         // room to breathe. Desktop keeps the WhatsApp-Web-style 8% gutter.
-        className={clsx(
-          "flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-2 sm:px-4 md:px-[8%] py-4 wa-chat-bg overscroll-contain",
-          pastedAttachments.length > 0 && "hidden"
-        )}
+        className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-2 sm:px-4 md:px-[8%] py-4 wa-chat-bg overscroll-contain wa-msg-scroll"
       >
         {messages.length > 0 && hasMoreHistory && (
           <div className="flex justify-center pb-3">
@@ -1530,7 +1609,8 @@ export default function ChatPanel({
                   isAdmin={user?.role === "admin"}
                   teamNames={teamNameSet}
                   memberByDigits={memberByDigits}
-                  onReply={() => setReplyTo(m)}
+                  senderNameByDigits={senderNameByDigits}
+                  onReply={() => startReply(m)}
                   onReact={(emoji) =>
                     postJSON(
                       `/api/wa/company/messages/${encodeURIComponent(chat.id)}/${encodeURIComponent(m.id)}/react`,
@@ -1589,6 +1669,37 @@ export default function ChatPanel({
             chatName={chat.name || null}
           />
         </div>
+      </div>
+
+        {showJump && (
+          <button
+            type="button"
+            onClick={jumpToLatest}
+            aria-label={
+              unseenCount > 0
+                ? `Jump to latest — ${unseenCount} new message${unseenCount === 1 ? "" : "s"}`
+                : "Jump to latest message"
+            }
+            title="Jump to latest"
+            className={clsx(
+              // Sits clear of the 12px scrollbar and above the composer.
+              "absolute right-4 bottom-4 z-20 h-11 min-w-[44px] px-1",
+              "rounded-full bg-wa-panel border border-wa-divider shadow-lg",
+              "flex items-center justify-center text-wa-text-muted",
+              "hover:text-wa-text hover:bg-wa-hover transition-colors",
+              "animate-[wa-menu-in_120ms_ease-out]"
+            )}
+          >
+            <ChevronDown size={20} />
+            {unseenCount > 0 && (
+              <span
+                className="absolute -top-1.5 -right-1.5 min-w-[20px] h-5 px-1.5 rounded-full bg-status-online text-white text-[11px] font-bold flex items-center justify-center"
+              >
+                {unseenCount > 99 ? "99+" : unseenCount}
+              </span>
+            )}
+          </button>
+        )}
       </div>
 
       {pastedAttachments.length > 0 && (() => {
@@ -1903,7 +2014,13 @@ export default function ChatPanel({
           // visible chrome (bg / border / radius) lives on the wrapper so the
           // overlay shows through the transparent-text textarea; the textarea
           // keeps its exact value/onChange/send contract.
-          <div className="relative flex-1 min-w-0 bg-wa-panel rounded-lg border border-wa-divider focus-within:border-wa-out">
+          // Focus ring belongs to the composer PILL, not the bare textarea.
+          // globals.css rings every focused textarea with
+          // `box-shadow: var(--focus-ring)` at `border-radius: 4px`, which drew
+          // a hard-cornered gold rectangle inset inside this rounded-lg pill.
+          // `focus-within` hoists the same token onto the wrapper so the ring
+          // follows the real control's shape — matching the search bar.
+          <div className="relative flex-1 min-w-0 bg-wa-panel rounded-lg border border-wa-divider focus-within:border-wa-out focus-within:shadow-[var(--focus-ring)] transition-shadow">
             <MentionInputOverlay
               ref={overlayRef}
               text={text}
@@ -2002,7 +2119,7 @@ export default function ChatPanel({
               // restores compact desktop density. min-h-11 keeps the resting
               // height aligned with the icon-button row.
               className={clsx(
-                "relative z-[1] w-full resize-none bg-transparent outline-none text-transparent caret-wa-text placeholder:text-wa-text-muted min-h-11 max-h-[120px]",
+                "relative z-[1] w-full resize-none bg-transparent outline-none focus-visible:shadow-none text-transparent caret-wa-text placeholder:text-wa-text-muted min-h-11 max-h-[120px]",
                 COMPOSER_TYPO
               )}
             />
@@ -2788,6 +2905,7 @@ function Bubble({
   onCancelUpload,
   teamNames,
   memberByDigits,
+  senderNameByDigits,
 }: {
   sessionId: string;
   m: Message;
@@ -2809,6 +2927,9 @@ function Bubble({
   onCancelUpload?: () => void;
   teamNames?: Set<string>;
   memberByDigits?: Map<string, string>;
+  /** Names WhatsApp already resolved on visible messages, keyed by bare
+      digits — the second lookup for naming a reactor. */
+  senderNameByDigits?: Map<string, string>;
 }) {
   const me = m.fromMe;
   const time = formatMessageTime(m.ts);
@@ -2829,22 +2950,24 @@ function Bubble({
   // delete-for-everyone any outbound message (the company WhatsApp is the single
   // team sender). Inbound can never be revoked (WhatsApp protocol); admin still
   // gets the option on every row — the backend Baileys call no-ops on inbound ids.
-  const promptDelete = () => {
-    if (!onDelete) return;
-    const canDeleteForEveryone = me || isAdmin;
-    const choices: Array<{ label: string; scope: "me" | "everyone" }> = [
-      { label: "Delete for me", scope: "me" },
-    ];
-    if (canDeleteForEveryone) {
-      choices.push({ label: "Delete for everyone", scope: "everyone" });
-    }
-    const labels = choices.map((c, i) => `${i + 1}. ${c.label}`).join("\n");
-    const pick = prompt(`Delete?\n${labels}\nType 1${choices.length > 1 ? " or 2" : ""}:`);
-    const idx = Number(pick) - 1;
-    if (Number.isFinite(idx) && choices[idx]) {
-      onDelete(choices[idx].scope);
-    }
-  };
+  // Was a window.prompt() asking the user to TYPE "1" or "2". Beyond looking
+  // nothing like WhatsApp, a native dialog blocks the whole event loop —
+  // sockets, timers and the rest of the app freeze until it is dismissed — and
+  // a mistyped character silently did nothing. Now a real in-app dialog with
+  // one button per outcome.
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  // "Delete for everyone" is OUTBOUND-ONLY, exactly as WhatsApp behaves.
+  //
+  // It used to also show for admins on inbound rows, which was a false
+  // affordance: WhatsApp's protocol has no way to revoke a message you did not
+  // send, so the Baileys call simply no-ops. Offering a destructive-looking
+  // button that silently does nothing is worse than not offering it — the
+  // agent believes the customer's message was recalled when it never was.
+  //
+  // Shared-inbox note: `me` is `fromMe`, i.e. sent by the company number — so
+  // any agent may still revoke any outbound message, since the company
+  // WhatsApp is the single team sender.
+  const canDeleteForEveryone = me;
   const isTouch = useMemo(() => {
     if (typeof window === "undefined" || !window.matchMedia) return false;
     return window.matchMedia("(hover: none)").matches;
@@ -3052,7 +3175,7 @@ function Bubble({
                   role="menuitem"
                   onClick={() => {
                     setMenuOpen(false);
-                    promptDelete();
+                    setDeleteOpen(true);
                   }}
                   className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-red-500 hover:bg-wa-hover transition-colors touch-manipulation"
                 >
@@ -3061,6 +3184,17 @@ function Bubble({
                 </button>
               )}
             </AnchoredPopover>
+
+            {deleteOpen && onDelete && (
+              <DeleteMessageDialog
+                canDeleteForEveryone={canDeleteForEveryone}
+                onCancel={() => setDeleteOpen(false)}
+                onConfirm={(scope) => {
+                  setDeleteOpen(false);
+                  onDelete(scope);
+                }}
+              />
+            )}
 
             {/* Quick-reaction picker — opened by the dropdown's "React" item.
                 Same six emojis + same onReact(emoji) call. Shares AnchoredPopover
@@ -3209,7 +3343,12 @@ function Bubble({
           edge via the wrapper's items-end / items-start, and pushes
           the next message down instead of floating over it. */}
       {m.reactions && m.reactions.length > 0 && (
-        <ReactionsChip reactions={m.reactions} me={me} />
+        <ReactionsChip
+          reactions={m.reactions}
+          me={me}
+          memberByDigits={memberByDigits}
+          senderNameByDigits={senderNameByDigits}
+        />
       )}
     </div>
   );
@@ -3445,10 +3584,16 @@ function QuotedBlock({
 function ReactionsChip({
   reactions,
   me,
+  memberByDigits,
+  senderNameByDigits,
 }: {
   reactions: NonNullable<Message["reactions"]>;
   me: boolean;
+  memberByDigits?: Map<string, string>;
+  senderNameByDigits?: Map<string, string>;
 }) {
+  // Tapping the chip opens the "who reacted" sheet, like WhatsApp.
+  const [whoOpen, setWhoOpen] = useState(false);
   // Group by emoji and count.
   const grouped = new Map<string, number>();
   for (const r of reactions) {
@@ -3479,23 +3624,138 @@ function ReactionsChip({
   // (`mr-2`), incoming chip pinned to the left edge (`ml-2`).
   // Sibling-in-column DOM means the chip scrolls with the bubble,
   // never floats over neighbours.
+  const total = reactions.filter((r) => r?.emoji).length;
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setWhoOpen(true)}
+        aria-label={`${total} reaction${total === 1 ? "" : "s"} — see who reacted`}
+        title="See who reacted"
+        className={clsx(
+          "-mt-[14px] mb-2 inline-flex items-center gap-1 bg-bg-elevated border-2 border-bg-surface rounded-full px-2 py-0.5 shadow-md z-10 hover:bg-bg-base transition-colors",
+          me ? "mr-2" : "ml-2"
+        )}
+      >
+        {[...grouped.entries()].map(([emoji, count]) => (
+          <span key={emoji} className="text-[13px] leading-none inline-flex items-center">
+            <span>{emoji}</span>
+            {count > 1 && (
+              <span className="ml-0.5 text-[11px] font-medium text-text-secondary">
+                {count}
+              </span>
+            )}
+          </span>
+        ))}
+      </button>
+      {whoOpen && (
+        <ReactionDetails
+          reactions={reactions}
+          memberByDigits={memberByDigits}
+          senderNameByDigits={senderNameByDigits}
+          onClose={() => setWhoOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
+/**
+ * "Who reacted" sheet — the list behind a reaction chip.
+ *
+ * Grouped by emoji, newest first within each group, matching WhatsApp.
+ *
+ * Naming a reactor reuses the SAME two lookups the bubbles use for group
+ * sender names (`memberByDigits` from the participant roster, then
+ * `senderNameByDigits` harvested from messages WhatsApp already named), so a
+ * person is labelled identically here and on their own messages. When neither
+ * knows them we fall back to the formatted phone number — never "Unknown".
+ */
+function ReactionDetails({
+  reactions,
+  memberByDigits,
+  senderNameByDigits,
+  onClose,
+}: {
+  reactions: NonNullable<Message["reactions"]>;
+  memberByDigits?: Map<string, string>;
+  senderNameByDigits?: Map<string, string>;
+  onClose: () => void;
+}) {
+  // Esc closes the sheet, not the chat — claim the key so the widget's
+  // window-level handler doesn't also fire.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  function nameFor(sender: string | null): string {
+    if (!sender) return "Unknown";
+    // Strip the :device suffix and the @domain — both roster maps key on the
+    // bare digits, because the same person arrives under several JID forms.
+    const digits = String(sender).split("@")[0].split(":")[0];
+    return (
+      memberByDigits?.get(digits) ||
+      senderNameByDigits?.get(digits) ||
+      formatPhoneNumber(digits) ||
+      digits
+    );
+  }
+
+  const groups = new Map<string, NonNullable<Message["reactions"]>>();
+  for (const r of reactions) {
+    if (!r?.emoji) continue;
+    const list = groups.get(r.emoji) || [];
+    list.push(r);
+    groups.set(r.emoji, list);
+  }
+  for (const list of groups.values()) list.sort((a, b) => b.ts - a.ts);
+
   return (
     <div
-      className={clsx(
-        "-mt-[14px] mb-2 inline-flex items-center gap-1 bg-bg-elevated border-2 border-bg-surface rounded-full px-2 py-0.5 shadow-md z-10",
-        me ? "mr-2" : "ml-2"
-      )}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      onClick={onClose}
+      role="presentation"
     >
-      {[...grouped.entries()].map(([emoji, count]) => (
-        <span key={emoji} className="text-[13px] leading-none inline-flex items-center">
-          <span>{emoji}</span>
-          {count > 1 && (
-            <span className="ml-0.5 text-[11px] font-medium text-text-secondary">
-              {count}
-            </span>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Reactions"
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-[360px] max-h-[70vh] overflow-y-auto rounded-lg bg-wa-panel shadow-2xl animate-[wa-menu-in_120ms_ease-out]"
+      >
+        <div className="px-4 py-3 border-b border-wa-divider text-[15px] font-medium text-wa-text">
+          Reactions
+        </div>
+        <ul className="py-1">
+          {[...groups.entries()].map(([emoji, list]) =>
+            list.map((r, i) => (
+              <li
+                key={`${emoji}-${r.sender || i}-${r.ts}`}
+                className="flex items-center gap-3 px-4 py-2"
+              >
+                <span className="text-[20px] leading-none shrink-0">{emoji}</span>
+                <span className="min-w-0 flex-1 text-[13.5px] text-wa-text truncate">
+                  {nameFor(r.sender)}
+                </span>
+                <span className="shrink-0 text-[11px] text-wa-text-muted">
+                  {new Date(r.ts).toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}
+                </span>
+              </li>
+            ))
           )}
-        </span>
-      ))}
+        </ul>
+      </div>
     </div>
   );
 }
@@ -3685,9 +3945,6 @@ function MediaSlot({
             )}
           </button>
         )}
-        {m.type === "document" && (
-          <DocumentLazyOpenButton m={m} />
-        )}
         <a
           href={dl}
           className="text-[11.5px] font-medium px-2.5 py-1 rounded bg-wa-header text-wa-text hover:bg-wa-out inline-flex items-center gap-1 transition-colors"
@@ -3742,19 +3999,39 @@ function InlineMedia({ m, src }: { m: Message; src: string }) {
   return <DocumentTile m={m} src={src} kind={kind} />;
 }
 
-function DocumentLazyOpenButton({ m }: { m: Message }) {
-  const viewer = useMediaViewer();
-  return (
-    <button
-      type="button"
-      onClick={() => viewer?.open(m)}
-      className="text-[11.5px] font-medium px-2.5 py-1 rounded bg-wa-out text-wa-text hover:opacity-90 transition-opacity inline-flex items-center gap-1"
-      title="open"
-    >
-      Open
-    </button>
-  );
+/** Human-readable byte count, WhatsApp-style ("70 kB", "1.4 MB"). */
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${Math.round(kb)} kB`;
+  const mb = kb / 1024;
+  return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
 }
+
+// File-type accent for the icon badge. Brand-ish colors rather than theme
+// tokens, deliberately: the point is instant recognition of the FILE KIND, and
+// that association (red = PDF, green = spreadsheet) must not invert with the
+// UI theme the way a semantic token would. Tailwind palette classes, so still
+// no raw hex in the component.
+const DOC_ACCENT: Record<string, string> = {
+  pdf: "bg-red-600",
+  doc: "bg-blue-600",
+  docx: "bg-blue-600",
+  xls: "bg-green-600",
+  xlsx: "bg-green-600",
+  csv: "bg-green-600",
+  ppt: "bg-orange-600",
+  pptx: "bg-orange-600",
+  zip: "bg-amber-600",
+  rar: "bg-amber-600",
+  apk: "bg-emerald-600",
+  exe: "bg-purple-600",
+  txt: "bg-slate-600",
+  json: "bg-slate-600",
+  xml: "bg-slate-600",
+  html: "bg-slate-600",
+};
 
 function DocumentTile({
   m,
@@ -3765,39 +4042,159 @@ function DocumentTile({
   src: string;
   kind: string;
 }) {
-  const viewer = useMediaViewer();
-  const openInViewer = (e: React.MouseEvent) => {
-    e.preventDefault();
-    viewer?.open(m);
-  };
+  // Size is not persisted on the message row, so read it from the response
+  // headers of the file we already serve. A HEAD costs no body bytes and the
+  // /media route is the same auth-gated origin, so the session cookie rides
+  // along. Best-effort by design: on failure the meta line just shows the
+  // kind, exactly as it did before — no spinner, no error state for a label.
+  const [size, setSize] = useState<number | null>(null);
+  useEffect(() => {
+    let alive = true;
+    fetch(src, { method: "HEAD", credentials: "include" })
+      .then((r) => {
+        const len = Number(r.headers.get("content-length"));
+        if (alive && Number.isFinite(len) && len > 0) setSize(len);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [src]);
+
+  const ext = String(m.filename || "").split(".").pop()?.toLowerCase() || "";
+  const accent = DOC_ACCENT[ext] || "bg-slate-600";
+  const sizeLabel = size ? formatFileSize(size) : "";
+
+  // Download-only, like WhatsApp: no "Open" for documents (only photos and
+  // videos get the inline viewer). The DOWNLOAD CIRCLE is the only click
+  // target — the tile itself is inert. Making the whole row a link meant a tap
+  // anywhere (including on the filename you were just reading) fired a save,
+  // with no way to interact with the tile without downloading it.
   return (
-    <div className="flex items-center gap-2.5 p-2.5 mb-1 bg-wa-panel w-[260px] max-w-full rounded">
-      <FileText size={24} className="text-wa-text-muted shrink-0" />
+    <div className="flex items-center gap-3 p-2.5 mb-1 bg-wa-panel w-[260px] max-w-full rounded">
+      {/* Extension badge — the colored chip WhatsApp uses instead of a generic
+          page glyph, so the file kind reads at a glance. */}
+      <span
+        className={clsx(
+          "shrink-0 w-9 h-11 rounded flex items-end justify-center pb-1",
+          accent
+        )}
+        aria-hidden="true"
+      >
+        <span className="text-[9px] font-bold text-white leading-none tracking-tight">
+          {kind.slice(0, 4)}
+        </span>
+      </span>
       <div className="min-w-0 flex-1">
-        <button
-          type="button"
-          onClick={openInViewer}
+        {/* Two-line clamp, not truncate: a long filename's tail (the date, the
+            extension) is what tells two exports apart, so showing a second
+            line beats "MT5_Accounts_Today_…". */}
+        <div
+          className="text-[13px] leading-snug text-wa-text line-clamp-2 break-all"
           title={m.filename || "Document"}
-          className="block text-[13px] truncate text-wa-text hover:underline text-left w-full"
         >
           {m.filename || (m.type === "document" ? "Document" : "Attachment")}
-        </button>
-        <div className="mt-0.5 flex items-center gap-2 text-[11px] text-wa-text-muted">
-          <span>{kind}</span>
+        </div>
+        <div className="mt-0.5 text-[11px] text-wa-text-muted">
+          {sizeLabel ? `${sizeLabel} • ${kind}` : kind}
+        </div>
+      </div>
+      {/* Circular download button, WhatsApp's affordance. A real <a download>
+          rather than a scripted click, so the browser's own save path (and
+          right-click → Save link as) keeps working. */}
+      <a
+        href={src}
+        download={m.filename || ""}
+        title="Download"
+        aria-label={`Download ${m.filename || "document"}`}
+        className="shrink-0 w-9 h-9 rounded-full border border-wa-divider flex items-center justify-center text-wa-text-muted hover:text-wa-text hover:bg-wa-hover hover:border-wa-out transition-colors"
+      >
+        <Download size={16} />
+      </a>
+    </div>
+  );
+}
+
+/**
+ * WhatsApp-style "Delete message?" dialog.
+ *
+ * Replaces a window.prompt() that asked the user to type "1" or "2". One
+ * button per outcome, so there is nothing to mistype and the destructive
+ * option is visually distinct from the reversible one.
+ *
+ * "Delete for everyone" is offered only when the caller says it applies (your
+ * own message, or an admin). Inbound messages can never be revoked — that is
+ * WhatsApp protocol, not a policy choice here — and the backend Baileys call
+ * no-ops on an inbound id even if it were somehow requested.
+ */
+function DeleteMessageDialog({
+  canDeleteForEveryone,
+  onCancel,
+  onConfirm,
+}: {
+  canDeleteForEveryone: boolean;
+  onCancel: () => void;
+  onConfirm: (scope: "me" | "everyone") => void;
+}) {
+  // Esc closes the DIALOG, not the chat. The widget's window-level Esc handler
+  // treats an unclaimed Escape as "go back", so this must mark it consumed —
+  // same contract the emoji picker follows.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel();
+      }
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      onClick={onCancel}
+      role="presentation"
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="wa-delete-title"
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-[420px] rounded-lg bg-wa-panel shadow-2xl p-5 animate-[wa-menu-in_120ms_ease-out]"
+      >
+        <h2
+          id="wa-delete-title"
+          className="text-[16px] font-medium text-wa-text mb-5"
+        >
+          Delete message?
+        </h2>
+        {/* Right-aligned, least-destructive first — matching WhatsApp Web's
+            own ordering so muscle memory carries over. */}
+        <div className="flex flex-col items-stretch gap-1 sm:flex-row sm:justify-end sm:items-center sm:gap-2">
           <button
             type="button"
-            onClick={openInViewer}
-            className="inline-flex items-center gap-0.5 hover:text-wa-text"
+            onClick={onCancel}
+            className="px-4 py-2 rounded text-[14px] font-medium text-wa-text-muted hover:bg-wa-hover transition-colors"
           >
-            Open
+            Cancel
           </button>
-          <a
-            href={src}
-            download={m.filename || ""}
-            className="inline-flex items-center gap-0.5 hover:text-wa-text"
+          <button
+            type="button"
+            onClick={() => onConfirm("me")}
+            className="px-4 py-2 rounded text-[14px] font-medium text-status-online hover:bg-wa-hover transition-colors"
           >
-            <Download size={11} /> Download
-          </a>
+            Delete for me
+          </button>
+          {canDeleteForEveryone && (
+            <button
+              type="button"
+              onClick={() => onConfirm("everyone")}
+              className="px-4 py-2 rounded text-[14px] font-medium text-red-500 hover:bg-wa-hover transition-colors"
+            >
+              Delete for everyone
+            </button>
+          )}
         </div>
       </div>
     </div>

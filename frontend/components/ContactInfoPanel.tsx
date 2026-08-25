@@ -21,9 +21,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
+import clsx from "clsx";
 import {
   X,
   Pencil,
+  Download,
   Image as ImageIcon,
   FileText,
   Search,
@@ -115,6 +117,16 @@ type ContactInfo = {
     filename: string | null;
     ts: number;
   }>;
+  recentDocs?: Array<{
+    id: string;
+    type: string;
+    mediaUrl: string | null;
+    mimetype: string | null;
+    filename: string | null;
+    ts: number;
+  }>;
+  recentLinks?: Array<{ id: string; url: string; body: string | null; ts: number }>;
+  linkCount?: number;
   firstMessageAt: number | null;
   lastInteractionAt: number | null;
 };
@@ -147,14 +159,20 @@ export default function ContactInfoPanel({
   chatId,
   open,
   onClose,
+  fallbackName = null,
+  fallbackAvatarUrl = null,
 }: {
   chatId: string | null;
   open: boolean;
   onClose: () => void;
+  /** Name the chat list already resolved — used until (or instead of) /info. */
+  fallbackName?: string | null;
+  fallbackAvatarUrl?: string | null;
 }) {
   const [info, setInfo] = useState<ContactInfo | null>(null);
   const [groupInfo, setGroupInfo] = useState<GroupInfo | null>(null);
   const [loading, setLoading] = useState(false);
+  const [infoError, setInfoError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [memberQuery, setMemberQuery] = useState("");
@@ -172,6 +190,7 @@ export default function ContactInfoPanel({
   const reload = useCallback(async () => {
     if (!chatId) return;
     setLoading(true);
+    setInfoError(null);
     setMemberQuery("");
     setEditingMemberJid(null);
     try {
@@ -195,9 +214,16 @@ export default function ContactInfoPanel({
       } else {
         setGroupInfo(null);
       }
-    } catch {
-      // Endpoint missing or 503 (no company session yet) — keep panel
-      // empty but rendered; the user can still close it.
+    } catch (e: any) {
+      // Endpoint missing or 503 (no company session yet) — keep the panel
+      // rendered so the user can still close it. Previously this was a bare
+      // `catch {}`, which meant a failed request was indistinguishable from
+      // an empty chat: the header read "Unknown contact" and every tab said
+      // "nothing yet", with no clue that a fetch had failed. The fallbacks
+      // above now cover the header; this records the cause.
+      if (chatIdRef.current === chatId) setInfoError(e?.message || "failed");
+      // eslint-disable-next-line no-console
+      console.warn("[ContactInfo] /info failed", chatId, e?.message);
     } finally {
       if (chatIdRef.current === chatId) setLoading(false);
     }
@@ -342,10 +368,20 @@ export default function ContactInfoPanel({
 
   // -------- derived display --------
 
+  // Resolution order, most-specific first. The last two rungs are what keep
+  // "Unknown contact" off the screen: the name the chat list already resolved,
+  // then the phone number derived from the JID. A chat always has a JID, so
+  // there is effectively no case left where we know nothing — and showing a
+  // number (what WhatsApp does for an unsaved contact) beats claiming the
+  // contact is unknown while the sidebar displays their name.
   const displayName =
     info?.contact?.customName ||
     info?.contact?.name ||
     info?.chat.name ||
+    fallbackName ||
+    (chatId && !chatId.endsWith("@g.us")
+      ? formatPhoneNumber(chatId.split("@")[0]) || ""
+      : "") ||
     "";
   const phoneLabel = info?.contact
     ? senderDisplayLabel(
@@ -407,7 +443,12 @@ export default function ContactInfoPanel({
               {/* ---- 1. Identity ---- */}
               <section className="px-6 pt-8 pb-6 flex flex-col items-center text-center bg-wa-header/40">
                 <Avatar
-                  src={info?.chat.avatarUrl ?? info?.contact?.avatarUrl ?? null}
+                  src={
+                    info?.chat.avatarUrl ??
+                    info?.contact?.avatarUrl ??
+                    fallbackAvatarUrl ??
+                    null
+                  }
                   alt={displayName}
                   initials={chatInitials(displayName)}
                   isGroup={info?.isGroup}
@@ -443,7 +484,7 @@ export default function ContactInfoPanel({
                 ) : (
                   <>
                     <div className="mt-4 text-[20px] font-semibold text-wa-text tracking-tight">
-                      {displayName || (info?.isGroup ? "Group" : "Unknown contact")}
+                      {displayName || (info?.isGroup ? "Group" : "Contact")}
                     </div>
                     {info?.isGroup ? (
                       <div className="text-[14px] text-wa-text-muted">
@@ -659,53 +700,7 @@ export default function ContactInfoPanel({
               )}
 
               {/* ---- 3. Media, Links and Docs ---- */}
-              <section className="px-4 py-4 border-b border-wa-divider">
-                <div className="flex items-center justify-between mb-2">
-                  <div className="text-[13px] font-semibold text-wa-text">
-                    Media, Links and Docs
-                  </div>
-                  <div className="text-[12px] text-wa-text-muted">
-                    {(info?.mediaCount || 0) + (info?.docCount || 0)} items
-                  </div>
-                </div>
-                {info && info.recentMedia.length === 0 ? (
-                  <div className="text-[12px] text-wa-text-muted py-2">
-                    Nothing shared yet
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-3 gap-1">
-                    {info?.recentMedia.map((m) => (
-                      <a
-                        key={m.id}
-                        href={
-                          m.mediaUrl
-                            ? mediaUrl(m.mediaUrl)
-                            : `/api/wa/company/media/${encodeURIComponent(
-                                info.chatId
-                              )}/${encodeURIComponent(m.id)}`
-                        }
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="aspect-square bg-wa-header rounded-md overflow-hidden flex items-center justify-center text-wa-text-muted hover:opacity-90 transition-opacity"
-                      >
-                        {m.type === "image" && m.mediaUrl ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            src={mediaUrl(m.mediaUrl)}
-                            alt=""
-                            loading="lazy"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : m.type === "document" ? (
-                          <FileText size={20} />
-                        ) : (
-                          <ImageIcon size={20} />
-                        )}
-                      </a>
-                    ))}
-                  </div>
-                )}
-              </section>
+              <MediaLinksDocs info={info} error={infoError} />
 
               {/* ---- 3.3 Support workflow (Phase 2A) ---- */}
               {!isGroup && <SupportWorkflow chatId={chatId} />}
@@ -1192,6 +1187,231 @@ const SUPPORT_TAG_COLOR_MAP: Record<string, string> = {
   purple: "bg-purple-500/15 text-purple-500 border-purple-500/40",
   pink: "bg-pink-500/15 text-pink-500 border-pink-500/40",
 };
+
+/**
+ * WhatsApp-style "Media, Links and Docs" with three tabs.
+ *
+ * Replaces a single flat grid that rendered a generic page glyph for every
+ * non-image row — so 15 documents looked like 15 identical grey squares with
+ * no way to tell them apart or find the one you wanted.
+ *
+ * Each tab gets the layout that actually suits its content: Media stays a
+ * square thumbnail grid (the image IS the label), while Docs and Links become
+ * LISTS, because their identity is a filename or a URL — text that a square
+ * tile cannot show.
+ */
+/** WhatsApp groups its media grid by period; mirror those bucket labels. */
+function periodLabel(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth()
+  ) {
+    return "THIS MONTH";
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return d.toLocaleDateString(undefined, { month: "long" }).toUpperCase();
+  }
+  return d
+    .toLocaleDateString(undefined, { month: "long", year: "numeric" })
+    .toUpperCase();
+}
+
+/** Group an already-sorted (newest-first) list into period buckets, in order. */
+function groupByPeriod<T extends { ts: number }>(items: T[]) {
+  const out: Array<{ label: string; items: T[] }> = [];
+  for (const it of items) {
+    const label = periodLabel(it.ts);
+    const last = out[out.length - 1];
+    if (last && last.label === label) last.items.push(it);
+    else out.push({ label, items: [it] });
+  }
+  return out;
+}
+
+function MediaLinksDocs({
+  info,
+  error,
+}: {
+  info: ContactInfo | null;
+  error?: string | null;
+}) {
+  const [tab, setTab] = useState<"media" | "docs" | "links">("media");
+
+  // Each list arrives pre-scoped from the backend with its OWN limit — the
+  // filters that used to live here were slicing one shared LIMIT 12, so a
+  // document-heavy chat rendered an empty Media tab. Kept as a defensive
+  // filter on recentMedia only, so an older backend that still returns mixed
+  // rows degrades to correct-but-truncated instead of leaking docs into the
+  // photo grid.
+  const media = (info?.recentMedia || []).filter(
+    (m) => m.type === "image" || m.type === "video" || m.type === "sticker"
+  );
+  const docs = info?.recentDocs || [];
+  const links = info?.recentLinks || [];
+
+  const TABS = [
+    // Show the chat's TRUE totals, not the length of the truncated preview
+    // list — "Media 30" on a chat with 400 photos would be a lie.
+    { key: "media" as const, label: "Media", count: info?.mediaCount ?? media.length },
+    { key: "docs" as const, label: "Docs", count: info?.docCount ?? docs.length },
+    { key: "links" as const, label: "Links", count: links.length },
+  ];
+
+  const fileHref = (m: { id: string; mediaUrl: string | null }) =>
+    m.mediaUrl
+      ? mediaUrl(m.mediaUrl)
+      : `/api/wa/company/media/${encodeURIComponent(
+          info?.chatId || ""
+        )}/${encodeURIComponent(m.id)}`;
+
+  return (
+    <section className="border-b border-wa-divider">
+      <div className="px-4 pt-4 pb-2 text-[13px] font-semibold text-wa-text">
+        Media, Links and Docs
+      </div>
+      {/* Underline tabs, WhatsApp Web's own pattern: the active tab is marked
+          by a rule directly above the content it governs. */}
+      <div
+        role="tablist"
+        aria-label="Shared content"
+        className="flex border-b border-wa-divider"
+      >
+        {TABS.map((t) => (
+          <button
+            key={t.key}
+            role="tab"
+            type="button"
+            aria-selected={tab === t.key}
+            onClick={() => setTab(t.key)}
+            className={clsx(
+              "flex-1 py-2.5 text-[13px] font-medium border-b-2 -mb-px transition-colors",
+              tab === t.key
+                ? "border-status-online text-status-online"
+                : "border-transparent text-wa-text-muted hover:text-wa-text"
+            )}
+          >
+            {t.label}
+            {t.count > 0 && (
+              <span className="ml-1.5 text-[11px] opacity-70">{t.count}</span>
+            )}
+          </button>
+        ))}
+      </div>
+
+      <div className="px-4 py-3">
+        {tab === "media" &&
+          (media.length === 0 ? (
+            <EmptyTab
+              label={
+                error
+                  ? "Couldn't load shared media"
+                  : "No photos or videos yet"
+              }
+            />
+          ) : (
+            // Bucketed by period ("THIS MONTH", "JULY", "MARCH 2025") the way
+            // WhatsApp does — an undated wall of thumbnails gives no sense of
+            // when anything was shared.
+            <div className="space-y-3">
+              {groupByPeriod(media).map((bucket) => (
+                <div key={bucket.label}>
+                  <div className="text-[11px] font-medium tracking-wide text-wa-text-muted mb-1.5">
+                    {bucket.label}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {bucket.items.map((m) => (
+                      <a
+                        key={m.id}
+                        href={fileHref(m)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="aspect-square bg-wa-header rounded-md overflow-hidden flex items-center justify-center text-wa-text-muted hover:opacity-90 transition-opacity"
+                      >
+                        {m.mediaUrl ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={mediaUrl(m.mediaUrl)}
+                            alt=""
+                            loading="lazy"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          // Not cached on disk yet — a placeholder beats a
+                          // broken <img>, and the tile still opens the file.
+                          <ImageIcon size={20} />
+                        )}
+                      </a>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ))}
+
+        {tab === "docs" &&
+          (docs.length === 0 ? (
+            <EmptyTab
+              label={error ? "Couldn't load documents" : "No documents yet"}
+            />
+          ) : (
+            <ul className="space-y-1">
+              {docs.map((m) => (
+                <li key={m.id}>
+                  <a
+                    href={fileHref(m)}
+                    download={m.filename || ""}
+                    className="flex items-center gap-2.5 p-2 rounded hover:bg-wa-hover transition-colors"
+                  >
+                    <FileText size={18} className="shrink-0 text-wa-text-muted" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[13px] text-wa-text truncate">
+                        {m.filename || "Document"}
+                      </span>
+                      <span className="block text-[11px] text-wa-text-muted">
+                        {new Date(m.ts).toLocaleDateString()}
+                      </span>
+                    </span>
+                    <Download size={15} className="shrink-0 text-wa-text-muted" />
+                  </a>
+                </li>
+              ))}
+            </ul>
+          ))}
+
+        {tab === "links" &&
+          (links.length === 0 ? (
+            <EmptyTab label={error ? "Couldn't load links" : "No links yet"} />
+          ) : (
+            <ul className="space-y-1">
+              {links.map((l, i) => (
+                <li key={`${l.id}-${i}`}>
+                  <a
+                    href={l.url.startsWith("http") ? l.url : `https://${l.url}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="block p-2 rounded hover:bg-wa-hover transition-colors"
+                  >
+                    <span className="block text-[13px] text-status-online truncate">
+                      {l.url}
+                    </span>
+                    <span className="block text-[11px] text-wa-text-muted">
+                      {new Date(l.ts).toLocaleDateString()}
+                    </span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          ))}
+      </div>
+    </section>
+  );
+}
+
+function EmptyTab({ label }: { label: string }) {
+  return <div className="text-[12px] text-wa-text-muted py-3 text-center">{label}</div>;
+}
 
 function SupportWorkflow({ chatId }: { chatId: string | null }) {
   const { user } = useAuth();

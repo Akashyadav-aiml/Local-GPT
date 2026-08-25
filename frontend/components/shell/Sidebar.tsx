@@ -20,6 +20,7 @@ import {
   PanelLeftOpen,
   BarChart3,
   Newspaper,
+  RefreshCw,
 } from "lucide-react";
 
 type NavItem = {
@@ -42,6 +43,10 @@ const MENU: NavItem[] = [
   { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
   { href: "/admin/agent-performance", label: "Agent Performance", icon: BarChart3, adminOnly: true },
   { href: "/issues", label: "Issues", icon: CircleDot },
+  // NOT adminOnly on purpose: /api/whatsapp/{resync,recover} carry no role
+  // gate so any employee can repair their own inbox view without waiting for
+  // an admin. Flagging it here would contradict the backend.
+  { href: "/sync", label: "Sync & Recovery", icon: RefreshCw },
   { href: "/news-bot", label: "Forex News", icon: Newspaper, adminOnly: true },
 ];
 const NAV: NavItem[] = [];
