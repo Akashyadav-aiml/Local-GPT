@@ -529,6 +529,30 @@ export async function getAllCustomNames(sessionId) {
   return rows.map((r) => ({ jid: r.jid, customName: r.custom_name }));
 }
 
+/**
+ * Every contact that has a REAL saved identity (address-book name, verified
+ * name, or notify) — the same columns the read path's COALESCE uses, minus
+ * custom_name which getAllCustomNames already covers.
+ *
+ * Exists because the live message path resolves sender names from in-memory
+ * maps that were only ever filled by Baileys `contacts.*` events. After a
+ * restart those maps are empty until WhatsApp happens to re-emit a contact, so
+ * a live message rendered as "+phone ~pushName" while a REST refetch of the
+ * same row showed the saved name. Boot-loading this closes that gap.
+ */
+export async function getAllSavedNames(sessionId) {
+  if (SKIP_DB || !sessionId) return [];
+  const { rows } = await pool.query(
+    `SELECT jid,
+            COALESCE(NULLIF(name, ''), NULLIF(verified_name, ''), NULLIF(notify, '')) AS saved_name
+       FROM contacts
+      WHERE session_id = $1
+        AND COALESCE(NULLIF(name, ''), NULLIF(verified_name, ''), NULLIF(notify, '')) IS NOT NULL`,
+    [sessionId]
+  );
+  return rows.map((r) => ({ jid: r.jid, savedName: r.saved_name }));
+}
+
 // Durably record a participant's phone on their contact row. Used to backfill
 // the phone for privacy-LID group members once their LID->PN mapping is learned
 // from a live message, so the member list keeps showing the number across

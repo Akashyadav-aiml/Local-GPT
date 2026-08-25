@@ -17,6 +17,7 @@ import {
   getCompanySession,
   recentSyncLogs,
   getGroupMetadata,
+  setContactPhone,
 } from "./db.js";
 import { listRecentConnectionEvents } from "./events.js";
 import { sessionManager } from "./sessionManager.js";
@@ -78,7 +79,12 @@ const nameRepairLimiter = rateLimit({
 const STATUS_BROADCAST = "status@broadcast";
 const isStatusJid = (jid) => jid === STATUS_BROADCAST || jid?.endsWith("@broadcast");
 
-const UPLOAD_MAX_BYTES = Number(process.env.UPLOAD_MAX_BYTES) || 25 * 1024 * 1024;
+// 200 MB. Raised from 25 MB so large archives/videos send instead of being
+// rejected. The route buffers the whole file in memory (fsp.readFile), so
+// this is a RAM-per-concurrent-send ceiling — going much past this wants a
+// streaming upload, not a bigger number. Override with UPLOAD_MAX_BYTES.
+const UPLOAD_MAX_BYTES =
+  Number(process.env.UPLOAD_MAX_BYTES) || 200 * 1024 * 1024;
 const upload = multer({
   dest: UPLOAD_DIR,
   limits: {
@@ -122,13 +128,64 @@ const ALLOWED_DOC_MIMES = new Set([
 // Extension fallback: browsers report .apk/.exe (and sometimes .xml) as
 // application/octet-stream or an EMPTY type depending on the OS registry, so
 // MIME alone can't gate them. Only consulted when the MIME check missed.
-const ALLOWED_DOC_EXTS = new Set([".xml", ".apk", ".exe"]);
+//
+// The list covers EVERY allowed document type, not just the three unreliable
+// ones, because a file COPIED IN EXPLORER AND PASTED into the composer often
+// arrives with an empty/octet-stream type regardless of extension — a pasted
+// .docx or .pdf would 415 if the fallback only knew .xml/.apk/.exe.
+const ALLOWED_DOC_EXTS = new Set([
+  ".pdf",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".txt",
+  ".csv",
+  ".json",
+  ".html",
+  ".htm",
+  ".zip",
+  ".xml",
+  ".apk",
+  ".exe",
+]);
+// Same reasoning for photos/videos: a pasted .mp4 or .png with a blank type
+// must classify as media, not fall through to "document".
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const VIDEO_EXTS = new Set([".mp4", ".mov", ".webm", ".3gp", ".mkv"]);
+const AUDIO_EXTS = new Set([
+  ".mp3",
+  ".m4a",
+  ".aac",
+  ".ogg",
+  ".opus",
+  ".wav",
+  ".flac",
+  ".amr",
+]);
 function classifyMedia(mime, filename = "") {
   if (mime && mime.startsWith("image/")) return "image";
+  // Video sends back the composer's "Photos & videos" picker. Baileys takes a
+  // { video } payload the same way it takes { image }; nothing else in the
+  // pipeline needed to change.
+  if (mime && mime.startsWith("video/")) return "video";
+  // Audio backs the composer's "Audio" attach item. Sent with ptt:false so it
+  // renders as a music/audio attachment, NOT a push-to-talk voice note — the
+  // PTT path stays exclusively /send/voice + voice.js (Ogg/Opus transcode).
+  if (mime && mime.startsWith("audio/")) return "audio";
   if (mime && ALLOWED_DOC_MIMES.has(mime)) return "document";
-  if (ALLOWED_DOC_EXTS.has(path.extname(String(filename)).toLowerCase()))
-    return "document";
-  return null;
+  const ext = path.extname(String(filename)).toLowerCase();
+  if (IMAGE_EXTS.has(ext)) return "image";
+  if (VIDEO_EXTS.has(ext)) return "video";
+  if (AUDIO_EXTS.has(ext)) return "audio";
+  // No allow-list: ANY other file sends as a document. The MIME/extension sets
+  // above exist only to pick the right WhatsApp bubble (photo vs video vs
+  // document) — they no longer gate what may be sent, so a copy-pasted file of
+  // any type goes through instead of 415-ing. Baileys gets octet-stream for a
+  // blank type (it must never receive an empty mimetype).
+  return "document";
 }
 
 /**
@@ -551,9 +608,11 @@ router.post(
       }
       const mime = file.mimetype || "";
       const kind = classifyMedia(mime, file.originalname || "");
+      // classifyMedia never returns null now (everything unknown becomes a
+      // document) — kept as a defensive guard only.
       if (!kind) {
         cleanup();
-        const e = new Error("unsupported file type — only images and documents are allowed");
+        const e = new Error("could not classify file");
         e.status = 415;
         throw e;
       }
@@ -568,6 +627,20 @@ router.post(
       const payload =
         kind === "image"
           ? { image: buffer, caption: caption || "" }
+          : kind === "video"
+          ? {
+              video: buffer,
+              mimetype: mime || "video/mp4",
+              caption: caption || "",
+            }
+          : kind === "audio"
+          ? {
+              audio: buffer,
+              mimetype: mime || "audio/mpeg",
+              // Explicitly NOT a voice note — the outbox persists this flag, so
+              // a replayed send stays a plain audio attachment too.
+              ptt: false,
+            }
           : {
               document: buffer,
               // Never hand Baileys an empty mimetype (ext-fallback files can
@@ -813,7 +886,25 @@ router.get(
     // us, then to the real phone. The live lidToPn cache is only a last-resort
     // mapping for metadata that predates the p.pn field. No new resolver logic.
     const lidToPn = sessionManager.get(sess.id)?.lidToPn;
-    const pnJidOf = (p) => p.pn || (lidToPn && lidToPn.get(p.jid)) || null;
+
+    // Ask Baileys' Signal LID<->PN store for every participant that group
+    // metadata left without a phone. This is what turns a privacy-LID member
+    // from "no number at all" into a real +number: `p.pn` is null for anyone
+    // who has never messaged us, and the Signal store is the only source that
+    // knows the mapping. Best-effort and batched; unresolved LIDs simply stay
+    // numberless, exactly as before.
+    const unmappedLids = meta.participants
+      .filter((p) => !p.pn && p.jid && p.jid.endsWith("@lid"))
+      .map((p) => p.jid);
+    let resolvedLidPn = new Map();
+    if (unmappedLids.length) {
+      resolvedLidPn = await sessionManager
+        .resolveLidsToPns(sess.id, unmappedLids)
+        .catch(() => new Map());
+    }
+
+    const pnJidOf = (p) =>
+      p.pn || resolvedLidPn.get(p.jid) || (lidToPn && lidToPn.get(p.jid)) || null;
 
     const lookup = new Set();
     for (const p of meta.participants) {
@@ -865,7 +956,13 @@ router.get(
       // null so the UI just shows the saved/push name without a phone
       // line; the member still has the LID-keyed contact row for any
       // future PN backfill.
-      const phoneLocal = pnJid ? String(pnJid).split("@")[0] : null;
+      // `.split(":")` is load-bearing: a PN JID can carry a device suffix
+      // (`919670674595:0@s.whatsapp.net`). Keeping it turns a 12-digit number
+      // into a 13-digit one, and formatPhoneNumber strips the colon rather
+      // than the device, silently rendering somebody else's number.
+      const phoneLocal = pnJid
+        ? String(pnJid).split("@")[0].split(":")[0]
+        : null;
       // Latest pushName this participant used in the group (either JID form).
       const msgPushName =
         pushNameByJid.get(p.jid) || (pnJid ? pushNameByJid.get(pnJid) : null);
@@ -877,7 +974,7 @@ router.get(
         // -> Baileys-attached member names -> null (UI then falls back to phone,
         // and only "Unknown" when there is genuinely no identity at all).
         displayName:
-          c.custom_name || c.name || c.push_name || msgPushName ||
+          c.custom_name || c.push_name || msgPushName || c.name ||
           c.verified_name || c.notify ||
           p.name || p.notify || p.verifiedName || null,
         profilePhotoUrl: c.avatar_url || null,
@@ -909,6 +1006,43 @@ router.get(
       messageCount = Number(r.n) || 0;
       firstMessageAt = r.first_ts ? Number(r.first_ts) : null;
       lastMessageAt = r.last_ts ? Number(r.last_ts) : null;
+    }
+
+    // Persist anything the Signal store just taught us, so the next open reads
+    // it straight from contacts. setContactPhone only fills a MISSING phone —
+    // it never overwrites a known one.
+    for (const [lid, pn] of resolvedLidPn) {
+      const digits = String(pn).split("@")[0].split(":")[0];
+      if (digits) setContactPhone(sess.id, lid, digits).catch(() => {});
+    }
+
+    // Opening the panel is also the moment to fill the gaps. A privacy-LID
+    // participant who has never spoken has no contact row and no avatar, so
+    // schedule a profile-picture fetch for anyone still lacking one.
+    //
+    // Fire-and-forget on purpose: scheduleAvatarFetch is per-session
+    // concurrency-gated (3), de-duped in flight, and short-circuits on its own
+    // 24h freshness window — which doubles as the cache TTL, so repeat opens do
+    // not re-fetch. A member who hides their photo from non-contacts gets
+    // `avatar_checked_at` stamped and is not re-probed; nothing is logged as an
+    // error, and the UI keeps its initials fallback. A successful fetch emits
+    // `avatar:updated`, so the open panel picks the picture up live.
+    try {
+      const live = sessionManager.get(sess.id);
+      if (live?.sock) {
+        for (const p of participants) {
+          if (p.profilePhotoUrl) continue;
+          scheduleAvatarFetch({
+            sock: live.sock,
+            sessionId: sess.id,
+            jid: p.jid,
+            chatJid: groupId,
+            io: req.app.get("io"),
+          });
+        }
+      }
+    } catch {
+      // An avatar refresh must never break the members list.
     }
 
     res.json({
@@ -1775,7 +1909,7 @@ router.get(
               ) AS snippet,
               c.name AS chat_name, c.is_group AS chat_is_group,
               c.avatar_url AS chat_avatar_url,
-              COALESCE(ct.custom_name, ct.name, ct.push_name, ct.verified_name, ct.notify, c.name)
+              COALESCE(ct.custom_name, ct.push_name, ct.name, ct.verified_name, ct.notify, c.name)
                 AS display_name
          FROM messages m
          JOIN chats c ON c.session_id = m.session_id AND c.id = m.chat_id
@@ -1800,6 +1934,275 @@ router.get(
         snippet: r.snippet || r.preview || r.text || "",
       })),
     });
+  })
+);
+
+// ------- GET /api/wa/company/chats/:chatId/messages/search -------
+//
+// WhatsApp-style in-chat search. Scoped to ONE conversation, newest first,
+// keyset-paginated.
+//
+// Matching is a case- and accent-insensitive SUBSTRING match (not the
+// word-level tsvector the global /search route uses): the panel searches as
+// you type, so "hell" must find "Hello". Accelerated by the pg_trgm indexes in
+// db.js; unaccent is applied only when the extension actually installed, so a
+// managed Postgres without it degrades to accent-sensitive instead of failing.
+//
+// Authorization: identical to reading the chat. This is a SHARED company
+// inbox, so every authenticated user may read every chat - but chatId is never
+// trusted on its own: every query is scoped by the server-resolved
+// req.companySession.id, so a forged chatId can only address a chat in the
+// caller's own session.
+
+// Is unaccent actually installed? Probed once, lazily, then cached - the answer
+// cannot change without a deploy, and probing per keystroke is waste.
+let _unaccentReady = null;
+async function unaccentAvailable() {
+  if (_unaccentReady !== null) return _unaccentReady;
+  try {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM pg_extension WHERE extname = 'unaccent'`
+    );
+    _unaccentReady = rows.length > 0;
+  } catch {
+    _unaccentReady = false;
+  }
+  return _unaccentReady;
+}
+
+const SNIPPET_CONTEXT = 60; // chars kept either side of the first match
+
+/**
+ * Every occurrence of `q` inside `body` as [start, end] pairs, plus a snippet
+ * built around the FIRST match with ~SNIPPET_CONTEXT chars of context.
+ *
+ * Ranges are computed here rather than client-side so the browser only renders
+ * what it is told to highlight, and they are re-based onto the snippet's
+ * coordinates so the client never reasons about the truncation offset.
+ *
+ * Offsets are found on a case-folded copy of the SAME length as the original,
+ * so indices map back 1:1. Accent folding is deliberately NOT applied to this
+ * math - normalising can change string length and would shift every range.
+ */
+function buildMatch(body, q) {
+  const text = String(body || "");
+  const needle = String(q || "");
+  if (!text || !needle) return { snippet: text, matchRanges: [] };
+
+  const hay = text.toLowerCase();
+  const pin = needle.toLowerCase();
+  const all = [];
+  let at = hay.indexOf(pin);
+  while (at !== -1 && all.length < 100) {
+    all.push([at, at + pin.length]);
+    at = hay.indexOf(pin, at + pin.length);
+  }
+  if (all.length === 0) return { snippet: text, matchRanges: [] };
+
+  const first = all[0][0];
+  let start = Math.max(0, first - SNIPPET_CONTEXT);
+  const end = Math.min(text.length, all[0][1] + SNIPPET_CONTEXT);
+  // Avoid cutting mid-word at the head when we are not already at the start.
+  if (start > 0) {
+    const sp = text.indexOf(" ", start);
+    if (sp !== -1 && sp < first) start = sp + 1;
+  }
+  const lead = start > 0 ? "…" : "";
+  const tail = end < text.length ? "…" : "";
+  const snippet = lead + text.slice(start, end) + tail;
+  const shift = lead.length - start;
+  const matchRanges = all
+    .map(([a, b]) => [a + shift, b + shift])
+    .filter(([a, b]) => a >= 0 && b <= snippet.length);
+  return { snippet, matchRanges };
+}
+
+const chatSearchLimiter = rateLimit({
+  capacity: 20,
+  refillPerSec: 4,
+  scope: "wa-chat-search",
+});
+
+router.get(
+  "/chats/:chatId/messages/search",
+  requireAuth(),
+  loadCompanySession,
+  chatSearchLimiter,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess) return sendError(res, 503, "no company session paired yet");
+
+    const chatId = String(req.params.chatId || "");
+    if (!chatId) return sendError(res, 400, "missing chatId");
+
+    const q = String(req.query.q || "").trim().slice(0, 200);
+    const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 100);
+    const senderId = req.query.senderId ? String(req.query.senderId) : null;
+    // `before` is an ISO date for the date filter; anything unparseable is
+    // ignored rather than rejected, so a half-typed date cannot break the panel.
+    let before = null;
+    if (req.query.before) {
+      const d = new Date(String(req.query.before));
+      if (!Number.isNaN(d.getTime())) before = d.getTime();
+    }
+    // Keyset cursor "<ts>_<id>" - strictly older than the last row returned.
+    let curTs = null;
+    let curId = null;
+    if (req.query.cursor) {
+      const parts = String(req.query.cursor).split("_");
+      const n = Number(parts[0]);
+      if (Number.isFinite(n)) {
+        curTs = n;
+        curId = parts.slice(1).join("_") || null;
+      }
+    }
+
+    if (!q) return res.json({ results: [], nextCursor: null, total: 0 });
+
+    const useUnaccent = await unaccentAvailable();
+    // ILIKE metacharacters are DATA here, not syntax - a literal "%" must match
+    // a "%". Escaped with a backslash, declared via ESCAPE below.
+    const like = "%" + q.replace(/([\\%_])/g, "\\$1") + "%";
+    const lhs = useUnaccent
+      ? "unaccent(COALESCE(m.text, '') || ' ' || COALESCE(m.filename, ''))"
+      : "(COALESCE(m.text, '') || ' ' || COALESCE(m.filename, ''))";
+    const rhs = useUnaccent ? "unaccent($3)" : "$3";
+
+    const params = [sess.id, chatId, like];
+    const where = [
+      "m.session_id = $1",
+      "m.chat_id = $2",
+      lhs + " ILIKE " + rhs + " ESCAPE '\\'",
+      // Deleted and system/event rows are never results.
+      "m.deleted_for_everyone_at IS NULL",
+      "m.type <> 'protocol'",
+      // NULLIF is load-bearing: a media row stores text = '' (empty string,
+      // not NULL), and COALESCE only skips NULL — so a plain
+      // COALESCE(text, filename, '') returned '' and silently excluded EVERY
+      // attachment from search results.
+      "COALESCE(NULLIF(m.text, ''), NULLIF(m.filename, ''), '') <> ''",
+    ];
+    if (senderId) {
+      params.push(senderId);
+      where.push("m.sender = $" + params.length);
+    }
+    if (before !== null) {
+      params.push(before);
+      where.push("m.ts < $" + params.length);
+    }
+
+    // Total is a separate COUNT so the header can say "N results" while the
+    // list itself stays keyset-paginated.
+    const countPromise = pool.query(
+      "SELECT COUNT(*)::int AS n FROM messages m WHERE " + where.join(" AND "),
+      params
+    );
+
+    const pageWhere = where.slice();
+    const pageParams = params.slice();
+    if (curTs !== null) {
+      pageParams.push(curTs);
+      const tsIdx = pageParams.length;
+      if (curId) {
+        pageParams.push(curId);
+        pageWhere.push(
+          "(m.ts < $" +
+            tsIdx +
+            " OR (m.ts = $" +
+            tsIdx +
+            " AND m.id < $" +
+            pageParams.length +
+            "))"
+        );
+      } else {
+        pageWhere.push("m.ts < $" + tsIdx);
+      }
+    }
+    pageParams.push(limit);
+
+    const { rows } = await pool.query(
+      `SELECT m.id, m.chat_id, m.sender, m.from_me, m.ts, m.type, m.status,
+              m.text, m.filename,
+              COALESCE(ct.custom_name, ct.push_name, ct.name, ct.verified_name,
+                       ct.notify, m.sender_name) AS sender_display
+         FROM messages m
+         LEFT JOIN contacts ct
+           ON ct.session_id = m.session_id AND ct.jid = m.sender
+        WHERE ` +
+        pageWhere.join(" AND ") +
+        `
+        ORDER BY m.ts DESC, m.id DESC
+        LIMIT $` +
+        pageParams.length,
+      pageParams
+    );
+
+    const countRows = (await countPromise).rows;
+    const total = countRows[0] ? countRows[0].n : 0;
+
+    const results = rows.map((r) => {
+      // The row matched on text OR filename; highlight whichever actually
+      // contains the query so an attachment result highlights its filename.
+      const body =
+        r.text && r.text.toLowerCase().includes(q.toLowerCase())
+          ? r.text
+          : r.filename || r.text || "";
+      const built = buildMatch(body, q);
+      return {
+        messageId: r.id,
+        chatId: r.chat_id,
+        senderId: r.sender || null,
+        senderName: r.sender_display || null,
+        direction: r.from_me ? "out" : "in",
+        body,
+        snippet: built.snippet,
+        matchRanges: built.matchRanges,
+        timestamp: Number(r.ts),
+        status: r.status === null || r.status === undefined ? null : r.status,
+        messageType: r.type,
+      };
+    });
+
+    const last = rows[rows.length - 1];
+    const nextCursor =
+      rows.length === limit && last ? Number(last.ts) + "_" + last.id : null;
+
+    res.json({ results, nextCursor, total });
+  })
+);
+
+// ------- GET /api/wa/company/chats/:chatId/messages/at-date -------
+//
+// Date-jump for the calendar control: the FIRST message on a given calendar
+// date, so the panel can scroll the thread there with no text query at all.
+router.get(
+  "/chats/:chatId/messages/at-date",
+  requireAuth(),
+  loadCompanySession,
+  chatSearchLimiter,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess) return sendError(res, 503, "no company session paired yet");
+    const chatId = String(req.params.chatId || "");
+    const d = new Date(String(req.query.date || ""));
+    if (!chatId || Number.isNaN(d.getTime())) {
+      return sendError(res, 400, "chatId and a valid date are required");
+    }
+    const start = new Date(d);
+    start.setHours(0, 0, 0, 0);
+    const end = new Date(start);
+    end.setDate(end.getDate() + 1);
+    const { rows } = await pool.query(
+      `SELECT id, ts FROM messages
+        WHERE session_id = $1 AND chat_id = $2 AND ts >= $3 AND ts < $4
+        ORDER BY ts ASC, id ASC
+        LIMIT 1`,
+      [sess.id, chatId, start.getTime(), end.getTime()]
+    );
+    const hit = rows[0] || null;
+    res.json(
+      hit ? { messageId: hit.id, timestamp: Number(hit.ts) } : { messageId: null }
+    );
   })
 );
 

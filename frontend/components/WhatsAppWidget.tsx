@@ -6,6 +6,7 @@ import {
   Search,
   MessageSquare,
   ArrowLeft,
+  Search as SearchIcon,
   Lock,
   Phone,
   Wifi,
@@ -22,6 +23,7 @@ import { BrandedLoader } from "./ui/AppBootScreen";
 import ChatList from "./ChatList";
 import ChatPanel from "./ChatPanel";
 import ChatHeaderMenu from "./ChatHeaderMenu";
+import MessageSearchPanel from "./MessageSearchPanel";
 import { useAuth } from "./AuthGate";
 import { useChats } from "@/lib/hooks/useChats";
 import { useSyncState } from "@/lib/hooks/useSyncState";
@@ -103,14 +105,47 @@ export default function WhatsAppWidget() {
   // Contact-info side drawer. Opens on chat-header click. Closes on
   // chat switch so the drawer never displays a stale identity.
   const [contactInfoOpen, setContactInfoOpen] = useState(false);
+  // In-chat message search. `searchJumpRef` is filled by ChatPanel with its
+  // own scroll-to-message function, so the panel can drive the thread without
+  // this component holding any message state.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchJumpRef = useRef<((messageId: string) => void) | null>(null);
+
+  // Ctrl/Cmd+F opens the panel (the component focuses its own input on mount).
+  // Only while a chat is open, and we let the browser keep its own Find when
+  // no conversation is showing.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        if (!activeChatId) return;
+        e.preventDefault();
+        setSearchOpen(true);
+      } else if (e.key === "Escape") {
+        setSearchOpen((v) => (v ? false : v));
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeChatId]);
+
+  // Switching conversations closes search — results belong to one chat.
+  useEffect(() => {
+    setSearchOpen(false);
+  }, [activeChatId]);
   useEffect(() => {
     setContactInfoOpen(false);
   }, [activeChatId]);
 
   // Android hardware back button (Capacitor shell only; no-op on web/PWA).
-  // Unwind in-pane UI before letting the global handler navigate/exit:
-  //   contact drawer → multi-select → open chat → (fall through to inbox/exit).
-  useBackInterceptor(() => {
+  // Unwind ONE layer of in-pane UI:
+  //   contact drawer → multi-select → open chat → (nothing left to unwind).
+  //
+  // Shared verbatim by the two things that mean "go back": Android's hardware
+  // back button and the Esc key. Defining the order once is the point — two
+  // copies would drift, and the failure is silent (Esc closing the whole chat
+  // while the contact drawer is still open reads as a bug, not a shortcut).
+  // Returns true if it consumed the press.
+  const unwindOneLayer = useCallback(() => {
     if (contactInfoOpen) {
       setContactInfoOpen(false);
       return true;
@@ -124,7 +159,32 @@ export default function WhatsAppWidget() {
       return true;
     }
     return false;
-  });
+    // exitSelectMode is a plain function declaration (new identity every
+    // render) but only calls stable setters, so it is deliberately not a dep —
+    // including it would re-register the key listener on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contactInfoOpen, selectMode, activeChatId]);
+
+  useBackInterceptor(unwindOneLayer);
+
+  // Esc = the back arrow, matching WhatsApp Web.
+  //
+  // Bound on WINDOW, not document, and that is load-bearing: children that
+  // claim Esc for themselves (the emoji picker's document listener, the search
+  // panel's and @mention dropdown's React handlers) all fire while the event
+  // is still bubbling through the document, and window is the last stop. So by
+  // the time we look, anything that wanted the key has already called
+  // preventDefault, and we act only on an unclaimed Esc. Bind this on document
+  // instead and listener-registration order decides the winner — the emoji
+  // picker mounts later, so we would close the whole chat out from under it.
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (unwindOneLayer()) e.preventDefault();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [unwindOneLayer]);
 
   // Kick the backend to start Baileys when an admin lands on the inbox page
   // and the company session isn't connected yet. Idempotent — backend ignores
@@ -138,15 +198,28 @@ export default function WhatsAppWidget() {
   }, [isAdmin, company.connected, company.paired, company.qr, connect]);
 
   const sessionId = company.sessionId || "company";
-  const ready = company.connected;
+  // `paired` means the account has been linked and its Baileys creds exist;
+  // `connected` is the CURRENT socket state, which drops on every WhatsApp
+  // reconnect, backend restart or brief network blip.
+  //
+  // The inbox is driven by PostgreSQL, not by the live socket: /chats and
+  // /messages carry no requireCompanyConnected gate (only the send routes do),
+  // so chats stay readable while the link is down. Gating the whole UI on
+  // `connected` meant a two-second reconnect blanked the entire inbox and
+  // replaced it with "an admin needs to scan the pairing QR" — alarming, and
+  // untrue. WhatsApp Web keeps the list up and shows a reconnect banner; so do
+  // we (ConnectionBanner already renders for exactly this state).
+  const ready = company.paired;
 
   const { chats, refetch } = useChats({
     sessionId,
     enabled: !!user && ready,
   });
   const sync = useSyncState(sessionId);
+  // First-sync splash still keys off a LIVE connection — history only arrives
+  // while the socket is up, so showing it during a drop would be misleading.
   const showInitialSync =
-    ready &&
+    company.connected &&
     chats.length === 0 &&
     (sync.active || (!sync.completedAt && !sync.isLatest));
 
@@ -304,8 +377,10 @@ export default function WhatsAppWidget() {
   // dropdown (admin-only). InboxHeader no longer needs an onDisconnect
   // handler.
 
-  // Mode selection
-  const pairing = !ready;
+  // Pairing view = "this account has never been linked", NOT "the socket is
+  // momentarily down". Keyed on `paired` so a transient disconnect can never
+  // surface the QR / "not connected" splash.
+  const pairing = !company.paired;
 
   return (
     <div className="h-full w-full flex bg-wa-panel text-wa-text">
@@ -346,44 +421,25 @@ export default function WhatsAppWidget() {
               <InboxHeader company={company} />
               <div className="flex-1 flex flex-col min-h-0 bg-wa-panel">
                 <div className="px-3 py-2 bg-wa-panel border-b border-wa-divider">
-                  <div className="flex items-center bg-wa-header rounded-lg px-3 gap-2">
+                  {/*
+                    The focus ring belongs to the whole search bar, not the
+                    bare <input>. globals.css gives every focused input a
+                    `box-shadow: var(--focus-ring)` with `border-radius: 4px`,
+                    which drew a gold rectangle around only the text field —
+                    inset from the bar, and with a tighter corner radius than
+                    the `rounded-lg` container it sat inside. `focus-within`
+                    hoists that same token onto the bar so the ring traces the
+                    real control, magnifier included.
+                  */}
+                  <div className="flex items-center bg-wa-header rounded-lg px-3 gap-2 focus-within:shadow-[var(--focus-ring)] transition-shadow">
                     <Search size={16} className="text-wa-text-muted" />
                     <input
                       value={filter}
                       onChange={(e) => setFilter(e.target.value)}
                       placeholder="Search or start new chat"
-                      className="bg-transparent flex-1 px-3 py-2 text-base md:text-[14px] outline-none text-wa-text placeholder:text-wa-text-muted"
+                      className="bg-transparent flex-1 px-3 py-2 text-base md:text-[14px] outline-none focus-visible:shadow-none text-wa-text placeholder:text-wa-text-muted"
                       aria-label="search chats"
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowArchived((v) => !v)}
-                      className={clsx(
-                        "text-[11px] px-2 py-1 rounded-md border font-medium",
-                        showArchived
-                          ? "bg-text-accent text-bg-base border-text-accent"
-                          : "bg-bg-elevated text-text-tertiary border-border-subtle hover:text-text-primary"
-                      )}
-                      title={showArchived ? "Showing archived only" : "Show archived chats"}
-                    >
-                      {showArchived ? "Archived" : "Inbox"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (selectMode) exitSelectMode();
-                        else setSelectMode(true);
-                      }}
-                      className={clsx(
-                        "text-[11px] px-2 py-1 rounded-md border font-medium",
-                        selectMode
-                          ? "bg-text-accent text-bg-base border-text-accent"
-                          : "bg-bg-elevated text-text-tertiary border-border-subtle hover:text-text-primary"
-                      )}
-                      title={selectMode ? "Exit select" : "Multi-select for bulk actions"}
-                    >
-                      {selectMode ? "Done" : "Select"}
-                    </button>
                   </div>
                 </div>
                 <FilterBar value={inboxFilter} onChange={setInboxFilter} />
@@ -523,9 +579,37 @@ export default function WhatsAppWidget() {
                         )}
                       </div>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setSearchOpen((v) => !v)}
+                      className={clsx(
+                        "min-w-9 min-h-9 inline-flex items-center justify-center rounded-full transition-colors",
+                        searchOpen
+                          ? "bg-wa-hover text-wa-text"
+                          : "text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+                      )}
+                      aria-label="Search messages"
+                      title="Search messages (Ctrl+F)"
+                    >
+                      <SearchIcon size={19} />
+                    </button>
                     <ChatHeaderMenu chat={activeChat} />
                   </div>
-                  <ChatPanel sessionId={sessionId} chat={activeChat} embedded />
+                  <div className="flex-1 min-h-0 flex">
+                    <ChatPanel
+                      sessionId={sessionId}
+                      chat={activeChat}
+                      embedded
+                      jumpRef={searchJumpRef}
+                    />
+                    {searchOpen ? (
+                      <MessageSearchPanel
+                        chat={activeChat}
+                        onJump={(messageId) => searchJumpRef.current?.(messageId)}
+                        onClose={() => setSearchOpen(false)}
+                      />
+                    ) : null}
+                  </div>
                 </>
               ) : (
                 <EmptyChatState />
@@ -535,6 +619,13 @@ export default function WhatsAppWidget() {
         )}
       <ContactInfoPanel
         chatId={activeChatId}
+        // The list row already knows this chat's resolved name. Handing it
+        // over means the panel header is correct on FIRST PAINT, and stays
+        // correct even if the /info request fails — that failure used to
+        // surface as "Unknown contact" on a chat the sidebar was happily
+        // naming two inches to the left.
+        fallbackName={activeChat?.name || null}
+        fallbackAvatarUrl={activeChat?.avatarUrl || null}
         open={contactInfoOpen && !!activeChat}
         onClose={() => setContactInfoOpen(false)}
       />

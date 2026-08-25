@@ -52,6 +52,7 @@ import {
 } from "./src/whatsapp/group-lid-backfill.js";
 import { replayDlq, pendingDlqCount } from "./src/whatsapp/dlq.js";
 import { drainOutbox, pendingOutboxCount } from "./src/whatsapp/outbox.js";
+import { mediaSweepTick } from "./src/whatsapp/media-sweeper.js";
 
 import {
   initWhatsAppSessionSchema,
@@ -194,7 +195,12 @@ app.get("/", (_req, res) => {
   });
 });
 
-const UPLOAD_MAX_BYTES = Number(process.env.UPLOAD_MAX_BYTES) || 25 * 1024 * 1024;
+// 200 MB. Raised from 25 MB so large archives/videos send instead of being
+// rejected. The route buffers the whole file in memory (fsp.readFile), so
+// this is a RAM-per-concurrent-send ceiling — going much past this wants a
+// streaming upload, not a bigger number. Override with UPLOAD_MAX_BYTES.
+const UPLOAD_MAX_BYTES =
+  Number(process.env.UPLOAD_MAX_BYTES) || 200 * 1024 * 1024;
 const upload = multer({
   dest: UPLOAD_DIR,
   limits: {
@@ -848,6 +854,15 @@ io.on("connection", async (socket) => {
   // tracks its own active chat; push checks ALL sockets for a user.
   socket.on("presence:active_chat", (chatId, ack) => {
     socket.data.activeChatId = chatId && typeof chatId === "string" ? chatId : null;
+    // Opening a chat also subscribes it to WhatsApp presence, so a chat outside
+    // the boot-time top-N still gets typing indicators the moment it's viewed.
+    // Fire-and-forget: a failed subscribe must never break active-chat tracking.
+    const sid = companySessionRoom();
+    if (sid && socket.data.activeChatId) {
+      sessionManager
+        .subscribePresence(sid, socket.data.activeChatId)
+        .catch(() => {});
+    }
     ack?.({ ok: true });
   });
 
@@ -1286,6 +1301,20 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
   };
   setTimeout(drainOutboxTick, 20_000).unref?.();
   setInterval(drainOutboxTick, OUTBOX_DRAIN_INTERVAL_MS).unref?.();
+
+  // Weekend large-media sweep. Same wall-clock-tick idiom as the news
+  // scheduler and the SLA aggregator (no cron, no Redis): the tick fires
+  // often, and mediaSweepTick itself decides whether the moment is inside the
+  // Sat/Sun-evening window and whether today's run already happened. Never
+  // throws, and paces its unlinks so a big cleanup can't starve inbound
+  // handling. See src/whatsapp/media-sweeper.js.
+  const MEDIA_SWEEP_TICK_MS =
+    Number(process.env.MEDIA_SWEEP_TICK_MS) || 15 * 60_000;
+  setInterval(() => {
+    mediaSweepTick(MEDIA_DIR).catch((e) =>
+      logger.error({ err: e?.message }, "media_sweep_tick_failed")
+    );
+  }, MEDIA_SWEEP_TICK_MS).unref?.();
 
   const NINETY_DAYS = 90 * 24 * 60 * 60 * 1000;
   setInterval(async () => {

@@ -82,6 +82,7 @@ import {
   upsertGroupMetadata,
   setMemberCustomName,
   getAllCustomNames,
+  getAllSavedNames,
   setContactPhone,
 } from "./db.js";
 import { downloadAndPersistMedia } from "./media.js";
@@ -158,6 +159,25 @@ const jidToPnFromKey = (key) => {
 // group metadata), so eviction is safe. FIFO eviction is sufficient; we
 // don't need access-recency. Override via env if a session legitimately
 // talks to >5000 unique participants.
+// How long a "composing" event keeps the typing bubble alive client-side.
+// WhatsApp sends "paused" when typing stops, but that packet can be lost —
+// the TTL guarantees the bubble always clears on its own.
+const WA_TYPING_TTL_MS = Math.max(
+  3_000,
+  Number(process.env.WA_TYPING_TTL_MS) || 12_000
+);
+
+// Upper bound on chats we stream presence for. The sidebar only shows a slice,
+// and subscribing to hundreds of JIDs at once reads as bot behaviour.
+// Display-name cache lifetime for typing indicators. Short enough that a
+// contact rename surfaces quickly, long enough to absorb a typing burst.
+const PRESENCE_NAME_TTL_MS = 5 * 60_000;
+
+const WA_PRESENCE_SUBS_MAX = Math.max(
+  1,
+  Number(process.env.WA_PRESENCE_SUBS_MAX) || 50
+);
+
 const LID_CACHE_MAX = Math.max(
   100,
   Number(process.env.LID_CACHE_MAX) || 5000
@@ -392,6 +412,11 @@ class WhatsAppSession {
     this.io = io;
     this.onStatusChange = onStatusChange;
     this.room = `wa:${id}`;
+    // Chats we've asked WhatsApp to stream presence for. Reset on reconnect —
+    // subscriptions do not survive a new socket.
+    this._presenceSubs = new Set();
+    // participant JID -> { name, exp }. Short-lived so a rename shows up.
+    this._presenceNames = new Map();
     // Optional hook fired once per `connection:open`. Set by SessionManager to
     // kick an outbox drain so queued sends flush the instant the socket is
     // live again (in addition to the periodic server.js backstop). Null when
@@ -821,6 +846,187 @@ class WhatsAppSession {
     this.io.to(this.room).emit(event, payload);
   }
 
+  /**
+   * WhatsApp-side typing indicator.
+   *
+   * Baileys emits `presence.update` as { id: <chatJid>, presences: { <participantJid>:
+   * { lastKnownPresence } } }. `composing` = typing, `recording` = recording a
+   * voice note; everything else means they stopped. We forward only the
+   * transitions the UI can draw and let the client expire them, mirroring how
+   * AGENT_TYPING already works for internal agents.
+   *
+   * Deliberately NOT persisted: presence is ephemeral, and writing it would put
+   * a row-per-keystroke through the message pipeline.
+   */
+  _onPresenceUpdate({ id, presences } = {}) {
+    if (!id || !presences || typeof presences !== "object") return;
+    // Same ingest filter as everywhere else — LID/bot JIDs never surface.
+    if (id.endsWith("@lid") || id.endsWith("@bot")) return;
+    for (const [participant, info] of Object.entries(presences)) {
+      const state = info?.lastKnownPresence;
+      if (!state) continue;
+      const typing = state === "composing" || state === "recording";
+      const base = {
+        sessionId: this.id,
+        chatId: id,
+        participant,
+        state,
+        typing,
+        recording: state === "recording",
+        // Client-side expiry so a dropped "paused" can't wedge the bubble on.
+        until: typing ? Date.now() + WA_TYPING_TTL_MS : 0,
+      };
+      if (!typing) {
+        this.emit("wa:typing", { ...base, name: null });
+        continue;
+      }
+      // Resolve the display name HERE rather than client-side: the participant
+      // usually arrives as a `<digits>@lid` alias, which no frontend map can
+      // turn into a name — only the contacts / group_metadata chain can, and
+      // that chain already lives in db.js. Async, so the emit trails the event
+      // by a query; a "stopped typing" above is emitted immediately.
+      this._resolvePresenceName(id, participant)
+        .then((name) => this.emit("wa:typing", { ...base, name }))
+        .catch(() => this.emit("wa:typing", { ...base, name: null }));
+    }
+  }
+
+  /**
+   * participant JID -> display name, using the SAME resolution chain the read
+   * path and the mention emitter use (contacts@lid -> group_metadata
+   * participants PN -> contacts@s.whatsapp.net) by feeding `resolveMentionsForText`
+   * a synthetic "@<digits>" token. Reuses that helper deliberately: a second
+   * copy of the chain would drift, and the CLAUDE.md invariant is that the
+   * emit path and the read path resolve names identically.
+   *
+   * Cached per participant (TTL below) because presence can fire repeatedly
+   * during one typing burst and each miss is a DB round-trip.
+   */
+  async _resolvePresenceName(chatId, participant) {
+    if (!participant) return null;
+    const hit = this._presenceNames.get(participant);
+    if (hit && hit.exp > Date.now()) return hit.name;
+    const jid = String(participant);
+    const digits = jid.split("@")[0].split(":")[0];
+    if (!digits) return null;
+
+    // Presence usually arrives under a `<digits>@lid` alias, and that LID
+    // contact row typically carries ONLY a push_name. Resolve it to the phone
+    // JID first and read the SAME in-memory maps `_normalize` uses for message
+    // bubbles, so the typing label and the sender header can never disagree
+    // (the LID's push_name "Akash Yadav" was beating the phone row's saved
+    // name "Akash", which is what the bubbles show).
+    const pn =
+      (isLidJid(jid) &&
+        (this.lidToPn.get(jid) ||
+          this._groupParticipantPn.get(chatId)?.get(jid))) ||
+      null;
+    const keys = pn ? [pn, jid] : [jid];
+    let name = null;
+    // Admin rename always wins and is purely in-memory, so check it first.
+    for (const k of keys) {
+      name = this._customNames.get(k) || null;
+      if (name) break;
+    }
+    // Everything below the rename is resolved by the DB chain (see the
+    // fallback further down), because the in-memory maps hold ONLY saved
+    // address-book names — using them here would out-rank the person's own
+    // WhatsApp profile name and disagree with every other surface.
+    // Primary source below a rename, and the last resort generally: the DB
+    // chain, which applies the canonical order. Covers a participant this
+    // process has never
+    // seen send a message — after a restart the lidToPn cache is cold
+    // (lid_to_pn_warmed_from_group_meta can legitimately warm 0), so `pn`
+    // above is often null on the first typing event.
+    if (!name) {
+      try {
+        const target = pn ? pn.split("@")[0] : digits;
+        let rows = await resolveMentionsForText(this.id, `@${target}`, chatId);
+        let row = rows?.[0] || null;
+        // resolveMentionsForText checks the LID contact row FIRST, and a LID
+        // row usually holds only a push_name. When it hands back a phone,
+        // re-resolve against that phone JID so a real saved name wins — the
+        // same precedence the message bubbles apply.
+        if (!pn && row?.phone) {
+          const phoneDigits = String(row.phone).replace(/[^0-9]/g, "");
+          if (phoneDigits && phoneDigits !== target) {
+            const better = await resolveMentionsForText(
+              this.id,
+              `@${phoneDigits}`,
+              chatId
+            );
+            if (better?.[0]?.name) row = better[0];
+          }
+        }
+        name = row?.name || null;
+      } catch {
+        name = null;
+      }
+    }
+    // In-memory saved names only if the DB gave us nothing at all.
+    if (!name) {
+      for (const k of keys) {
+        name = this.savedNames.get(k) || this.contactNames.get(k) || null;
+        if (name) break;
+      }
+    }
+    this._presenceNames.set(participant, {
+      name,
+      exp: Date.now() + PRESENCE_NAME_TTL_MS,
+    });
+    return name;
+  }
+
+  /**
+   * Ask WhatsApp to stream presence for a chat. Required before any
+   * presence.update arrives for that JID. Cheap and idempotent, but tracked in
+   * a Set so a chat the agent flips between doesn't re-subscribe on every
+   * switch — that would be needless traffic on a number we keep low-profile.
+   */
+  /**
+   * Post-connect presence setup: go "available" (WhatsApp withholds contacts'
+   * presence from an offline client) and subscribe to the most recent chats so
+   * the sidebar can show "X is typing…" without the chat being open.
+   *
+   * Capped at WA_PRESENCE_SUBS_MAX. Subscribing to every chat on a large
+   * account is a burst of traffic that makes a number look automated, and the
+   * sidebar only ever renders the top slice anyway.
+   */
+  async _bootstrapPresence() {
+    if (!this.sock || !this.connected) return;
+    try {
+      await this.sock.sendPresenceUpdate("available");
+    } catch (e) {
+      this.log?.debug({ err: e?.message }, "wa_presence_available_failed");
+    }
+    try {
+      const { getAllChats } = await import("../../db.js");
+      const chats = await getAllChats(this.id);
+      const targets = chats.slice(0, WA_PRESENCE_SUBS_MAX);
+      for (const c of targets) await this.subscribePresence(c.id);
+      this.log?.info(
+        { sessionId: this.id, subscribed: this._presenceSubs.size },
+        "wa_presence_subscribed"
+      );
+    } catch (e) {
+      this.log?.debug({ err: e?.message }, "wa_presence_bulk_subscribe_failed");
+    }
+  }
+
+  async subscribePresence(chatId) {
+    if (!chatId || !this.sock || !this.connected) return;
+    if (chatId.endsWith("@lid") || chatId.endsWith("@bot")) return;
+    if (this._presenceSubs.has(chatId)) return;
+    this._presenceSubs.add(chatId);
+    try {
+      await this.sock.presenceSubscribe(chatId);
+    } catch (e) {
+      // Never fatal — a failed subscribe just means no typing dots.
+      this._presenceSubs.delete(chatId);
+      this.log?.debug({ err: e?.message, chatId }, "wa_presence_subscribe_failed");
+    }
+  }
+
   // Bounded setter for `lidToPn`. Evicts the oldest entry (Map iteration
   // order is insertion order) before adding a new one beyond LID_CACHE_MAX.
   // Used everywhere a LID→PN mapping is learned so the Map cannot grow
@@ -847,7 +1053,12 @@ class WhatsAppSession {
       !this._lidPhonePersisted.has(lid)
     ) {
       this._lidPhonePersisted.add(lid);
-      setContactPhone(this.id, lid, pn.split("@")[0]).catch(() => {});
+      // Strip the device suffix (`...:0@s.whatsapp.net`) — persisting it
+      // concatenates the device index onto the number (919890848294 -> 
+      // 9198908482940) and every later format/compare is then wrong.
+      setContactPhone(this.id, lid, pn.split("@")[0].split(":")[0]).catch(
+        () => {}
+      );
     }
     // Carry an admin custom-name from a renamed LID onto the freshly-learned
     // phone JID so a member labelled while "Unknown" (LID-only) shows that name
@@ -928,6 +1139,32 @@ class WhatsAppSession {
   // done in a previous process still propagate onto the phone JID the next
   // time the member's LID->PN mapping is learned. One small SELECT (renamed
   // LID members only). Runs in start() right after the LID->PN warmer.
+  /**
+   * Boot-load saved contact names into the live maps.
+   *
+   * `savedNames` / `contactNames` were previously filled ONLY by Baileys
+   * `contacts.*` events, so after every restart they sat empty until WhatsApp
+   * re-emitted a contact. A live message from a saved contact therefore
+   * rendered as "+phone ~pushName" while a REST refetch of the same message
+   * showed the saved name — the exact read-path/emit-path divergence
+   * CLAUDE.md warns about. Loading them here keeps the two identical from the
+   * first message after boot.
+   */
+  async _loadSavedNames() {
+    try {
+      const rows = await getAllSavedNames(this.id);
+      for (const r of rows) {
+        if (!r.jid || !r.savedName) continue;
+        this.savedNames.set(r.jid, r.savedName);
+        // Custom names win; never let a saved name clobber an admin rename.
+        if (!this._customNames.has(r.jid)) this.contactNames.set(r.jid, r.savedName);
+      }
+      this.log.info({ count: rows.length }, "saved_names_loaded");
+    } catch (e) {
+      this.log.warn({ err: e?.message }, "saved_names_load_failed");
+    }
+  }
+
   async _loadCustomNames() {
     try {
       const rows = await getAllCustomNames(this.id);
@@ -1056,6 +1293,9 @@ class WhatsAppSession {
     // lost. Pure DB read, no socket dependency, so it's safe to run here.
     await this._warmLidToPnFromGroupMeta();
     await this._loadCustomNames();
+    // Order matters: custom names first, so _loadSavedNames never overwrites
+    // an admin rename in contactNames.
+    await this._loadSavedNames();
 
     this.sock = makeWASocket({
       version,
@@ -1071,7 +1311,12 @@ class WhatsAppSession {
       // desktop pairing, which unlocks the larger history sync window.
       browser: Browsers.macOS("WA Demo Portal"),
       syncFullHistory: true,
-      markOnlineOnConnect: false,
+      // Presence: the paired number announces itself as available. WhatsApp
+      // only streams contacts' presence (typing / recording) to a client that
+      // is itself online, so this is the price of typing indicators — the
+      // number now shows as online to contacts and its last-seen updates.
+      // Flip back to false (and drop the sendPresenceUpdate on open) to undo.
+      markOnlineOnConnect: true,
       // Per-session group metadata cache; populated/refreshed in group event
       // handlers. Skips an XMPP round-trip on every outbound group message.
       cachedGroupMetadata: async (jid) => this.groupCache.get(jid),
@@ -1145,6 +1390,7 @@ class WhatsAppSession {
     onEv("message-receipt.update", (u) => this._onReceiptUpdate(u));
     onEv("messages.upsert", (p) => this._onMessagesUpsert(p));
     onEv("call", (calls) => this._onCall(calls));
+    onEv("presence.update", (u) => this._onPresenceUpdate(u));
 
     this._startWatchdog();
     await updateSessionStatus(this.id, "connecting");
@@ -1383,6 +1629,13 @@ class WhatsAppSession {
       this._connectStartedAt = null;
       // Track when we went online so the next close can report uptime.
       this._connectedAt = Date.now();
+      // Presence subscriptions die with the old socket — start clean, then
+      // announce availability and re-subscribe so typing indicators survive a
+      // reconnect without an agent having to reopen every chat.
+      this._presenceSubs.clear();
+      this._bootstrapPresence().catch((e) =>
+        this.log?.debug({ err: e?.message }, "wa_presence_bootstrap_failed")
+      );
       this.emit("ready", { sessionId: this.id });
       // Flush any sends that queued while this session was offline. Fire-and-
       // forget — the periodic server.js drain is the backstop if this misses.
@@ -3081,8 +3334,13 @@ class WhatsAppSession {
       }
     }
     const pushName = m.pushName || "";
+    // Order mirrors the read path's COALESCE exactly (admin rename -> the
+    // person's OWN WhatsApp profile name -> the phone's address-book name).
+    // `contactNames` is the saved-name map, so it now ranks BELOW pushName.
+    // Keep these two in lockstep: if they diverge, a live bubble paints a
+    // different name than the REST refetch of the same row.
     const senderName =
-      this._customNames.get(sender) || this.contactNames.get(sender) || pushName || null;
+      this._customNames.get(sender) || pushName || this.contactNames.get(sender) || null;
     // Mirror the REST read's `sender_is_saved` on the LIVE path: true when the
     // sender has a real saved identity (admin custom OR address-book/verified/
     // notify name), NOT merely a Baileys push_name. The frontend gates the
@@ -3769,12 +4027,17 @@ class SessionManager {
       registerPendingAttribution(id, senderProfile);
     }
 
-    // Only image/document/audio(voice) payloads carry a re-persistable buffer
+    // Only image/video/document/audio(voice) payloads carry a re-persistable buffer
     // the outbox can durably stash + replay. Other payload shapes (vCard
     // contacts, location, forwarded protos) are NOT queueable — they keep the
     // original behavior (throw 503 offline / rethrow on error) so
     // contact/location/forward send routes are byte-for-byte unchanged.
-    const queueable = !!(payload.image || payload.document || payload.audio);
+    const queueable = !!(
+      payload.image ||
+      payload.video ||
+      payload.document ||
+      payload.audio
+    );
 
     if (!sess?.sock || !sess.connected) {
       if (!queueable) {
@@ -3813,16 +4076,26 @@ class SessionManager {
    */
   async _enqueueMedia(sessionId, chatId, id, payload, senderProfile) {
     const isImage = !!payload.image;
+    const isVideo = !!payload.video;
     const isAudio = !!payload.audio;
-    const buffer = payload.image || payload.document || payload.audio;
-    const mediaKind = isImage ? "image" : isAudio ? "audio" : "document";
+    const buffer =
+      payload.image || payload.video || payload.document || payload.audio;
+    const mediaKind = isImage
+      ? "image"
+      : isVideo
+        ? "video"
+        : isAudio
+          ? "audio"
+          : "document";
     const mime =
       payload.mimetype ||
       (isImage
         ? "image/jpeg"
-        : isAudio
-          ? "audio/ogg; codecs=opus"
-          : "application/octet-stream");
+        : isVideo
+          ? "video/mp4"
+          : isAudio
+            ? "audio/ogg; codecs=opus"
+            : "application/octet-stream");
     const filename = payload.fileName || null;
     const caption = payload.caption || "";
     // ext: prefer the real filename extension, else the mime subtype.
@@ -3856,6 +4129,78 @@ class SessionManager {
         : {}),
       senderProfile,
     });
+  }
+
+  /**
+   * Batch-resolve WhatsApp privacy LIDs to real phone JIDs.
+   *
+   * Baileys 7 keeps a signed LID<->PN mapping in the Signal store
+   * (`sock.signalRepository.lidMapping`), populated from the encrypted session
+   * material. It is the ONLY way to get a phone number for a group participant
+   * whose `pn` comes back null in group metadata — which is every member of a
+   * privacy-LID group who has never sent us a message.
+   *
+   * Results are folded into the live `lidToPn` cache and returned as a Map so
+   * the caller can also persist them. Never throws: an unmapped LID, an older
+   * Baileys build without the store, or a store error all degrade to "no phone
+   * known", exactly as before.
+   */
+  async resolveLidsToPns(sessionId, lids) {
+    const out = new Map();
+    const sess = this.sessions.get(sessionId);
+    const store = sess?.sock?.signalRepository?.lidMapping;
+    const list = [...new Set((lids || []).filter((j) => j && j.endsWith("@lid")))];
+    if (!list.length) return out;
+
+    // Anything already cached needs no round-trip.
+    const missing = [];
+    for (const lid of list) {
+      const hit = sess?.lidToPn?.get(lid);
+      if (hit) out.set(lid, hit);
+      else missing.push(lid);
+    }
+    if (!missing.length || !store) return out;
+
+    try {
+      let pairs = null;
+      if (typeof store.getPNsForLIDs === "function") {
+        pairs = await store.getPNsForLIDs(missing);
+      } else if (typeof store.getPNForLID === "function") {
+        // Older shape — one call per LID, still bounded by `missing`.
+        pairs = [];
+        for (const lid of missing) {
+          const pn = await store.getPNForLID(lid);
+          if (pn) pairs.push({ lid, pn });
+        }
+      }
+      for (const m of pairs || []) {
+        if (!m?.lid || !m?.pn) continue;
+        if (!String(m.pn).endsWith("@s.whatsapp.net")) continue;
+        // Normalise away the device suffix HERE, at the single point the
+        // mapping enters the app. The Signal store returns
+        // `919670674595:0@s.whatsapp.net`, but every contacts row, message
+        // sender and avatar key uses the bare `919670674595@s.whatsapp.net`
+        // — so leaving the suffix on makes every downstream lookup miss and
+        // a member with a perfectly good saved name resolves to nothing.
+        const pn = String(m.pn).replace(/:\d+(?=@)/, "");
+        out.set(m.lid, pn);
+        sess?._cacheLid?.(m.lid, pn);
+      }
+      sess?.log?.debug(
+        { asked: missing.length, resolved: out.size },
+        "lid_pn_batch_resolved"
+      );
+    } catch (e) {
+      sess?.log?.debug({ err: e?.message }, "lid_pn_batch_failed");
+    }
+    return out;
+  }
+
+  /** Subscribe one chat to WhatsApp presence (typing) for a live session. */
+  async subscribePresence(sessionId, chatId) {
+    const sess = this.sessions.get(sessionId);
+    if (!sess) return;
+    await sess.subscribePresence(chatId);
   }
 
   // ----- Outbox drain executors (called by outbox.drainOutbox) -----
@@ -3897,6 +4242,12 @@ class SessionManager {
       let payload;
       if (entry.mediaKind === "image") {
         payload = { image: buffer, caption: entry.caption || "" };
+      } else if (entry.mediaKind === "video") {
+        payload = {
+          video: buffer,
+          mimetype: entry.mime || "video/mp4",
+          caption: entry.caption || "",
+        };
       } else if (entry.mediaKind === "audio") {
         // Rebuild the exact voice payload the live /send/voice path uses —
         // ptt:true + the preserved duration/waveform so the replay is still a

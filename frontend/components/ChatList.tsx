@@ -5,6 +5,7 @@ import type { Chat, ChatStatus } from "@/lib/types";
 import { formatMessageTime } from "@/lib/datetime";
 import { prettyChatName, chatInitials, formatMessagePreview } from "@/lib/sender";
 import { useViewingByChat } from "@/lib/hooks/useViewingByChat";
+import { useWaTyping } from "@/lib/hooks/useWaTyping";
 import { useNotifications } from "@/lib/hooks/useNotifications";
 import Avatar from "./Avatar";
 
@@ -74,6 +75,9 @@ export default function ChatList({
   onToggleSelect?: (id: string) => void;
 }) {
   const { viewersFor } = useViewingByChat();
+  // WhatsApp-side typing (the contact, not a teammate) — replaces the message
+  // preview with "typing…" the way WhatsApp Web does.
+  const waTyping = useWaTyping();
   // Per-employee unread (from NotificationProvider). Replaces the shared
   // chats.unread for the badge so each agent sees their own count.
   const { unreadByChat } = useNotifications();
@@ -154,8 +158,37 @@ export default function ChatList({
                   </div>
                   <div className="flex items-center justify-between mt-0.5 gap-2">
                     <div className="flex items-center gap-1 min-w-0 flex-1 text-[13.5px] text-wa-text-muted">
-                      {c.lastFromMe && <PreviewTick status={c.lastStatus} />}
-                      <span className="truncate">{formatMessagePreview(c)}</span>
+                      {waTyping[c.id]?.length ? (
+                        <span className="truncate text-status-online font-medium">
+                          {(() => {
+                            const list = waTyping[c.id];
+                            const verb = list[0].recording
+                              ? "recording audio…"
+                              : "typing…";
+                            // A 1:1 row is already titled with the contact's
+                            // name, so the bare verb is right there. In a group
+                            // the row title is the GROUP, so name who it is —
+                            // and name all of them when several are typing.
+                            if (!c.isGroup) return verb;
+                            const names = list
+                              .map((t) => t.name)
+                              .filter(Boolean) as string[];
+                            if (names.length === 0) return verb;
+                            if (names.length === 1)
+                              return `${names[0]} is ${verb}`;
+                            if (names.length === 2)
+                              return `${names[0]} and ${names[1]} are ${verb}`;
+                            return `${names[0]} and ${names.length - 1} others are ${verb}`;
+                          })()}
+                        </span>
+                      ) : (
+                        <>
+                          {c.lastFromMe && <PreviewTick status={c.lastStatus} />}
+                          <span className="truncate">
+                            {formatMessagePreview(c)}
+                          </span>
+                        </>
+                      )}
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       {viewers.length > 0 && (

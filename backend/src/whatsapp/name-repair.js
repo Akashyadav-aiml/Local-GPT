@@ -2,7 +2,7 @@
 //
 // THE PROBLEM. Incoming/group display names are resolved at READ TIME by
 // getMessages (backend/db.js) via:
-//   COALESCE(ct.custom_name, ct.name, ct.push_name, ct.verified_name,
+//   COALESCE(ct.custom_name, ct.push_name, ct.name, ct.verified_name,
 //            ct.notify, m.push_name, '+'||phone)
 // LEFT JOIN contacts ct ON ct.jid = m.sender AND ct.jid <> m.chat_id.
 // "WhatsApp System" / "Unknown" is the FRONTEND fallback when that COALESCE
@@ -50,7 +50,7 @@ const CANDIDATE_WHERE = `
   AND m.sender <> m.chat_id
   AND (m.sender LIKE '%@s.whatsapp.net' OR m.sender LIKE '%@lid')
   AND m.push_name IS NOT NULL AND m.push_name <> ''
-  AND COALESCE(ct.custom_name, ct.name, ct.push_name, ct.verified_name, ct.notify) IS NULL`;
+  AND COALESCE(ct.custom_name, ct.push_name, ct.name, ct.verified_name, ct.notify) IS NULL`;
 
 const JOIN = `
   LEFT JOIN contacts ct

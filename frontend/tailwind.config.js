@@ -98,6 +98,8 @@ module.exports = {
           link:      "var(--wa-tick-read)",
           hover:     "var(--wa-hover)",
           chat:      "var(--wa-wallpaper)",
+          "emoji-panel": "var(--wa-emoji-panel)",
+          "emoji-line":  "var(--wa-emoji-line)",
         },
       },
       fontFamily: {
