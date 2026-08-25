@@ -26,6 +26,12 @@ export default function QRLogin({
   const [qr, setQr] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Server-side session status ('resuming' | 'connecting' | 'pending' | ...).
+  // A session that already holds valid creds is RESUMING, not pairing — no QR
+  // will ever be emitted for it, because Baileys only produces one when there
+  // is no session to restore. Without this the pane sat on "Generating QR…"
+  // forever and told the admin to scan a code that could not appear.
+  const [sessionStatus, setSessionStatus] = useState<string | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -49,9 +55,11 @@ export default function QRLogin({
           connected: boolean;
           qr: string | null;
           hasQR: boolean;
+          status?: string | null;
         }>("/api/wa/company");
         if (!alive) return;
         setError(null);
+        setSessionStatus(s.status ?? null);
         if (s.connected) {
           onReady();
           return;
@@ -112,6 +120,40 @@ export default function QRLogin({
     } finally {
       if (mountedRef.current) setRefreshing(false);
     }
+  }
+
+  // Reconnecting, not pairing: the server still holds valid creds and is
+  // retrying the handshake. Showing "scan this QR" here is actively wrong —
+  // there is nothing to scan, and a destructive re-pair would wipe history.
+  const reconnecting =
+    !qr && (sessionStatus === "resuming" || sessionStatus === "connecting");
+
+  if (reconnecting) {
+    return (
+      <div className="flex-1 flex items-center justify-center bg-wa-panel overflow-y-auto">
+        <div className="w-full max-w-md px-6 py-8 flex flex-col items-center text-center">
+          <RefreshCw size={28} className="animate-spin text-text-accent mb-4" />
+          <h2 className="text-[20px] font-light text-wa-text tracking-tight mb-2">
+            Connecting to WhatsApp…
+          </h2>
+          <p className="text-[13px] text-wa-text-muted leading-relaxed">
+            WhatsApp is currently refusing connections from this server, so the
+            portal is retrying automatically. This is a temporary limit on
+            WhatsApp&apos;s side and normally clears on its own.
+          </p>
+          <p className="mt-3 text-[13px] text-wa-text-muted leading-relaxed">
+            If a pairing code is required, it will appear here automatically —
+            there is nothing to scan until then.
+          </p>
+          <p className="mt-4 text-[12px] text-text-disabled">
+            Please don&apos;t press Disconnect or Repair while this is showing.
+          </p>
+          {error && (
+            <p className="mt-4 text-[12px] text-red-400">{error}</p>
+          )}
+        </div>
+      </div>
+    );
   }
 
   return (
