@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/img/favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="/img/apple-touch-icon.png">
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/site.css">
+  <link rel="stylesheet" href="/css/admin.css">
+  <script src="/js/theme.js"></script>
+  <title>{{COMPANY}}</title>
+  <meta name="robots" content="noindex">
+</head>
+<body class="app">
+  <div class="top-progress" aria-hidden="true"></div>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="admin-top">
+    <div class="wrap">
+      <div class="status" id="top-status" hidden>
+        <span id="google-status"></span>
+        <span id="who"></span>
+        <a href="/" target="_blank" rel="noopener" id="view-booking">View booking page</a>
+      </div>
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-pressed="false" aria-label="Dark theme" title="Switch to dark theme"><svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></svg><svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 13.4A8.6 8.6 0 1 1 10.6 3.5a6.8 6.8 0 0 0 9.9 9.9z"/></svg></button>
+    </div>
+  </header>
+  <div id="app"></div>
+  <div class="toast" role="status" aria-live="polite" id="toast" hidden></div>
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-body"></p>
+    <div class="form-actions">
+      <button type="button" class="btn btn-danger" id="confirm-yes"></button>
+      <button type="button" class="btn btn-quiet" id="confirm-no">Keep it</button>
+    </div>
+  </dialog>
+  <script src="/js/common.js"></script>
+  <script src="/js/pickers.js"></script>
+  <script src="/js/admin.js"></script>
+</body>
+</html>

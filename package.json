@@ -4,11 +4,12 @@
   "private": true,
   "description": "WhatsApp demo integration — backend + frontend launcher",
   "scripts": {
-    "install:all": "npm install && npm --prefix backend install && npm --prefix frontend install",
+    "install:all": "npm install && npm --prefix backend install && npm --prefix frontend install && npm --prefix \"Meet Scheduler\" install",
     "dev:backend": "npm --prefix backend run dev",
     "dev:frontend": "npm --prefix frontend run dev",
-    "dev": "concurrently -n backend,frontend -c cyan,magenta \"npm:dev:backend\" \"npm:dev:frontend\"",
-    "start": "concurrently -n backend,frontend -c cyan,magenta \"npm:dev:backend\" \"npm:dev:frontend\"",
+    "dev:meet": "npm --prefix \"Meet Scheduler\" run dev",
+    "dev": "concurrently -n backend,frontend,meet -c cyan,magenta,yellow \"npm:dev:backend\" \"npm:dev:frontend\" \"npm:dev:meet\"",
+    "start": "concurrently -n backend,frontend,meet -c cyan,magenta,yellow \"npm:dev:backend\" \"npm:dev:frontend\" \"npm:dev:meet\"",
     "media:cleanup": "node --env-file=backend/.env backend/scripts/media-cleanup.js",
     "media:cleanup:dry": "DRY_RUN=1 node --env-file=backend/.env backend/scripts/media-cleanup.js"
   },
