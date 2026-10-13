@@ -40,9 +40,9 @@ export default function PresenceCard() {
     getMyPresence()
       .then((p) => {
         if (!alive) return;
-        // Reflect the MANUAL toggle choice; fall back to live status only when
-        // the user has never toggled. The card no longer tracks socket churn.
-        setStatus(p.manual_status ?? p.status);
+        // Reflect the MANUAL toggle choice. Never toggled means online (the
+        // notification gate's default), not whatever the socket status was.
+        setStatus(p.manual_status ?? "online");
         setSince(p.since);
       })
       .catch(() => {});

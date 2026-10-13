@@ -21,6 +21,7 @@ import {
   BarChart3,
   Newspaper,
   RefreshCw,
+  CalendarClock,
 } from "lucide-react";
 
 type NavItem = {
@@ -51,6 +52,12 @@ const MENU: NavItem[] = [
 ];
 const NAV: NavItem[] = [];
 const ADMIN_NAV: NavItem[] = [];
+// Pinned to the bottom of the sidebar, under the main menu. Meetings is the
+// Google Meet scheduler (/meetings frames Meet Scheduler at /meet); every user
+// has their own dashboard there, so it is not adminOnly.
+const BOTTOM_NAV: NavItem[] = [
+  { href: "/meetings", label: "Meetings", icon: CalendarClock },
+];
 
 const STORAGE_KEY = "portal-sidebar-collapsed";
 
@@ -137,35 +144,43 @@ export function Sidebar({
           />
         )}
       </Link>
-      {items.map((it) => {
-        const Icon = it.icon;
-        const active = isActive(it);
-        return (
-          <Link
-            key={it.href}
-            href={it.href}
-            onClick={onMobileClose}
-            title={collapsed ? it.label : undefined}
-            aria-label={it.label}
-            className={clsx(
-              "group flex items-center gap-3 px-3 py-2 rounded-lg transition-colors text-sm font-medium",
-              active
-                ? "bg-text-accent/10 text-text-accent"
-                : "text-text-secondary hover:bg-bg-elevated hover:text-text-primary",
-            )}
-          >
-            <Icon size={18} strokeWidth={active ? 2.2 : 1.8} className="shrink-0" />
-            {!collapsed && <span className="truncate">{it.label}</span>}
-            {active && !collapsed && (
-              <motion.span
-                layoutId="active-pill"
-                className="ml-auto w-1.5 h-1.5 rounded-full bg-text-accent"
-              />
-            )}
-          </Link>
-        );
-      })}
+      {items.map(navLink)}
     </>
+  );
+
+  function navLink(it: NavItem) {
+    const Icon = it.icon;
+    const active = isActive(it);
+    return (
+      <Link
+        key={it.href}
+        href={it.href}
+        onClick={onMobileClose}
+        title={collapsed ? it.label : undefined}
+        aria-label={it.label}
+        className={clsx(
+          "group flex items-center gap-3 px-3 py-2 rounded-lg transition-colors text-sm font-medium",
+          active
+            ? "bg-text-accent/10 text-text-accent"
+            : "text-text-secondary hover:bg-bg-elevated hover:text-text-primary",
+        )}
+      >
+        <Icon size={18} strokeWidth={active ? 2.2 : 1.8} className="shrink-0" />
+        {!collapsed && <span className="truncate">{it.label}</span>}
+        {active && !collapsed && (
+          <motion.span
+            layoutId="active-pill"
+            className="ml-auto w-1.5 h-1.5 rounded-full bg-text-accent"
+          />
+        )}
+      </Link>
+    );
+  }
+
+  const renderBottom = (
+    <div className="shrink-0 px-2 py-3 space-y-1 border-t border-border-subtle">
+      {BOTTOM_NAV.map(navLink)}
+    </div>
   );
 
   return (
@@ -214,6 +229,7 @@ export function Sidebar({
           </button>
         </div>
         <nav className="flex-1 px-2 py-4 space-y-1 overflow-y-auto">{renderItems}</nav>
+        {renderBottom}
       </aside>
 
       {/* Mobile drawer */}
@@ -248,6 +264,7 @@ export function Sidebar({
                 </div>
               </div>
               <nav className="flex-1 px-2 py-4 space-y-1 overflow-y-auto">{renderItems}</nav>
+              {renderBottom}
             </motion.aside>
           </>
         )}

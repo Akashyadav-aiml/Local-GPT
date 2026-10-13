@@ -2,13 +2,23 @@
 
 > **Audience:** engineers, ops, and architects working on the 4XBO Portal.
 > **Scope:** the full system — backend, frontend, data, realtime, WhatsApp engine, deployment, and operations.
-> **Companion docs:** `CLAUDE.md` (working contract + load-bearing conventions), `README.md` (quick-start), `project.md` (product spec), `IMPLEMENTATION_PLAN.md` (the 24×7 persistence north star), `docs/deploy.md`, `docs/runbook.md`, `docs/backup-restore.md`.
+> **Companion docs:** `CLAUDE.md` (working contract + load-bearing conventions), `README.md` (quick-start), `project.md` (product spec), `IMPLEMENTATION_PLAN.md` (the 24×7 persistence north star), `docs/deploy.md`, `docs/runbook.md`, `docs/backup-restore.md`, `FCM_PUSH.md`, `ANDROID_CAPACITOR.md`, `desktop/README.md`, `Meet Scheduler/CLAUDE.md`.
 
 ---
 
 ## 1. What this system is
 
-**4XBO Portal** is an internal operations portal built around a **single shared company WhatsApp inbox**. Multiple employees ("agents") read and reply to one company WhatsApp number from one web app, with multi-agent collaboration (chat claiming, advisory typing locks, internal notes), a support-CRM layer (status, tags, mute, SLA), an employee/HR directory, role-based access control, an audit trail, real-time presence, and PWA push notifications.
+**4XBO Portal** is an internal operations portal built around a **single shared company WhatsApp inbox**. Multiple employees ("agents") read and reply to one company WhatsApp number from one web app. Around the inbox it provides:
+- multi-agent collaboration: chat claiming, advisory typing locks, internal notes, teammate @mentions;
+- a support-CRM layer: status, tags, per-user mute, SLA;
+- an employee/HR directory, role-based access control and an audit trail;
+- real-time presence;
+- notifications: in-app, Web Push, and FCM for the Android app;
+- an internal Issues board;
+- a Forex-news broadcaster to WhatsApp groups;
+- a Meetings page that frames the separate Meet Scheduler app.
+
+Thin Capacitor-Android and Tauri-desktop shells wrap the live prod site.
 
 The defining architectural goal is **24×7 durability**: the WhatsApp connection and message persistence run entirely in the backend, **decoupled from any browser**. The phone can be linked once; messages keep flowing into PostgreSQL whether or not anyone has the web app open. The frontend is a *view* over that durable store, never the source of truth.
 
@@ -24,10 +34,14 @@ The defining architectural goal is **24×7 durability**: the WhatsApp connection
 | Employee directory + departments (HR) | `/employees`, `/admin/departments` |
 | RBAC (admin / operator / employee), audit log, login lockout | auth layer + `/admin/*` |
 | Real-time presence + admin activity tracking | `/admin/presence`, `/admin/activity` |
-| Notifications (in-app sound/popup + Web Push to mobile/desktop) | global provider + `/api/push` |
+| Notifications (in-app sound/popup + Web Push + FCM to the Android app) | global provider + `/api/push` |
 | System health + WhatsApp connection-status observability | `/admin/system-health`, `/admin/whatsapp-status` |
 | Transcript export (CSV) | export API |
 | CSV/audit export, connection-event audit | admin APIs |
+| Issues board (internal tracker, comments, admin status) | `/issues` |
+| Forex News broadcaster (calendar scrape + daily group broadcast) | `/news-bot` (admin) |
+| Meetings (Google Meet booking via the framed Meet Scheduler) | `/meetings` |
+| Native apps (Capacitor Android + FCM, Tauri Windows) | thin shells around the live site |
 
 ### Roles
 
@@ -53,10 +67,13 @@ The defining architectural goal is **24×7 durability**: the WhatsApp connection
 | **Database** | PostgreSQL 14+ (UTF8 strongly recommended) |
 | **Realtime** | Socket.IO with `connectionStateRecovery` (2 min), cookie-auth middleware, room fan-out |
 | **Auth** | bcrypt (`bcryptjs`, cost 12) + server-side pepper, httpOnly session cookie, CSRF double-submit |
-| **Push** | Web Push (VAPID) via `web-push`, service worker, PWA manifest |
+| **Push** | Web Push (VAPID) via `web-push`, service worker, PWA manifest; FCM via `firebase-admin` for the Android app |
 | **Media** | `sharp` (image processing/avatars), Multer (uploads), on-disk media cache |
-| **Logging** | `pino` (structured JSON, PII-redacted, no-op Baileys logger) |
+| **Logging** | `pino` (structured JSON, PII-redacted; Baileys' own logging silenced) |
 | **Process mgr** | PM2 (single-instance fork, graceful SIGTERM) — `ecosystem.config.cjs` |
+| **Voice notes** | `ffmpeg-static` (WebM/Opus → Ogg/Opus PTT remux) |
+| **Native shells** | Capacitor (Android), Tauri v2 (Windows) |
+| **Meetings sidecar** | `Meet Scheduler/`: Node ≥ 22.5 (`node:sqlite`), Express 5, Google Calendar/Gmail APIs |
 
 Frontend libraries already vendored (prefer before adding new): `sonner` (toasts), `lucide-react` (icons), `framer-motion`, `recharts`, `clsx`, `emoji-mart` + `@emoji-mart/data` + `@emoji-mart/react`.
 
@@ -108,7 +125,12 @@ Frontend libraries already vendored (prefer before adding new): `sonner` (toasts
                        └──────────────┘   └──────────────┘
 ```
 
-**Key invariant:** the WhatsApp engine and persistence pipeline live in the backend and run independently of browser sessions. Socket.IO is a *realtime nudge*; PostgreSQL is the *source of truth*; the four persistent volumes hold the durable side-state (Baileys creds, media, uploads, dead-letter queue).
+**Key invariant:** the WhatsApp engine and persistence pipeline live in the backend and run independently of browser sessions. Socket.IO is a *realtime nudge*; PostgreSQL is the *source of truth*. The persistent volumes (§5) hold the durable side-state: Baileys creds, media, uploads/outbox buffers, the DLQ and outbox JSONL, and employee avatars.
+
+**Sidecar and shells:**
+- The Next.js frontend also proxies `/meet/*` to the separate **Meet Scheduler** process (`:3100`, with its own SQLite DB; §16). In portal mode the scheduler validates the portal cookie by calling the backend's `GET /api/auth/me` server-to-server.
+- The Capacitor Android app and the Tauri desktop app (§13) are WebViews pointed at the live prod site; they bundle no backend.
+- OS push fans out through Web Push (browsers/PWA) and FCM (the Android app).
 
 ---
 
@@ -116,67 +138,106 @@ Frontend libraries already vendored (prefer before adding new): `sonner` (toasts
 
 ```
 4xbo-chat/
-├── package.json                 # root: concurrently runner + media:cleanup scripts
-├── ecosystem.config.cjs         # PM2 prod runner (fork, autorestart, kill_timeout 30s)
-├── start.bat                    # Windows dev launcher (env seed, PG ping, browser open)
+├── package.json                 # root: concurrently runner (backend,frontend,meet) + media:cleanup scripts
+├── ecosystem.config.cjs         # PM2 prod runner: whatsapp-backend, portal-frontend, meet-scheduler (fork, kill_timeout 30s)
+├── start.bat / stop.bat         # Windows launcher/teardown (PM2 prod profile + Docker `wa-postgres`)
+├── releases/                    # TRACKED prebuilt binaries: Android APK + Windows NSIS installer (§13.3)
 │
 ├── backend/                     # Node + Express + Socket.IO + Baileys
-│   ├── server.js                # HTTP + Socket.IO + media static + boot phases + shutdown + DLQ scheduling
-│   ├── db.js                    # PG pool; chats/messages helpers; safeText; reactions/edits; purge
-│   ├── package.json             # type:module; baileys 7, express, socket.io, pg, pino, sharp, web-push
-│   ├── scripts/                 # media-cleanup.js (uploads sweep), reset-admin-password.mjs
+│   ├── server.js                # HTTP + Socket.IO handlers + /media + /healthz,/readyz + boot phases + shutdown + background jobs (not valid UTF-8)
+│   ├── db.js                    # PG pool; initSchema (chats/messages/contacts + Phase 2A/2B/2C tables); helpers; safeText (not valid UTF-8)
+│   ├── package.json             # baileys 7, express, socket.io, pg, pino, sharp, web-push, firebase-admin, ffmpeg-static
+│   ├── scripts/                 # media-cleanup.js, media-sweep.js, reset-admin-password.mjs
 │   └── src/
 │       ├── index.js             # Phase 1 mount (auth + HR + presence routers)
-│       ├── auth/                # config (env gates), sessions, lockout, audit, bootstrap admin
+│       ├── auth/                # config (env gates, cookies), sessions, lockout, audit, bootstrap admin
 │       ├── routes/              # auth, users, system (health/realtime/stats), agent-performance
-│       ├── hr/                  # employees, departments, activity, avatar upload
-│       ├── presence/            # online/offline tracking + presence log
+│       ├── hr/                  # employees, departments, activity, avatar upload (HR_AVATAR_DIR)
+│       ├── presence/            # online/offline tracking + presence log + manual-status gate
 │       ├── middleware/          # requireAuth, requireCsrf, requireRole, rateLimit, securityHeaders, jsonErrorFallback
 │       ├── realtime/            # presence-bridge.js (io/userSockets seam for services)
-│       ├── notifications/       # service (shouldNotify/maybeEmitNotification), db, routes, push, push-routes
-│       └── whatsapp/            # the WhatsApp engine + all wa/* routers (see §7)
+│       ├── notifications/       # service (shouldNotify/evaluatePushPolicy/maybeEmitNotification), db, routes, push, push-routes, fcm
+│       ├── issues/              # Issues board (db, routes) — §14
+│       ├── news/                # Forex News (db, routes, service) — §15
+│       └── whatsapp/            # the WhatsApp engine + all wa/* routers (see §6, §7)
 │
 ├── frontend/                    # Next.js 14 App Router
-│   ├── next.config.js           # /api,/media,/socket.io rewrites to BACKEND_URL; security headers
+│   ├── next.config.js           # rewrites (/api,/media,/socket.io → BACKEND_URL; /meet → MEET_URL); security headers
 │   ├── tailwind.config.js       # design tokens (text-text-*, bg-bg-*)
-│   ├── app/                     # routed pages (login, whatsapp, employees, me, admin/*, settings/*)
-│   ├── components/              # AuthGate, WhatsAppWidget, ChatList/Panel, inbox/*, shell/*, ui/*
-│   ├── lib/                     # api, auth, socket, realtime, company-session, notification-context, push + hooks/
-│   └── public/                  # sw.js (push service worker), manifest.webmanifest, icons/
+│   ├── app/                     # pages (login, whatsapp, sync, employees, issues, news-bot, meetings, me, admin/*, settings/*)
+│   ├── components/              # AuthGate, WhatsAppWidget, ChatList/Panel, ContactInfoPanel, inbox/*, issues/*, news/*, shell/*, ui/*
+│   ├── lib/                     # api, auth, socket, realtime, company-session, notification-context, push, linkify, native/ + hooks/
+│   ├── public/                  # sw.js, manifest.webmanifest, icons/, sounds/incoming.wav
+│   ├── capacitor.config.ts      # Capacitor shell (server.url → live prod) — §13.1
+│   ├── capacitor-fallback/      # bundled offline page
+│   └── android/                 # Android project (gradle)
 │
+├── desktop/                     # Tauri v2 Windows shell (own package.json, not an npm workspace) — §13.2
+├── Meet Scheduler/              # separate Google Meet booking app (Node ≥ 22.5, Express 5, SQLite in data/), own CLAUDE.md + tests — §16
+├── News Bot Md Files/           # Forex News spec (the four UPPERCASE files)
 ├── design-system/whatsapp-operations-portal/MASTER.md   # design-token source of truth
-├── docs/                        # PROJECT_OVERVIEW, deploy, runbook, backup-restore, notification-testing
-├── scripts/                     # verify-24x7.ps1, verify-push.ps1, dlq-recovery-test.mjs, backup.sh, fix-postgres.ps1, verify-production.sh
-└── specs/                       # 001-portal-auth-rbac, 003-employee-mgmt, 004-multi-session-portal (OpenAPI contracts)
+├── docs/                        # PROJECT_OVERVIEW, deploy, runbook, backup-restore, notification-testing, PROJECT_AND_RATE_LIMITING
+├── scripts/                     # verify-24x7.ps1, verify-push.ps1, dlq-recovery-test.mjs, backup.sh, purge-stale-push.sql, fix-postgres.ps1, verify-production.sh
+└── specs/                       # 001-portal-auth-rbac, 003-employee-mgmt (OpenAPI contracts), 004-multi-session-portal
 ```
 
-> **Note on missing files:** `.specify/` (constitution), `render.yaml`, `DEPLOY.md`, and `specs/005-shared-company-inbox/` are referenced historically but are **not present** in this repo and not recoverable from git history. The README still references some of these and lists Baileys 6.7 — `CLAUDE.md` and this document are the current source of truth.
+> **Note on missing files:** `.specify/` (constitution), `render.yaml`, `DEPLOY.md` and `specs/005-shared-company-inbox/` are referenced historically but are **not present** in this repo. Whether older commits hold them is unverified. The README still references some of these and lists Baileys 6.7; `CLAUDE.md` and this document are the current source of truth.
 
 ---
 
 ## 5. Backend boot sequence (`backend/server.js`)
 
-Boot is **single-shot and phase-gated**: each phase must succeed or the process calls `process.exit(1)`. This guarantees the server never binds the port in a half-initialized state.
+Boot is **single-shot and phase-gated**, but not every phase is fatal:
+- **Phases 1–2 are fatal.** `boot_auth_hr_failed` / `boot_schema_failed` → `process.exit(1)`, so the port is never bound over a half-initialized schema. A `bootstrapAdmin` error is caught and only logged.
+- **Phase 3** (`listen`) has no exit path.
+- **Phase 4 is best-effort.** Errors log `boot_resume_scan_failed` / `boot_resume_failed`, and the server keeps serving.
 
 ### Phase 0 — environment validation
-`validateBootEnv` (in `src/auth/config.js`) refuses to start when `NODE_ENV=production` and any of `AUTH_PEPPER`, `DATABASE_URL`, `FRONTEND_ORIGIN` is missing, or when `SKIP_DB=1`. `validatePushBootEnv()` exits 1 in prod if `VAPID_PUBLIC` / `VAPID_PRIVATE` / `VAPID_SUBJECT` are missing.
+`validateBootEnv` (in `src/auth/config.js`) runs first in Phase 1.
+- **Every environment:** it refuses to start when `AUTH_PEPPER` is missing or shorter than 32 chars. Dev is included.
+- **Prod** (`NODE_ENV=production`): it also requires `DATABASE_URL` and `FRONTEND_ORIGIN` and rejects `SKIP_DB=1`. When they are set, it length-checks `AUTH_RECOVERY_SECRET` (≥ 32) and `BOOTSTRAP_ADMIN_PASSWORD` (12–24).
+
+`validatePushBootEnv()` exits 1 in prod if `VAPID_PUBLIC` / `VAPID_PRIVATE` / `VAPID_SUBJECT` are missing. `validateFcmBootEnv()` is non-fatal: missing Firebase creds just log `fcm_not_configured`, and FCM becomes a no-op.
 
 ### Persistent-directory readiness (before binding the port)
-Four volume roots are resolved and **probed writable** (`boot_dir_ready` / fatal `boot_dir_unwritable`):
+`server.js` resolves `AUTH_DIR`, `UPLOAD_DIR` and `MEDIA_DIR` and **probes them writable** before listen (`ensureRequiredDir` → `boot_dir_ready` / fatal `boot_dir_unwritable`).
+
+`DLQ_DIR` is resolved separately by `dlq.js` / `outbox.js` and created lazily on first write. A bad mount therefore surfaces later as `dlq_write_failed_critical` / `outbox_write_failed_critical`, not at boot.
 
 | Env var | Dev default | Holds |
 |---|---|---|
-| `AUTH_DIR` | `backend/auth/` | Baileys multi-file creds per session — **losing this forces a fresh QR scan** |
-| `MEDIA_DIR` | `backend/media/` | cached inbound media + avatars; served by auth-gated `/media/*` |
-| `UPLOAD_DIR` | `backend/uploads/` | Multer temp + employee avatar uploads |
-| `DLQ_DIR` | `backend/dlq/` | append-only `inbound.jsonl` dead-letter queue |
+| `AUTH_DIR` | `backend/auth/` | Baileys multi-file creds per session. **Losing this forces a fresh QR scan.** |
+| `MEDIA_DIR` | `backend/media/` | Cached inbound media (`<yyyy-MM>/`) + avatars (`avatars/{groups,users}/`); served by the auth-gated `/media/*`. |
+| `UPLOAD_DIR` | `backend/uploads/` | Multer temp files + durable outbox media buffers (`outbox/`). |
+| `DLQ_DIR` | `backend/dlq/` | `inbound.jsonl` / `inbound.dead.jsonl` (DLQ) and `outbox.jsonl` / `outbox.dead.jsonl` (outbound queue). Created lazily, not boot-validated. |
+| `HR_AVATAR_DIR` | `backend/uploads/avatars` | Employee avatar uploads (`hr/photo.service.js`). Not boot-validated. |
+
+Set all of them explicitly on the VPS. Three repo-relative fallbacks remain in code:
+- `health-detector.js` falls back to `process.cwd()/auth`, not `backend/auth`.
+- `scripts/media-cleanup.js` always sweeps `<repo-root>/uploads` and ignores `UPLOAD_DIR`.
+- `photo.service.js` defaults to `backend/uploads/avatars`.
 
 ### Phase 1 — auth + HR (`mountAuthAndHr(app)` in `src/index.js`)
 `validateBootEnv` → `initAuthSchema` → `initHrSchema` → `initActivitySchema` → `initPresenceSchema` → `ensureAvatarDir` → `bootstrapAdmin` → mount `/api/auth`, `/api/users`, `/api/system`, `/api/employees`, `/api/departments`, `/api/presence`.
 
-### Phase 2 — WhatsApp + collaboration + events + notifications + push schemas (order is load-bearing)
-`initWhatsAppSessionSchema` → `initSchema` (chats/messages, FK → `whatsapp_sessions`; chats gain `claimed_by_user_id`, `claimed_at`, `status`, `resolved_at`, `resolved_by_user_id`, `muted_until`, `mute_reason`) → `initCollabSchema` (locks/notes/activity; adds `replied_by_user_id` to messages) → `initWaEventsSchema` (`wa_connection_events` audit) → `initNotificationSchema` (`notification_settings`) → `initPushSchema` (`push_subscriptions`).
-Sub-phases **2A/2B/2C** create `tags` + `chat_tags`, `canned_replies`, `customer_profiles`, and `agent_sla_daily` lazily inside their router modules at first import.
+### Phase 2 — schemas (order is load-bearing)
+The schema inits run in this order:
+
+1. `initWhatsAppSessionSchema`.
+2. `initSchema` (`backend/db.js`): chats, messages and contacts, with an FK → `whatsapp_sessions`.
+   - Chats gain `claimed_by_user_id`, `claimed_at`, `status`, `resolved_at` and `resolved_by_user_id`.
+   - Per-chat mute is **not** a chats column. It is a per-user `chat_user_prefs` row.
+   - `initSchema` also creates the Phase 2A/2B/2C tables `tags`, `chat_tags`, `canned_replies`, `customer_profiles` and `agent_sla_daily`. The router modules contain no DDL.
+3. `initCollabSchema`: locks, notes, activity and `chat_user_prefs`; adds `replied_by_user_id` to messages.
+4. `initWaEventsSchema`: `wa_connection_events`.
+5. `initNotificationSchema`: `notification_settings`.
+6. `initIssuesSchema`: `issues` + `issue_comments` (`boot_issues_schema_ready`).
+7. `initNewsSchema`: the four `news_*` tables (`boot_news_schema_ready`), followed by `checkNewsTimezone`.
+8. `initPushSchema`: `push_subscriptions`.
+9. `initFcmSchema`: `device_push_tokens` (`boot_fcm_schema_ready`).
+10. `initFcm()`: boots Firebase Admin when creds are present.
+
+`validatePushBootEnv()` (fatal in prod) and `validateFcmBootEnv()` (non-fatal) run alongside.
 
 ### Phase 3 — bind port
 `app.use(jsonErrorFallback)` is registered **last**, then `httpServer.listen(PORT, HOST)`. Default `HOST=::` (dual-stack v6+v4). On Windows `localhost` resolves to `::1` first, so a v4-only `0.0.0.0` listener costs ~200 ms TCP fallback per request — **don't change without reason** (`boot_listening`).
@@ -195,6 +256,14 @@ Background intervals started here:
 | `collabPruneActivity` | 6 h | 30-day retention |
 | `computeAgentSlaDaily` | one-shot 60 s post-boot, then every 5 min + once at 02:00 local | idempotent SLA upsert into `agent_sla_daily` |
 | watchdog | `WA_WATCHDOG_INTERVAL_MS` (30 s) | detect half-open sockets (see §6) |
+| outbox drain (`drainOutbox`) | one-shot 20 s post-boot, then every `OUTBOX_DRAIN_INTERVAL_MS` (30 s) | backstop replay of queued outbound sends (§6.10) |
+| `mediaSweepTick(MEDIA_DIR)` | every `MEDIA_SWEEP_TICK_MS` (15 min) | weekend size-based media sweep; the tick itself decides window + once-per-day (§6.11) |
+| historical name repair | per session, +30 s | `name-repair.js`; emits `repair:progress` / `repair:complete` / `history_updated` (§6.9) |
+| group LID→PN backfill | per session, +45 s, once (`app_migrations` key `backfill_group_participant_pn_v1:<sessionId>`) | `group-lid-backfill.js`; honours `DRY_RUN_GROUP_LID_BACKFILL` (§6.9) |
+| news scrape (`runNewsScrape`) | warm fetch ~20 s post-boot, then `NEWS_SCRAPE_INTERVAL_MS` (30 min) | Forex calendar scrape (§15) |
+| news session tick (`runSessionBroadcasts`) | `NEWS_SESSION_TICK_MS` (30 s) | daily auto-broadcast (§15) |
+
+Name repair and the group backfill both bulk-touch `messages`. Phase 4 is best-effort: per-session failures are logged and boot continues.
 
 ### Graceful shutdown
 `SIGTERM`/`SIGINT` → `gracefulShutdown`: `httpServer.close()` → `io.disconnectSockets(true)` → `io.close()` → `sessionManager.shutdown()` → `pool.end()`, with a 25 s hard-kill timer. PM2 wraps this with `kill_timeout: 30_000`.
@@ -212,8 +281,12 @@ One `sessionManager` is shared by every WA router. It is **multi-tenant by `sess
 - **Message retry / poll decrypt:** `getMessage` callback backed by `getMessageRaw(sessionId, jid, id)`.
 - **Reconnect:** exponential backoff 2 s → 60 s with jitter (`wa_reconnect_scheduled/_firing/_failed`).
 - **Identity change:** on `connection.open`, if `sock.user.id` ≠ stored phone → `purgeSessionData` before persisting the new number (handles phone swap).
-- **Anti-ban / privacy:** `markOnlineOnConnect: false` (phone keeps receiving pushes), `sock.rejectCall` on every call offer, only `@s.whatsapp.net` + `@g.us` JIDs persisted (LID/bot dropped at ingest), `baileysLogger` is a no-op (its real logger leaks message bodies).
-- **Send rate cap:** token-bucket `rateLimit({ capacity: SEND_RATE_CAPACITY (20), refillPerSec: SEND_RATE_REFILL_PER_SEC (5), scope:"send" })` protects the number from auto-ban.
+- **Anti-ban / privacy:**
+  - `markOnlineOnConnect: true`. It is required so WhatsApp streams contact typing presence for `wa:typing`, and it means the number shows as online to contacts.
+  - `sock.rejectCall` on every call offer.
+  - Only `@s.whatsapp.net` and `@g.us` become chats. `@lid` chat ids are **remapped** to the PN JID (via the key alt fields, `senderPn` / `participantPn`, or the `lidToPn` cache) and dropped only when unresolvable. `@bot` and status/broadcast are dropped.
+  - Baileys logging is silenced: `pino({level:"silent"})` in sessionManager, plus the no-op `baileysLogger` in `media.js`. Baileys' real logger leaks message bodies.
+- **Send rate cap:** token bucket `rateLimit({ capacity: SEND_RATE_CAPACITY (20), refillPerSec: SEND_RATE_REFILL_PER_SEC (5), scope:"send" })`. It is keyed **per user** (`u:<id>`): 20 burst + 5/s per agent, not per paired number.
 
 ### 6.2 Watchdog
 Every `WA_WATCHDOG_INTERVAL_MS` (30 s) it checks the last Baileys event time. If no event for `WA_WATCHDOG_STALE_MS` (10 min) while still believing `status=connected`, it forces `sock.end("watchdog_stale")` to trigger reconnect. This catches **half-open sockets** where TCP stays alive but no traffic flows.
@@ -227,23 +300,18 @@ Baileys event ─┬─ messages.upsert (source: "live")
                └─ messaging-history.set (source: "history")
                          │
                          ▼
-              _normalize(rawMessage)         ── drops @lid / @bot / protocol / broadcast
-                         │                       (wa_message_skipped)
+              _normalize(rawMessage)         ── remaps @lid→PN; drops unresolved lid / @bot / protocol / broadcast
+                         │                       (wa_message_skipped reason=normalize_skip)
                          ▼
               insertMessage(...)             ── INSERT ... ON CONFLICT DO NOTHING
                          │                       PK (session_id, chat_id, id)  → idempotent
               ┌──────────┴───────────┐
               │ inserted?            │ duplicate? (wa_message_duplicate)
               ▼                      ▼
-   queueMicrotask:                (no-op)
-   downloadAndPersistMedia        ── eager media (inbound, !fromMe, media types)
-              │
-              ▼
-   _persistInBackground(row)       ── only when newly inserted
-              │
-              ▼
-   maybeEmitNotification(...)      ── shouldNotify gate → new_notification + Web Push
-              │
+   setImmediate:                  (no-op)
+   _persistInBackground(row)      ── only when newly inserted
+              ├─► downloadAndPersistMedia   ── eager media (inbound, !fromMe, EAGER_MEDIA_TYPES), fire-and-forget
+              ├─► maybeEmitNotification     ── shouldNotify → socket new_notification + Web Push + FCM fan-out
               ▼
    Socket.IO emit (message / chat:update)   ── realtime nudge (socket_emit_success)
 
@@ -257,29 +325,101 @@ Baileys event ─┬─ messages.upsert (source: "live")
 - **DLQ is the only durability story** for the DB-down window. Any throwing insert path is wrapped to write to the DLQ rather than crash the Baileys handler.
 
 ### 6.4 Eager media download (`media.js`)
-For inbound messages with `type ∈ {image, video, audio, sticker, document}` and `!fromMe`, `downloadAndPersistMedia` is scheduled via `queueMicrotask`. This closes Baileys' ~14-day media-URL TTL: an employee can be offline for weeks and still view gap media because the file is already on disk. Bounded by per-session concurrency (3) + in-flight de-dup Map.
+An inbound message qualifies for eager download when all of these hold: `type ∈ {image, video, audio, sticker, document}` (`EAGER_MEDIA_TYPES`), `!fromMe`, and not already downloaded.
+
+`_persistIncomingMessage` schedules `_persistInBackground` via `setImmediate`. For qualifying messages, `_persistInBackground` kicks off `downloadAndPersistMedia` fire-and-forget: a bare `.then().catch()`, never awaited, and not `queueMicrotask`.
+
+This closes Baileys' ~14-day media-URL TTL: an employee can be offline for weeks and still view gap media, because the file is already on disk. Downloads are bounded by per-session concurrency (3) and de-duped through an in-flight Map.
 
 - **On-disk layout:** new writes partition by year-month — `$MEDIA_DIR/<yyyy-MM>/<sessionId>-<msgId>.<ext>`. Legacy flat files still resolve via `findExistingMediaFile`. `messages.media_url` stores the relative URL.
 - **One pipeline, three call sites:** the eager hook, the primary REST route (`company-routes.js`), and the legacy REST route (`server.js`) all call `downloadAndPersistMedia`. Don't reintroduce inline download logic.
 - **Serving:** `/media/*` is **auth-gated** static (requireAuth + `..` traversal guard + 30-day immutable cache). It works in `<img src>` only because `next.config.js` forwards cookies on the `/media/:path*` rewrite — hot-linking from outside 401s.
 
 ### 6.5 Avatars (`avatars.js`)
-Schedules `sock.profilePictureUrl(jid, "image")` on `chats.upsert` / `contacts.upsert` / `groups.upsert` / live inbound, with a 24 h refresh window (failures still stamp `avatar_updated_at` so privacy-restricted profiles aren't reprobed), per-session 3-parallel gate, in-flight dedup. Files land under `$MEDIA_DIR/avatars/{groups,contacts}/<safeJid>.jpg`; relative URL persists to `chats.avatar_url` / `contacts.avatar_url`. Bulk re-fetch via `backfillSessionAvatars`.
+Avatar fetches (`sock.profilePictureUrl(jid, "image")`) are scheduled on `chats.upsert` / `contacts.upsert` / `groups.upsert` / live inbound.
+- **Refresh window:** 24 h (`AVATAR_REFRESH_MS`).
+- **Failed or no-picture outcomes stamp `avatar_checked_at`.** `avatar_updated_at` advances only when the bytes change, and the staleness gate reads `checkedAt ?? updatedAt`. Privacy-restricted profiles are therefore not reprobed.
+- **Concurrency:** a per-session 3-parallel gate plus an in-flight dedup Map.
+- **Storage:** files land under `$MEDIA_DIR/avatars/{groups,users}/<safeJid>.jpg`. The non-group subdir is `users`, not `contacts`. The relative URL persists to `chats.avatar_url` / `contacts.avatar_url`.
+- **Bulk re-fetch:** `backfillSessionAvatars`, wired into the maintenance routes.
+- **Events:** a successful refresh emits `avatar:updated` (plus the legacy duplicate `contact_avatar_updated`, same payload) to `wa:<sessionId>`.
 
 ### 6.6 Reactions, edits, mention resolution (`sessionManager.js` + `db.js`)
-- **Reactions** (`applyReaction`): one row per `(message, sender)` — re-reacting overwrites, empty emoji retracts. Two LID/PN gotchas: the stored `chat_id` may differ from the route param (chat-id-agnostic fallback SELECT returns the real chat id via a non-enumerable `_chatId` tag); and `safeText` is **never** run on emoji (reaction codepoints live above U+00FF and would collapse to `""` = false retract). Self-react echoes resolve sender to `sock.user.id`.
-- **Edits** (`extractProtocolEdit` + `applyMessageEdit`): edit envelopes unwrapped through `MESSAGE_WRAPPERS` (deviceSent/ephemeral/viewOnce/secretEncrypted) before probing `protocolMessage`; ordering uses `protocolMessage.timestampMs`. `applyMessageEdit` is idempotent (WHERE-clause guard) and returns `{applied, stale, missing, text, preview, chat_id}`.
-- **Group mention names:** read-path (`getMessages`/`getAllChats`/`getChatById`) and emit-path (`resolveMentionsForText`) chain identical lookups — `contacts@lid` → `group_metadata.participants` PN → `contacts@s.whatsapp.net`, then participant `name`/`verifiedName`/`notify`. Keep both chains identical or optimistic bubbles mismatch the REST refetch.
+- **Reactions** (`applyReaction` in `db.js`): one row per `(message, sender)`. Re-reacting overwrites; an empty emoji retracts.
+  - LID/PN gotcha: the stored `chat_id` form may differ from the route param. A chat-id-agnostic fallback SELECT returns the real chat id through a non-enumerable `_chatId` tag, so the caller emits `message-update` to the right `wa:<sessionId>` room.
+  - Emoji are safe: `safeText` now strips only NUL bytes and lone surrogates (§8). It used to collapse codepoints above U+00FF to `""`, which read as a retract.
+  - Self-react echoes resolve the sender to `sock.user.id` (Baileys leaves `key.participant` empty for `fromMe`), so the local apply and the WA echo dedup to one row.
+- **Edits** (`extractProtocolEdit` + `applyMessageEdit`):
+  - Edit envelopes are unwrapped through `MESSAGE_WRAPPERS` before probing `protocolMessage`: deviceSent, ephemeral, viewOnce, `viewOnceMessageV2`, `viewOnceMessageV2Extension`, `documentWithCaptionMessage`, secretEncrypted. Ordering uses `protocolMessage.timestampMs`.
+  - `applyMessageEdit` is idempotent via a WHERE-clause guard. It returns `{applied, stale, missing, text, preview, chat_id}`, so the caller can tell "applied" from "older edit ignored" from "target not found".
+  - Unrecognized wrap shapes are captured to the edit-debug JSONL (§21) for diagnosis.
+- **Outbound edit ownership + mentions** (`sessionManager.editMessage` + `/messages/:chatId/:msgId/edit` in `company-routes.js`): the edit is a Baileys `edit` send within WhatsApp's ~15-min window. **Only the portal user who sent the message may edit it** — `editMessage` compares `messages.replied_by_user_id` to the acting `req.user.id` and throws **403** on mismatch (admins are NOT exempt; the shared inbox shows every agent the same outbound row). The frontend `EditModal` gate mirrors it (`m.senderId === user.id`, `senderId` comes from `replied_by_user_id`) so the affordance only appears on your own rows. Mentions survive the edit: the box shows `@Name` (resolved from the stored `@<digits>` wire form via `m.mentions`) and on save the frontend reconstructs the wire text. `editMessage` then re-derives `mentionedJid` **backend-side by re-resolving the edited wire text through `resolveMentionsForText`** (the same resolver the send/socket path uses — **frontend-independent**, so it re-tags even when a stale client sends no `mentions`; any caller-passed jids whose `@<digits>` token survives are merged in too). **Must be attached as Baileys' `mentions` shorthand, NOT a top-level `contextInfo`:** in `generateWAMessageContent`, `mentions` is applied to the inner text message BEFORE the `edit` wrap (so mentionedJid lands in `editedMessage.extendedTextMessage.contextInfo` where WhatsApp reads it), whereas a top-level `contextInfo` is merged AFTER the wrap onto `protocolMessage` and ignored → recipient sees a bare `@<number>`.
+- **Group mention names**: `getMessages` / `getAllChats` / `getChatById` (read path) and `resolveMentionsForText` (live socket-emit path) chain three lookups — `contacts@lid` → `group_metadata.participants` PN → `contacts@s.whatsapp.net`, then fall back to participant `name`/`verifiedName`/`notify`. Keep the read-path and emit-path chains identical or an optimistic bubble will paint a different name than the REST refetch.
+- **Optimistic mention dedup** (`sendText` in `ChatPanel.tsx` ↔ `mergeIncoming` in `useMessages.ts`): a freshly-sent mention's optimistic `local-*` bubble stores the WhatsApp-**wire** text (`@<digits>`) — NOT the display `@Name` — plus a resolved `mentions` array. `mergeIncoming` collapses the WhatsApp echo onto the pending bubble by **exact text**, and the echo carries the wire form; storing `@Name` there flashed a duplicate "ghost bubble" for 1-2s until reconcile/refetch cleared it. The bubble still renders `@Name` (MessageBodyText resolves the `@<digits>` token via `mentions`). Keep the optimistic and echo text in the SAME (wire) form or the ghost returns.
 
 ### 6.7 Dead-letter queue (`dlq.js`)
-Single-writer JSONL at `$DLQ_DIR/inbound.jsonl`. `_persistIncomingMessage` catches any persistence error and calls `writeToDlq`, which **never throws back**. `replayDlq(sessionManager)` runs once 15 s post-Phase-4 and every `DLQ_REPLAY_INTERVAL_MS` (5 min) to cover DB-recovers-after-boot. Exercised by `scripts/dlq-recovery-test.mjs`.
+Single-writer JSONL at `$DLQ_DIR/inbound.jsonl`. `_persistIncomingMessage` catches any persistence error (DB down, pool exhaustion) → `writeToDlq({sessionId, rawMessage, error})`. `writeToDlq` never throws back — a DLQ-write failure logs `dlq_write_failed_critical` but the Baileys event handler must not crash. `replayDlq(sessionManager)` runs once 15s post-Phase-4 and every `DLQ_REPLAY_INTERVAL_MS` (default 5min) — covers DB-recovers-after-boot. Replay is **not** unbounded: after `DLQ_MAX_ATTEMPTS` (50) replays or `DLQ_MAX_AGE_MS` (30 days) in queue, an entry is archived to `inbound.dead.jsonl` with `archivedReason: max_age|max_attempts` — the inbound mirror of the outbox's dead-letter. `scripts/dlq-recovery-test.mjs` exercises the path.
 
 ### 6.8 Health detector (`health-detector.js`)
-Pure-read drift detector (`detectSessionHealth` / `detectAllSessionHealth`) returning `ok | credsless_connected | logged_out_pending_repair | stale_event_loop`. Surfaces three misalignments faster than the watchdog: creds gone but DB says connected; account unlinked during outage; half-open socket about to fire. **Never mutates** — safe to poll.
+`detectSessionHealth` / `detectAllSessionHealth` form a pure-read drift detector. They return `ok | credsless_connected | logged_out_pending_repair | stale_event_loop`, surfacing three misalignments faster than the watchdog:
+- creds are gone but the DB says connected;
+- the account was unlinked during an outage;
+- a half-open socket is about to fire.
+
+The detector **never mutates**. It is exposed only through:
+- admin-only `GET /api/system/health` (fields `sessionHealth` and `drifted`);
+- `POST /api/whatsapp/repair`, which acts on its result (§7.1).
+
+There is no `/api/wa/company/health` and no `/api/system/wa-health`.
+
+Its `AUTH_DIR` fallback is `process.cwd()/auth`. With `AUTH_DIR` unset and a cwd other than `backend/`, every session reports `credsless_connected`, and `/repair` would then wipe it.
 
 ### 6.9 Historical repair jobs
 - `name-repair.js` — harvests recent `push_name` per `messages.sender` JID into `contacts` so read-time COALESCE resolves group bubbles saved before group-participant persist landed. Idempotent, keyset-paginated, never overwrites saved/custom names.
 - `group-lid-backfill.js` — one-shot fix flipping group `messages.sender` rows stored as `<digits>@lid` to PN using `group_metadata.participants[]`; upserts both PN- and LID-keyed contacts. `DRY_RUN_GROUP_LID_BACKFILL=1` gates writes; marks `app_migrations` so it runs once per session.
+- Both jobs run from Phase 4, per session:
+  - Name repair runs at +30 s. `isNameRepairRunning(sessionId)` / the module-level `_running` set guard against re-entry.
+  - The group backfill runs at +45 s.
+
+### 6.10 Outbound send queue (`outbox.js`)
+The outbox is the **outbound** counterpart to the DLQ, and the two never share state:
+- DLQ: inbound messages whose persistence failed.
+- Outbox: outbound sends that couldn't reach the Baileys socket.
+
+`sessionManager.sendText` / `sendMedia` may be unable to deliver right now: the session is mid-reconnect, there is no live socket, or `sock.sendMessage` threw transiently. In that case they call `enqueueOutbox` **instead of throwing**. The entry carries everything needed to re-issue the send with the **same message id**, so the eventual WA echo dedups via the `(session_id, chat_id, id)` PK.
+
+- **What exists in Postgres while queued:**
+  - Text: the PENDING `messages` row is already inserted.
+  - Media: no row is written while queued. The row appears with the WA echo, or as a failed placeholder at dead-letter.
+  - Only image/video/document/audio payloads are queueable. Contact (vCard), location and forward payloads still throw 503 when offline.
+- **Storage:** append-only JSONL at `$DLQ_DIR/outbox.jsonl` (dead-lettered to `outbox.dead.jsonl`); queued media buffers copied durably to `$UPLOAD_DIR/outbox/` so a media send survives a restart after the multer temp file is gone. Same atomic tmp-rename, single-writer discipline as `dlq.js`.
+- **Drain:**
+  - Call chain: `manager._drainOutbox()` → `drainOutbox(manager)` → per entry, `manager._executeQueuedSend` / `_failQueuedSend` (in `sessionManager.js`).
+  - Each session's `onConnected` hook kicks a drain of the **whole** outbox, across all sessions.
+  - `server.js` calls `drainOutbox(sessionManager)` as the backstop: one-shot 20 s post-boot, then every `OUTBOX_DRAIN_INTERVAL_MS` (default 30 s).
+  - Entries for a **disconnected** session are skipped without spending an attempt, so a multi-hour outage can't exhaust the retry budget before a single real send was tried.
+- **Backoff + death:** connected-but-failed retries use exponential backoff with ±20% jitter (`OUTBOX_BASE_BACKOFF_MS` 2s → `OUTBOX_MAX_BACKOFF_MS` 60s, mirroring reconnect backoff). After `OUTBOX_MAX_ATTEMPTS` (8) connected failures or `OUTBOX_MAX_AGE_MS` (24h) in queue, the entry is archived and the row stamped `send_failed_at` so the UI shows a failed bubble with a retry affordance.
+
+### 6.11 Weekend large-media sweep (`media-sweeper.js`)
+This is the **disk-pressure** counterpart to `scripts/media-cleanup.js`, and works on a different axis:
+- `media-cleanup.js` sweeps `<repo-root>/uploads/{images,videos,audio,documents}` by **age**. Its root is hard-coded, it ignores `UPLOAD_DIR`, and it only deletes allow-listed extensions.
+- The media sweeper sweeps `MEDIA_DIR` by **size**.
+
+It is wired into Phase 4 as a plain `setInterval` (`MEDIA_SWEEP_TICK_MS`, default 15 min) calling `mediaSweepTick(MEDIA_DIR)`. This is the same wall-clock-tick idiom as the news scheduler and the SLA aggregator, with no cron or Redis. `server.js` owns the resolved `MEDIA_DIR` and passes it in; the sweeper never guesses the path.
+
+- **Off-hours only, by design.** `inSweepWindow()` gates on `MEDIA_SWEEP_DAYS` (default `0,6` = Sun/Sat, `Date#getDay`) **and** `MEDIA_SWEEP_HOUR` (default 18, server-local). A day's run is claimed once, so the 15min tick can't re-sweep.
+- **Never blocks the event loop, never throws.** Files are unlinked one at a time with a `MEDIA_SWEEP_PACING_MS` (25ms) pause between them, so Baileys / Socket.IO / inbound persistence keep their timeslice. Every failure (locked file, EACCES, DB reset) is logged and skipped — the interval must survive it.
+- **What happens to the message row: it is NOT deleted.** `media_url` is nulled and `media_downloaded` reset to false — byte-identical to the state of a never-fetched message, so the bubble renders the normal "tap to load" tile and re-downloads on demand. **Caveat that sets the floor:** that re-download only works inside WhatsApp's ~14-day media-URL TTL, which is exactly why the sweeper refuses anything newer than `MEDIA_SWEEP_MIN_AGE_DAYS` (14).
+- **Allow-list, not block-list.** Only `MEDIA_SWEEP_EXTS` (archives + video: `.zip,.rar,.7z,.tar,.gz,.apk,.exe,.iso,.mp4,.mov,.mkv,.webm,.avi`) over `MEDIA_SWEEP_MIN_BYTES` (20 MiB) are candidates; an unrecognised extension is left alone rather than guessed at. Cheap documents (pdf/docx/txt) are intentionally absent. The `avatars/` tree is excluded **structurally** (not by size) — re-fetching avatars costs a round trip per contact.
+- **Path safety:** the root is `realpath`'d once at start and every candidate compared against it (`media_sweep_skip_outside_root`), same discipline as `assertUnderMediaDir`.
+- **Manual runner:** `backend/scripts/media-sweep.js` (`--dry` / `MEDIA_SWEEP_DRY_RUN=1`) — for dry-running before trusting the schedule, and for reclaiming disk mid-incident without waiting for the weekend. Safe to run alongside the live backend.
+
+### 6.12 Voice notes / PTT (`voice.js`)
+True WhatsApp push-to-talk requires **Opus-in-Ogg** (`audio/ogg; codecs=opus`); browsers (Chrome MediaRecorder) only produce **Opus-in-WebM**. Sending WebM bytes with an Ogg label is what triggers WhatsApp's "something is wrong with the audio file". `transcodeToWhatsAppVoice` (called from the company voice-send route in `company-routes.js`) remuxes WebM/Opus → Ogg/Opus (mono, ~24kbps, voip profile) via the bundled **`ffmpeg-static`** binary (no system install; ships a Linux binary for the VPS), and derives `seconds` + a 64-byte `waveform` so the bubble renders as a native voice note. Waveform/duration are best-effort — failure logs `voice_waveform_failed` / `voice_duration_failed` and WhatsApp draws generic bars. Scoped to the voice path only; touches no text/media/queue/session logic.
+
+If the transcode itself throws (`voice_transcode_failed`), the route only logs it and **still sends** the raw WebM bytes labelled `audio/ogg; codecs=opus`. The send is not aborted, and WhatsApp may show its corrupt-audio error.
+
+The browser recorder also needs `Permissions-Policy: microphone=(self)` from `next.config.js`.
 
 ---
 
@@ -287,22 +427,71 @@ Pure-read drift detector (`detectSessionHealth` / `detectAllSessionHealth`) retu
 
 | Router (base path) | File | Role | Notes |
 |---|---|---|---|
-| `/api/wa/company` | `company-routes.js` | **primary surface** | single global pairing; everyone reads, admin pairs/disconnects, admin+operator send. Also `/connection-events`, `/health`. |
-| `/api/wa/company/collab` | `collab-routes.js` + `collab.js` | multi-agent locks, internal notes, agent activity | lock is **advisory** (TTL 90 s `LOCK_TTL_MS`, heartbeat 30 s `LOCK_HEARTBEAT_MS`); sends always go through, override audited. |
-| `/api/wa/company/support` | `support-routes.js` | support-CRM | claim/unclaim, status (`open|in_progress|resolved|closed`, CHECK-constrained), tags (8-color palette CRUD + apply/remove), mute, bulk (one transaction). Emits `chat:update`. |
+| `/api/wa/company` | `company-routes.js` | **primary surface** | Single global pairing: everyone reads, admin pairs/disconnects, admin+operator send. Also `/connection-events` (admin), `/search`, `/chats/:chatId/messages/search`, `/sync` + `/recover-missing`, and per-chat prefs. |
+| `/api/wa/company/collab` | `collab-routes.js` + `collab.js` | multi-agent locks, internal notes, agent activity, teammate @mentions | The lock is **advisory**: TTL 90 s (`LOCK_TTL_MS`), acquired via REST on chat open, refreshed only by `agent:typing{isTyping:true}` / `agent:lock op=refresh`. There is no periodic heartbeat. Sends always go through, and **no override audit row is written**. |
+| `/api/wa/company/support` | `support-routes.js` | support-CRM | Claim/unclaim, assign (admin), status (`open\|in_progress\|resolved\|closed`, CHECK-constrained), tags (8-color palette, app-validated by `TAG_COLORS`), bulk (`claim\|release\|status\|tag\|untag` in one transaction; no mute). |
 | `/api/wa/company/canned` | `canned-routes.js` | canned replies | `user_id IS NULL` = org-shared; `user_id=self` = private; PATCH/DELETE for owner or admin. |
 | `/api/wa/company/profiles` | `profile-routes.js` | per-(session,jid) `customer_profiles` | survives WhatsApp address-book resets. PUT upsert (admin+operator), DELETE (admin). |
 | `/api/wa/company/export` | `export-routes.js` | CSV transcript export | streams in 1k-row pages, no on-disk staging; CSRF-protected. |
 | `/api/admin/agent-performance` | `routes/agent-performance.js` → `agent-sla.js` | admin SLA dashboard | `GET ?from=&to=` (≤365 d) reads `agent_sla_daily`; `POST /recompute?date=ms`. |
 | `/api/wa/sessions` | `routes.js` | legacy per-user sessions | back-compat; shared-inbox UI doesn't use it. |
-| `/api/whatsapp/{resync,recover}` | `maintenance-routes.js` | self-service repair | **auth-only, no role gate** so any employee repairs their own view; per-user rate-limited (1 token / 120 s); emits `history_updated`. |
-| `/api/system/wa-health`, `/api/wa/company/health` | `health-detector.js` | drift detector | pure read. |
+| `/api/whatsapp/{resync,recover,repair}` | `maintenance-routes.js` | self-service repair + admin repair | resync/recover: auth + CSRF, **no role gate**, one shared per-user bucket (`wa-maint`, 1 token / 120 s). `repair`: admin + CSRF, destructive. |
+| `/api/system/health` | `routes/system.js` → `health-detector.js` | drift detector surface | admin-only; returns `sessionHealth` + `drifted`. |
 
-**Claim vs lock (don't conflate):** *claim* = persistent ownership (own table); *lock* = transient 90 s typing-lock refreshed by typing/viewing. A user can hold a claim on a chat another agent is currently typing in.
+**Claim vs lock (don't conflate):** a *claim* is persistent ownership (`chats.claimed_by_user_id`). A *lock* is a transient 90 s typing lock in `conversation_locks`, refreshed by typing but not by viewing. A user can hold a claim on a chat another agent is currently typing in.
 
-### Manual history sync — two paths, same engine
-1. `POST /api/wa/company/sync` (admin/operator) — walks top-N chats by recency, `sock.fetchMessageHistory(...)` each → results land via `messaging-history.set` → `_persistIncomingMessage`. Idempotent (409 on concurrent). Auto-fires 12 s after pairing. Logged to `wa_sync_logs`.
-2. `POST /api/whatsapp/{resync,recover}` — UI toolbar; same engine, stricter per-user cap; `recover` sweeps ~7 days/more chats.
+### 7.1 Router details
+- `/api/wa/company` (`src/whatsapp/company-routes.js`) — **primary surface**. Single global pairing; everyone reads, admin pairs/disconnects, admin+operator send. UI uses this exclusively.
+- `/api/wa/company/collab` (`src/whatsapp/collab-routes.js`): multi-agent locks, internal notes, agent activity.
+  - **Lock:** advisory; sends always go through. TTL is 90 s (`LOCK_TTL_MS`).
+    - `useChatLock` acquires it once via REST `POST /collab/locks/:chatId`, about 1 s after the chat opens.
+    - Only `agent:typing{isTyping:true}` or `agent:lock op=refresh` refresh it. `LOCK_HEARTBEAT_MS` (30 s) is defined, but no periodic heartbeat exists.
+    - The lock therefore lapses 90 s after the last keystroke, even while the chat stays open.
+    - No `lock_override_send` audit row is written, although comments and the `ContactInfoPanel` renderer mention that kind.
+  - **Teammate @mention alert path:** a second, deliberate notification channel outside the `service.js` gate.
+    - Note mentions (inside `POST /notes/:chatId`) and `POST /mention-notify` emit `note:mention` / `chat:mention` directly to `user:<id>` rooms (plus `NOTE_ADDED` / `NOTE_DELETED`).
+    - `GET /chat-members/:chatId` scopes the mention picker to agents who worked the chat (`getActiveChatAgents`).
+    - The frontend `NotificationProvider` gives each mention its own DND-gated chime/popup and a per-chat `mentionUnreadByChat` pill.
+  - **Pending attribution:** `collab.js` also hosts the registry (`registerPendingAttribution` / `consumePendingAttribution`) that race-proofs `replied_by_user_id` stamping on outbound sends.
+- `/api/wa/company/support` (`src/whatsapp/support-routes.js`, Phase 2A): the support-CRM surface.
+  - **Claim**: persistent ownership, distinct from the transient typing lock. Also unclaim.
+  - **Assign**: admin-only reassign of the claim; records `chat_assigned`.
+  - **Status**: `open|in_progress|resolved|closed`, CHECK-constrained; re-opening is allowed.
+  - **Tags**: CRUD on `tags` (create: admin+operator; rename/delete: admin), apply/remove via the `chat_tags` m2m. The 8-color palette is app-validated by `TAG_COLORS`.
+  - **Bulk**: multi-row `claim|release|status|tag|untag` in one transaction. There is **no mute op**, despite the stale header comment.
+  - **Per-chat mute is not on this router.** It is `PUT /api/wa/company/chats/:chatId/prefs` in `company-routes.js`, writing the per-user `chat_user_prefs` row (§8).
+  - **Emits:** claim / unclaim / assign / status / bulk emit `chat:update` to `wa:<sessionId>` and record an `agent_activity` row. Tag apply/remove emit `chat:update` only. Tag CRUD emits nothing.
+- `/api/wa/company/canned` (`src/whatsapp/canned-routes.js`, Phase 2B) — canned replies. `user_id IS NULL` = org-shared (admin-curated); `user_id = self` = private. PATCH/DELETE allowed for owner OR admin; `POST /:id/use` bumps a usage counter. Composer matches on `/shortcut` prefix.
+- `/api/wa/company/profiles` (`src/whatsapp/profile-routes.js`, Phase 2B) — per-`(session,jid)` `customer_profiles` row that survives WhatsApp's address-book resets. PUT upsert (admin+operator), DELETE (admin only).
+- `/api/wa/company/export` (`src/whatsapp/export-routes.js`, Phase 3H) — `POST /chat/:chatId` streams CSV transcript in 1k-row pages (no async job, no on-disk staging). CSRF-protected because the download is an audit-worthy side effect.
+- `/api/admin/agent-performance` (`src/routes/agent-performance.js` → `src/whatsapp/agent-sla.js`, Phase 2C) — admin SLA dashboard. `GET ?from=&to=` (max 365d window) reads pre-aggregated `agent_sla_daily`; `POST /recompute?date=ms` re-runs the aggregator for a specific day.
+- `/api/wa/sessions` (`src/whatsapp/routes.js`) — legacy per-user sessions. Kept for back-compat; shared-inbox UI doesn't hit it.
+- `/api/wa/company/connection-events` (in `company-routes.js`) — admin-only read of the `wa_connection_events` audit trail powering `/admin/whatsapp-status`.
+- **Drift detector** (`src/whatsapp/health-detector.js`): see §6.8. It is exposed through admin-only `GET /api/system/health` (`sessionHealth`, `drifted`); there is no dedicated WA health route. The unauthenticated `GET /healthz` / `GET /readyz` probes in `server.js` serve uptime monitors (§17).
+- `/api/whatsapp/{resync,recover}` (`src/whatsapp/maintenance-routes.js`):
+  - **Access:** auth + CSRF, with **no role gate**, so any employee can repair their own view.
+  - **Rate limit:** both share one per-user bucket (scope `wa-maint`, 1 token / 120 s), so a resync spends the user's recover token too. The limiter runs **before** `requireCsrf`, so a request missing its CSRF token still spends the token.
+  - **Emits:** `history_updated` to `wa:<sessionId>` on success, so connected clients refetch.
+- `POST /api/whatsapp/repair`, on the same router, is **admin-only + CSRF, and destructive**. It is driven by `detectSessionHealth`:
+  - For `credsless_connected` / `logged_out_pending_repair` it calls `sessionManager.destroy()`, which wipes Baileys creds, chats, messages and contacts and resets the row to `pending` for a fresh QR pair.
+  - For `stale_event_loop` it only forces `sock.end()` to trigger a reconnect.
+  - It emits `wa_alert` (`manual_repair_kickoff`) to `role:admin` and records a `manual_repair` connection event.
+
+### 7.2 Manual history sync: one engine, several triggers
+1. **`POST /api/wa/company/sync`** (admin/operator, `requireCompanyConnected`):
+   - Walks the top N chats by recency (body `chats`: default 20, max 100; `perChat`: default 50, max 200) and calls `sock.fetchMessageHistory(perChat, oldest.key, oldest.ts)` for each.
+   - Results land via `messaging-history.set` → `_persistIncomingMessage`, and duplicates are dropped by the PK. Concurrent runs get 409.
+   - `POST /api/wa/company/recover-missing` (admin/operator) is an undocumented alias on the same engine.
+   - Every run is recorded in `wa_sync_logs` (`trigger`, `started_at`, `chats_added`, `messages_added`, `contacts_added`, `status`).
+2. **Auto-backfill:**
+   - A 12 s timer is armed on **every** `connection === "open"`: pairing, reconnects and boot resume, guarded per connection cycle.
+   - It runs `runManualSync({cutoffDays:7, perChat:200, throttleMs:200})` over all anchored chats (`auto_backfill_started` / `_failed`).
+3. **`POST /api/whatsapp/{resync,recover}`** (any authed user + CSRF):
+   - UI: the `/sync` page ("Sync & Recovery" in the sidebar; these used to be Topbar pills).
+   - `resync` covers 20 chats × 50 with no cutoff. `recover` covers 50 chats × 100 with a 7-day cutoff.
+   - Both share the `wa-maint` bucket and emit `history_updated` on success.
+   - The admin-only avatar-reload button (`RefreshCw`) in the ChatPanel header reuses `resync` with `refreshAvatars`.
+   - Nothing in the frontend calls `/api/wa/company/sync`.
 
 ---
 
@@ -316,7 +505,7 @@ PostgreSQL is the **source of truth**. There is **no migration tool** — every 
 - `auth_users` — accounts (username, bcrypt+pepper hash, role, status).
 - `auth_sessions` — server-side sessions (httpOnly cookie `portal_session`). TTLs default to ~10 years; cookie `Max-Age` ~400 days. No idle expiry by default.
 - `auth_login_attempts` — login-lockout tracking.
-- `audit_log` — mutating-action audit trail (`AUDIT_RETENTION_DAYS` default 180).
+- `audit_log` — mutating-action audit trail. `AUDIT_RETENTION_DAYS` appears in `.env.example`, but **no code reads it**: there is no pruning job.
 
 **HR / presence / activity**
 - `hr_employees`, `hr_departments` — directory.
@@ -325,33 +514,48 @@ PostgreSQL is the **source of truth**. There is **no migration tool** — every 
 
 **WhatsApp core**
 - `whatsapp_sessions` — one row per session (status, phone, timestamps). FK target for everything below.
-- `chats` — PK `(session_id, chat_id)`. Support-CRM columns: `claimed_by_user_id`, `claimed_at`, `status`, `resolved_at`, `resolved_by_user_id`, `muted_until`, `mute_reason`; plus `avatar_url`, `custom_name`.
+- `chats` — PK `(session_id, chat_id)`. Support-CRM columns: `claimed_by_user_id`, `claimed_at`, `status`, `resolved_at`, `resolved_by_user_id`; plus `avatar_url`, `custom_name`. Per-chat mute is **not** here (see `chat_user_prefs`).
 - `messages` — **PK `(session_id, chat_id, id)`** (the idempotency guarantee). Columns include `from_me`, `sender`, `type`, `text`, `media_url`, `timestamp`, `reactions`, edit fields, `replied_by_user_id`.
 - `contacts` — PK `(session_id, jid)`. JID → name resolution (`name`, `custom_name`, `push_name`, `verified_name`, `notify`, `phone`, `avatar_url`, `tags`, `pinned`, `important`, `muted_until`); holds `@lid` mappings for in-group display.
 - `group_metadata` — PK `(session_id, group_id)`. `participants` JSONB (each with `jid`, `pn`, `name`, `isAdmin`) — the source for LID→PN resolution and mention names.
 - `wa_sync_logs` — every history-sync run (`trigger`, `started_at`, `chats_added`, `messages_added`, `contacts_added`, `status`).
 - `wa_connection_events` — connection audit trail (powers `/admin/whatsapp-status`).
+- Table creation: `contacts` is created by `initSchema` in `backend/db.js`. `backend/src/whatsapp/db.js` creates only `whatsapp_sessions`, `group_metadata` and `wa_sync_logs`; for contacts it holds only custom-name/phone query helpers.
 
 **Collaboration & support-CRM**
 - `conversation_locks` — PK `(session_id, chat_id)`. Advisory typing-lock; `user_id`, `acquired_at`, `expires_at`, `refreshed_at` (TTL 90 s).
 - `agent_activity` — append-only audit (`kind ∈ typing|viewing|send|lock_acquired|lock_released|note_added`, `payload` JSONB).
 - `internal_notes` — per-`(session,chat)` agent annotations.
-- `chat_user_prefs` — PK `(session_id, chat_id, user_id)`; per-user mute/pin/archive.
-- `tags` + `chat_tags` (m2m; color CHECK-constrained to `gray|red|orange|yellow|green|blue|purple|pink`).
+- `chat_user_prefs` — PK `(session_id, chat_id, user_id)`. Holds:
+  - per-user mute (`muted_until`);
+  - pin/archive flags;
+  - `last_read_ts`, the per-user unread marker (fallback: `notification_settings.unread_baseline_ts`).
+
+  Written by `PUT /api/wa/company/chats/:chatId/prefs` (plain auth, no role gate). Bulk-read via `GET /chats/prefs/all`.
+- `tags` + `chat_tags` (m2m). `tags.color` is `TEXT NOT NULL DEFAULT 'gray'` with **no** DB CHECK. The palette `gray|red|orange|yellow|green|blue|purple|pink` is enforced only by `TAG_COLORS` in `support-routes.js`, which returns 400 `invalid color`.
 - `canned_replies` (org-shared `user_id IS NULL` + per-user).
 - `customer_profiles` — PK `(session_id, jid)`; `display_name`, `company`, `email`, `custom_fields` JSONB.
 - `agent_sla_daily` — PK `(user_id, date)`; `first_response_avg_ms`, `resolution_avg_ms`, `chats_claimed`, `chats_resolved`, `messages_sent`.
 - `app_migrations` — PK `name`; marks one-shot backfills/repair jobs as done.
 
 **Notifications & push**
-- `notification_settings` — per-user prefs (sound, desktop, volume, mute-until, quiet-hours).
+- `notification_settings` — per-user prefs (sound, desktop, volume, mute-until, quiet-hours, and `time_zone`: the IANA zone the quiet hours were set in).
 - `push_subscriptions` — per-endpoint Web Push rows (with `user_agent`).
+- `device_push_tokens` — one row per Android app install (FCM `token` UNIQUE, `fail_count`).
 
-### `safeText` workaround (`backend/db.js`)
-Strips codepoints > U+00FF before insert. Required because Postgres on Windows often defaults to **WIN1252** and chokes on emoji / Hindi / Chinese (the whole batch fails). Rebuild the DB as UTF8 (`template0`) and `safeText` becomes a no-op. **Never** apply it to reaction emoji. Verify with `SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname='wa';` returning `UTF8`.
+**Issues & news**
+- `issues` + `issue_comments` — internal Issues board (§14).
+- `news_sources` (+ throttle columns `last_fetch_at`, `cooldown_until`, `fail_streak`), `news_events`, `news_groups`, `news_deliveries` — Forex News (§15).
+
+### `safeText` (`backend/db.js`, module-private)
+`safeText` strips only NUL bytes and unpaired UTF-16 surrogates, which Postgres UTF8 rejects. The old strip-above-U+00FF guard (for WIN1252 databases) is retired because the prod DB is confirmed UTF8. `NON_LATIN1_RE` is retained but unused, so emoji, Hindi and Chinese persist, and reaction emoji are safe.
+
+Create the DB as UTF8 (§18.3) and verify with `SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname='wa';`.
+
+`backend/db.js` contains literal NUL / Latin-1 bytes in these regexes, so it is not valid UTF-8. grep tools return nothing for it; read it with `:raw` and line ranges.
 
 ### Performance knobs
-`PG_POOL_MAX`, `PG_STATEMENT_TIMEOUT_MS`, `PG_IDLE_TX_TIMEOUT_MS`, `SESSION_CACHE_*`, `SYNC_IDLE_MS`.
+`PG_POOL_MAX` (20), `PG_STATEMENT_TIMEOUT_MS` (15000), `PG_IDLE_TX_TIMEOUT_MS` (30000), `PG_CONNECTION_TIMEOUT_MS` (30 s), `PG_SSL` / `PGSSLMODE`, `SESSION_CACHE_TTL_MS` (15000), `SESSION_CACHE_MAX` (5000), `SYNC_IDLE_MS` (60000).
 
 ---
 
@@ -363,21 +567,27 @@ Socket.IO with `connectionStateRecovery` (2 min buffer). Auth is read from the s
 
 | Room | Joined by | Receives |
 |---|---|---|
-| `user:<userId>` | every client | personal events (presence echoes), `new_notification` |
+| `user:<userId>` | every connected client | `note:mention` / `chat:mention` (teammate @mention alerts from collab-routes); `message-update` for delete-for-me (`deletedForUserIds`); `notification_settings` (the user's saved prefs, after every `PATCH /api/notification-settings`) |
 | `role:admin` | admins | QR codes, admin broadcasts, `activity:update`, `wa_alert` |
-| `wa:<sessionId>` | every authed client (auto-joined to company session) | `status`, `ready`, `qr`, `reset`, `chats`, `chat:update`, `message`, `new_message`, `message-update`, `sync:start/progress/complete`, `group_updated`, `group_members_updated`, `history_updated`, `AGENT_ACTIVE`, `AGENT_TYPING`, `LOCK_ACQUIRED`, `LOCK_RELEASED` |
+| `wa:<sessionId>` | every authed client (auto-joined to the **company** session) | `status`, `ready`, `qr`, `reset`, `chats`, `chat:update`, `message`, `new_message`, `message-update`, `new_notification`, `sync:start/progress/complete`, `group_updated`, `group_members_updated`, `history_updated`, `avatar:updated` (+ legacy `contact_avatar_updated`), `contact_updated`, `repair:progress` / `repair:complete`, `AGENT_ACTIVE`, `AGENT_TYPING`, `LOCK_ACQUIRED`, `LOCK_RELEASED`, `NOTE_ADDED` / `NOTE_DELETED`, and `wa:typing` (contact typing/recording, from Baileys `presence.update` via `_onPresenceUpdate`; distinct from the teammate-side `AGENT_TYPING`) |
+| *(every socket)* | `io.emit` | `presence:update` |
 
-Support-CRM mutations (claim/status/tag/mute) re-use `chat:update` with the freshly-joined row — surfaced as in-place patches via `applyDelta`, no separate event.
+`new_notification` goes through `WhatsAppSession#emit`, which is overridden to `io.to(this.room)`, i.e. `wa:<id>`.
+
+Support-CRM claim, assign and status changes, and tag apply/remove, all re-use `chat:update` with the freshly-joined row. They surface as in-place patches via `applyDelta`; there is no separate `chat:claimed` event. Tag create/rename/delete emit nothing.
 
 ### Client → server inbound events
-- `presence:active_chat` → sets `socket.data.activeChatId` (drives push suppression).
-- `agent:typing` → refreshes collab-lock TTL each keystroke + emits `AGENT_TYPING`.
-- `agent:viewing` → refreshes lock TTL + emits `AGENT_ACTIVE`.
+Socket handlers live in `server.js`'s `io.on("connection")`:
+- `presence:active_chat` → sets `socket.data.activeChatId` (drives OS-push active-chat suppression) **and** calls `sessionManager.subscribePresence(sid, chatId)`. The subscribe is load-bearing for `wa:typing` on chats outside the boot-time top-N.
+- `agent:typing` → when `isTyping` is true, refreshes the collab-lock TTL. Emits `AGENT_TYPING` with `until = now + 10 s`.
+- `agent:viewing` → emits `AGENT_ACTIVE` only. It does **not** refresh the lock, and the frontend doesn't currently emit it.
+- `agent:lock {chatId, op: acquire|release|refresh}` → emits `LOCK_ACQUIRED` / `LOCK_RELEASED`.
+- `wa:subscribe` / `wa:unsubscribe` → legacy per-session rooms (owner-checked).
 
 ### Presence bridge (`src/realtime/presence-bridge.js`)
 The **agreed seam** between `server.js` (owns `io` + `userSockets`) and background services. `bindRealtime({io, userSockets})` is called once after socket setup; consumers use `getOnlineUserIds()`, `isUserOnline(userId)`, `getActiveChatsForUser(userId)`, `isUserActivelyViewing(userId, chatId)`. **Never `require("../../server")` from a service** — it creates a circular import that crashes boot.
 
-> **Event-name note:** `IMPLEMENTATION_PLAN.md` uses `message:new` / `chatlist:bump`; the code emits `message` / `chats` / `chat:update`. Same semantics, current names kept to avoid a frontend rewrite — **don't rename**.
+> **Event-name note:** older docs used `message:new` / `chatlist:bump`; the code emits `message` / `chats` / `chat:update`. Same semantics; the current names are kept to avoid a frontend rewrite. **Don't rename.**
 
 ---
 
@@ -389,62 +599,111 @@ bcrypt (`bcryptjs`, cost `BCRYPT_COST` default 12) + **server-side pepper** (`AU
 requireAuth(), requireSessionOwner()?, requireCsrf(), requireRole('admin'|'operator')?
 ```
 
-- Middleware in `src/middleware/`; login lockout in `src/auth/lockout.js`; audit in `src/auth/audit.js`. Activity events get `recordActivity()` + a `role:admin` socket emit.
+- Middleware location:
+  - `requireAuth` / `requireCsrf` / `requireRole` / `rateLimit` live in `src/middleware/`.
+  - `requireSessionOwner` is exported from `src/whatsapp/routes.js`.
+- The role/CSRF stacking order varies by router. `/send/media` runs `requireAuth → requireRole → sendLimiter → requireCsrf`; news and issues put `requireCsrf` before `requireRole`.
+- Login lockout: `src/auth/lockout.js`. Audit: `src/auth/audit.js`. Activity events get `recordActivity()` plus a `role:admin` socket emit.
 - Optional admin self-recovery via `AUTH_RECOVERY_SECRET` (≥32 chars); unset disables `/forgot-password`.
 - **Sessions don't auto-expire on inactivity** (`src/auth/sessions.js`): default idle/absolute TTLs ~10 years, cookie `Max-Age` ~400 days (Chrome cap). Exits: explicit logout, admin revoke, password change. Tighten with `SESSION_IDLE_MS` / `SESSION_ABS_MS` / `SESSION_COOKIE_MAX_AGE_SECONDS`.
-- **Cookie security is decoupled from `NODE_ENV`** via `COOKIE_SAMESITE` (prod default `None`, else `Strict`) and `COOKIE_SECURE` (tracks prod). On plain-HTTP localhost the prod defaults silently drop the cookie → infinite `/login?next=` loop. Fix: local dev → `pm2 start ecosystem.config.cjs --env development`; plain-HTTP same-origin prod → `COOKIE_SAMESITE=Lax` + `COOKIE_SECURE=false`.
+- **Cookie security is decoupled from `NODE_ENV`.**
+  - `COOKIE_SAMESITE` defaults to `None` in prod and `Strict` elsewhere. `COOKIE_SECURE` tracks prod. `AUTH_COOKIE_NAME` overrides the cookie name.
+  - On plain HTTP the prod defaults silently drop the cookie, producing an infinite `/login?next=` loop.
+  - Fix for local dev: `npm run dev` (NODE_ENV unset).
+  - Fix for a plain-HTTP same-origin prod host: `COOKIE_SAMESITE=Lax` + `COOKIE_SECURE=false`.
+  - `pm2 … --env development` does **not** help: `ecosystem.config.cjs` has no `env_development` block and hard-codes `NODE_ENV=production`.
 
 ### Demo bypass (dev only)
-`DISABLE_AUTH=1` (backend) + `NEXT_PUBLIC_DISABLE_AUTH=1` (frontend), both gated on `NODE_ENV !== "production"`.
+- **Backend** `DISABLE_AUTH=1` (`backend/.env`) is gated on `NODE_ENV !== "production"` in `requireAuth`, `requireCsrf` and the socket middleware.
+- **Frontend** `NEXT_PUBLIC_DISABLE_AUTH=1` (`frontend/.env.local`) is **not** NODE_ENV-gated: `AuthGate.tsx` checks only the flag. It only skips client redirects; the backend still enforces auth.
 
 ---
 
-## 11. Notifications & Web Push
+## 11. Notifications, Web Push & FCM
 
 A single trigger fans out to both in-app (socket) and lock-screen (push) so they can never drift.
 
 ### Backend gate — `shouldNotify` (`src/notifications/service.js`)
 `maybeEmitNotification` is the **only** thing that fires `new_notification`. `shouldNotify` passes only for `source=live, type=notify, !fromMe`. It is called from `_persistInBackground` gated on the row being newly **inserted**, so the chime fires exactly once per genuinely-new message — history sync / reconnect replay / DLQ replay never alert.
 
-**Convention:** the backend **always** emits `new_notification`; the **frontend** `NotificationProvider` is the only place that consults user prefs (sound on/off, volume, mute-until, quiet hours). Don't add server-side pref gating — it breaks the "all my devices chime consistently" UX.
+**Convention:**
+- The backend **always** emits the socket `new_notification` (to `wa:<sessionId>`).
+- The **frontend** `NotificationProvider` applies user prefs (sound, volume, mute-until, quiet hours) for in-app sound and popups.
+- Don't add server-side gating to the socket emit; it breaks the "all my devices chime consistently" UX.
+- The two OS-push channels, Web Push and FCM, are different. They are gated server-side in `service.js` by:
+  - `evaluatePushPolicy`: mute, quiet hours (read in the user's saved `time_zone`, not the server's) and per-chat mute, shared by both channels;
+  - active-chat suppression;
+  - the manual Online/Offline gate.
+- Never duplicate those gates into `push.js` / `fcm.js`, and never extend them to the socket path.
 
 ### In-app (frontend)
 `NotificationProvider` (`frontend/lib/notification-context.tsx` + `notification-sound.ts`) decides whether to play sound / show desktop popup based on prefs and active-chat/visibility. Flood protection collapses bursts to one `Name (N new messages)` card + one debounced ding. Observable signals: backend `[NOTIFICATION_SENT]`, frontend `[POPUP_SHOWN]` / `[SOUND_PLAYED]` / `[NOTIFICATION_SKIPPED]{reason}`.
 
 ### Web Push (`/api/push`, `src/notifications/push.js` + `push-routes.js`)
-- `GET /public-key` (no auth) — VAPID public key.
-- `POST /subscribe` (auth+csrf) — upsert `push_subscriptions` keyed by endpoint (captures `user_agent`).
-- `DELETE /subscribe` (auth+csrf) — revoke one device.
-- Fan-out `sendPushToUser(userId, payload)` — per-row `webpush.sendNotification`, **purges rows on 404/410** (expired endpoint), retries once on transient errors. No-op when `webPushEnabled()` is false (dev without VAPID keys).
-- **Active-chat suppression:** `presence-bridge.isUserActivelyViewing(userId, chatId)` — if the user has that chat open, the push is skipped (socket emit still fires in-app sound + popup; lock-screen ping would be redundant). **This is the only divergence** between socket alert and push — mute/quiet-hours/`!fromMe` live once in `shouldNotify`, don't re-implement them in `push.js`.
-- Boot gate: `validatePushBootEnv()` exits 1 in prod without all three VAPID vars.
+- `GET /public-key` — VAPID public key (no auth gate; safe to expose).
+- `POST /subscribe` (auth+csrf) — upserts a `push_subscriptions` row keyed by endpoint. `user_agent` captured for the settings UI ("Chrome on Pixel 7").
+- `DELETE /subscribe` (auth+csrf) — revoke a single device. Also: `GET /subscriptions` (list own devices), `POST /test` (self-test push), `POST /test/:userId` (**admin** — test push to any user's devices).
+- Fan-out: `sendPushToUser(userId, payload)` reads `push_subscriptions WHERE user_id = $1`, calls `webpush.sendNotification` **once** per row (no per-send retry; all rows fan out in parallel via `Promise.all`), **purges rows on 404/410** (expired endpoint), and on any other (transient) error increments that row's `fail_count` — purging it once `fail_count` reaches 5. Skipped entirely when `webPushEnabled()` is false so dev without VAPID keys keeps running. Both OS-push channels also throttle per `(userId, chatId)` — max 1 push / 15s (`shouldThrottle`, mirrored in `push.js` + `fcm.js`, logs `push_throttled` / `fcm_throttled`) — and web pushes go out with TTL 24h / urgency high.
+- Active-chat suppression: `presence-bridge.isUserActivelyViewing(userId, chatId)` — if the user has a tab with that chat open via `socket.data.activeChatId`, the push is skipped (socket emit still fires the in-app sound + popup; lock-screen ping would be redundant).
+- Boot gate: `validatePushBootEnv()` exits 1 in prod when any of `VAPID_PUBLIC` / `VAPID_PRIVATE` / `VAPID_SUBJECT` are missing.
+- Frontend: `frontend/lib/push.ts` (registers `/sw.js`, subscribes after user gesture, detects iOS standalone-PWA requirement) + `frontend/public/sw.js` (service worker — handles `push` event → `showNotification`, focuses or opens the chat on click) + `frontend/public/manifest.webmanifest` + `frontend/public/icons/*`. Permission prompt is **only** fired from the Mobile Push settings panel — never automatically.
+- Verification: `pwsh scripts\verify-push.ps1` walks the subscribe → send → receive path locally.
+- Stale-subscription cleanup: `scripts/purge-stale-push.sql` removes web-push rows orphaned by the domain migration (`*.nip.io` → `chat.4xbo.com`). The origin is never stored (only the push-service `endpoint`), so the discriminator is **time** — `created_at < cutover`. DELETE-only, touches **only** `push_subscriptions` (never `device_push_tokens`), idempotent, dry-run by default (deletes require `-v confirm=yes`). Mode A = before-cutover, Mode B = all (force re-register). Run against prod with `psql "$DATABASE_URL" -f`.
 - **VAPID keys are long-lived** — rotating invalidates every existing browser subscription. Treat as `AUTH_PEPPER`-level secret. Generate once: `npx web-push generate-vapid-keys`.
 
 ### Client (PWA)
 `frontend/lib/push.ts` registers `/sw.js`, subscribes **only after a user gesture** from the Mobile Push settings panel (never automatic), detects iOS standalone-PWA requirement. `frontend/public/sw.js` handles the `push` event → `showNotification` and focuses/opens the chat on click. `manifest.webmanifest` + `icons/` make it installable. Verify end-to-end with `scripts/verify-push.ps1`.
 
+### Native Android push (FCM)
+`src/notifications/fcm.js` + the FCM routes in `push-routes.js` — the **third** fan-out channel, a sibling of Web Push for the Capacitor Android app (the Android WebView can't run the Web Push API). Documented in full in `FCM_PUSH.md`. The single integration seam is `fanOutFcm(session, payload)` in `service.js`, called once right after `fanOutWebPush` inside `maybeEmitNotification`. It **reuses the exact same gate helpers** (`getAudienceUserIds`, `isUserActivelyViewing`, `getOrCreateSettings`, `evaluatePushPolicy`) so mute / quiet-hours / per-chat-mute / active-chat suppression are decided once and apply identically across socket, web push, and FCM — the same "gate lives once" rule, extended. The web-push path is byte-for-byte unchanged.
+
+- Storage: `device_push_tokens` (one row per app install, `token` UNIQUE; `fail_count` drives dead-token purge after ≥5 failures or an FCM `unregistered` response). **New table only — no existing schema altered.**
+- Routes (additive, under `/api/push`): `GET /fcm/status`, `POST /fcm/register` (auth+csrf, upsert token), `DELETE /fcm/register` (auth+csrf), `GET /fcm/devices`, `POST /fcm/test` (auth+csrf).
+- Gate: **no-op until a Firebase service account is configured** (`FIREBASE_SERVICE_ACCOUNT_JSON` inline / `FIREBASE_SERVICE_ACCOUNT` file path / `GOOGLE_APPLICATION_CREDENTIALS`). Missing → `fcm_not_configured`, push still works for web/socket. `firebase-admin` is the sender SDK. Treat the service-account key as `AUTH_PEPPER`-level.
+- Frontend: `frontend/lib/native/push-native.ts` (FCM lifecycle, all gated on `isNativeApp()`); `AuthGate` binds listeners + `registerNativePushQuietly()` on native login (re-registers if already granted — **never prompts**) and listens for the `4xbo:open-chat` window event for tap deep-linking to `/whatsapp?chat=<chatId>`. Permission is requested once, only from the Settings "Enable notifications" gesture. Notification channel id `4xbo_messages_v2`, importance HIGH (bumped from `4xbo_messages` to force a sound-enabled channel — Android channels are immutable after creation). The `fcm.js` payload `channelId` must match this constant.
+- Log keys: `fcm_configured` / `fcm_not_configured`, `boot_fcm_schema_ready`, `fcm_token_registered`, `[FCM_SENT]`, `[FCM_SEND_FAILED]`, `[FCM_TOKEN_PURGED]`, `fcm_throttled`.
+
+### Notification preferences + manual Online/Offline gate
+`/api/notification-settings` (`src/notifications/routes.js`) — per-user prefs (sound on/off, desktop on/off, volume, mute-until, quiet hours start/end) persisted in `notification_settings`. Backend trigger is `maybeEmitNotification` (`src/notifications/service.js`): `shouldNotify` passes only for `source=live, type=notify, !fromMe`, and it's called from `_persistInBackground` (NOT `_persistIncomingMessage`) gated on the row being newly `inserted`, so the chime fires exactly once per genuinely-new message — history sync / reconnect replay / DLQ replay never alert. The **frontend** `NotificationProvider` (`frontend/lib/notification-context.tsx` + `notification-sound.ts`) consults user prefs to decide whether to play the sound / show the desktop popup. AuthGate wraps the tree with `NotificationProvider` after login.
+
+**Manual Online/Offline gate (commit `feeca1e`).** The employee's manual Online/Offline toggle is the single source of truth for OS-push delivery. Inside `service.js`, both `fanOutWebPush` and `fanOutFcm` call `presence/db.js → canReceiveNotifications(userId)` per recipient and **skip** that user when it returns false. `canReceiveNotifications` reads `getManualStatus` — the latest `user_presence_log` row with `source LIKE '%manual%'` — and blocks **only** on an explicit `offline` toggle; never-toggled (`null`) and `online`/`away` stay eligible (no regression for teams that never touch the button). It is deliberately independent of socket connect/disconnect, app open/close, and idle churn — a reconnect cannot re-enable a user who manually went offline. The socket `new_notification` emit itself is **unchanged** (still always fires); the frontend `NotificationProvider` seeds its in-app sound/popup gate from `getMyPresence().manual_status` and reacts only to `presence:update` events tagged `source:'manual'`. Debug log lines: `[Notifications] Blocked because user offline` / `[Notifications] Allowed for user` (with `channel`).
+
+**Settings reach every device; quiet hours follow the user's zone.** `PATCH /api/notification-settings` emits the saved settings as `notification_settings` to `user:<id>`, and `NotificationProvider` applies them (ignoring a copy older than its `updatedAt`) and re-fetches on socket reconnect, so a mute, an unmute or new quiet hours apply on every open tab and app without a reload (before, each device kept the prefs it loaded at sign-in). The settings page sends the device's IANA zone with each quiet-hours change (`timeZone` → `time_zone`), the provider backfills it once for rows that have quiet hours but no zone, and `evaluatePushPolicy` reads the hour in that zone: on a UTC server, 10 PM → 7 AM set in India had silenced pushes 3:30 AM → 12:30 PM IST. The top-bar switch (`PresenceIndicator`) and the `/me` card (`PresenceCard`) show `manual_status ?? "online"`, the gate's own default, so someone who never toggled no longer sees OFF while notifications are on.
+
 ---
 
 ## 12. Frontend architecture
 
-### App Router pages (`frontend/app/`)
+### 12.1 App Router pages (`frontend/app/`)
 Root `layout.tsx` wraps every route: `ThemeProvider` → `AuthGate` → `AppShell` → `Toaster`.
 
-- **Public/self:** `/login`, `/forgot-password`, `/me`, `/me/change-password`, `/settings/notifications`, `/settings/canned-replies`
-- **Inbox:** `/whatsapp` (the full-height two-pane `WhatsAppWidget`)
-- **Directory (admin):** `/employees`, `/employees/new`, `/employees/[id]`
-- **Admin:** `/admin/{activity, agent-performance, departments, presence, settings, system-health, tags, users, whatsapp-status}`
-- **Root `/`** — home dashboard; `AppShell` one-shot redirects first authed visit to `/whatsapp`.
+- **Public/self:** `/login`, `/forgot-password`, `/me`, `/me/change-password`, `/settings/notifications`, `/settings/canned-replies`.
+- **Inbox:** `/whatsapp` (full-height two-pane `WhatsAppWidget`; the module label is rebranded **"4XBO Chat"**) and `/sync` ("Sync & Recovery": resync/recover; deliberately not admin-only).
+- **Directory:** `/employees`, `/employees/new`, `/employees/[id]` (a read-only detail page with admin Edit/Archive; it replaced the old side-drawer).
+- **Admin:** `/admin/{activity, agent-performance, departments, presence, settings, system-health, tags, users, whatsapp-status}`.
+- **Modules:** `/issues` and `/issues/[id]` (Issues board, §14), `/news-bot` ("Forex News", admin-only, §15), `/meetings` (Meet Scheduler frame, §16).
+- **Root `/`:** `AppShell` one-shot redirects `/` → `/whatsapp`. Where a fresh login lands is unverified: `login/page.tsx` calls `router.replace("/")` while `AuthGate` replaces to `/employees`, and the final page depends on render timing.
+
+Branded route loading is centralized in `RouteLoader` (anti-flicker delay) via per-route `loading.tsx` files.
 
 > The `agent-performance` page renders a Recharts dashboard over `agent_sla_daily`. (Earlier `analytics` / `health-analyzer` stubs referenced in older docs are not present in the current `app/` tree.)
 
-### Components (`frontend/components/`)
-- **Auth/shell:** `AuthGate` (loads `/api/auth/me`, redirects to `/login` on 401, wires `NotificationProvider` + service-worker registration + push auto-resubscribe), `shell/{AppShell, Sidebar, Topbar}`.
-- **Inbox:** `WhatsAppWidget` (inline full-page two-pane: `ChatList` + `ChatPanel`), `ChatList`, `ChatPanel`, `ChatHeaderMenu` (claim/tags/mute/rename), `ContactInfoPanel`, `MediaViewer` (lightbox), `inbox/{FilterBar, BulkActionBar}` (status/tag/claim filters + bulk toolbar over support endpoints), `QRLogin`.
-- **Presence/notifications:** `PresenceCard`, `PresenceIndicator`, `NotificationSettings`, `Avatar`.
+### 12.2 Components (`frontend/components/`)
+- **Auth/shell:**
+  - `AuthGate` loads `/api/auth/me` and redirects to `/login` on 401. It wires `NotificationProvider`, service-worker registration and push auto-resubscribe; on native it binds the FCM listeners.
+  - `shell/{AppShell, Sidebar, Topbar}`.
+- **Inbox:**
+  - `WhatsAppWidget`: inline full-page two-pane (`ChatList` + `ChatPanel`). There is no floating window or FAB; the old `WhatsAppFab.tsx` / `WhatsAppWindow.tsx` are deleted, so don't reintroduce them.
+  - `ChatList`, `ChatPanel`, `ChatHeaderMenu` (admin-only chat rename).
+  - `ContactInfoPanel`, including a tabbed **Media / Docs / Links** panel (`MediaLinksDocs`). It is fed by `GET /api/wa/company/contacts/:chatId/info` (`recentMedia`, `recentDocs`, `recentLinks`, `mediaCount`, `docCount`).
+  - `MessageSearchPanel` (in-chat search) and `MediaViewer` (lightbox).
+  - `EmojiPicker`: custom, with data from `@emoji-mart/data`. `@emoji-mart/react`'s `<Picker>` is still a dependency but no longer rendered.
+  - `mentions/{MentionDropdown, MentionInputOverlay, MentionRenderer}`, `inbox/{FilterBar, BulkActionBar}`, `QRLogin`.
+- **Presence/notifications:** `PresenceCard`, `PresenceIndicator`, `NotificationSettings` (holds the "Mobile push" / "Enable notifications" UI), `Avatar`.
+- **Modules:** `issues/{IssuesBoard, IssueDetail, shared}`, `news/ForexNewsConsole`.
 - **UI primitives:** `ui/{Card, Skeleton, EmptyState, RouteLoader, PageSkeletons, AppBootScreen}`.
 
-### State & data layer (`frontend/lib/`)
+### 12.3 State & data layer (`frontend/lib/`)
 - **Context providers:**
   - `RealtimeProvider` (`realtime.tsx`) — owns the single Socket.IO connection; exposes `useConnectionState`, `useSocketEvent(event, handler)`, `useOnReconnect(cb)`.
   - `CompanySessionProvider` (`company-session.tsx`) — resolves the shared company session (`paired`, `connected`, `qr`, `isAdmin`, `canSend`); REST seed + live patch on `status`/`ready`/`qr`/`reset`.
@@ -453,42 +712,269 @@ Root `layout.tsx` wraps every route: `ThemeProvider` → `AuthGate` → `AppShel
   - `ThemeProvider` (`theme.tsx`) — dark/light token switch via `html[data-theme]`.
 - **API & socket:** `api.ts` (typed fetch wrapper, CSRF header injection, 401→`/login`), `auth.ts` (login/logout/me/change-password/recovery), `socket.ts` (Socket.IO singleton).
 - **Notifications:** `notification-sound.ts` (debounced chime), `notification-desktop.ts` (OS popups), `push.ts` (Web Push client / SW registration), `notify.ts`.
-- **Domain helpers:** `types.ts` (shared `Chat`/`Message`/`Role`/`Employee` types), `presence.ts`, `activity.ts`, `sender.ts`, `datetime.ts`.
+- **Domain helpers:** `types.ts`, `presence.ts` (`getMyPresence`, used by the manual Online/Offline gate), `activity.ts`, `sender.ts`, `datetime.ts`, `mentions.ts`, `linkify.tsx`, `news.ts`, `issues.ts`.
+- **Native (Capacitor only):** `native/{capacitor.ts (isNativeApp), back-button.tsx, push-native.ts}` (§13.1).
 
-### Hooks (`frontend/lib/hooks/`)
-`useChats`, `useMessages`, `useSyncState`, `useChatLock`, `useTypingIndicator`, `useViewingByChat`, `useNotifications`, `useRepairState`.
+### 12.4 Hooks (`frontend/lib/hooks/`)
+- Data and sync: `useChats`, `useMessages`, `useSyncState`, `useRepairState`, `useNotifications`.
+- Collaboration: `useChatLock`, `useViewingByChat`.
+- Typing: `useTypingIndicator` (teammates, `AGENT_TYPING`) and `useWaTyping` (contacts, `wa:typing`).
+- Mentions: `useChatMembers`, `useMentionableUsers` and `useGroupParticipants` power the @mention picker and the group-participant surfaces.
 
 **The rehydrate-from-REST pattern (load-bearing):** the frontend **always rehydrates from REST, never trusts websocket history.** `useChats` / `useMessages` refetch on **mount, socket reconnect (`useOnReconnect`), and `visibilitychange`**. Live socket events only *append* (`mergeIncoming` / `applyDelta`) — they never trigger a re-fetch. This keeps the durable Postgres store authoritative and the socket a pure nudge.
 
-### Config (`frontend/next.config.js`)
-Rewrites `/api/*`, `/media/*`, `/socket.io/*` to `BACKEND_URL` so **cookies stay first-party** (same-origin). **Two** `/socket.io/` rewrites are required (a literal `/socket.io/` plus `/socket.io/:path+`) because Next 14 collapses the trailing slash on `:path*` and breaks the polling handshake. `skipTrailingSlashRedirect: true` is load-bearing. Security headers set here too.
+### 12.5 Config (`frontend/next.config.js`)
+- **Backend proxy:** rewrites `/api/*`, `/media/*` and `/socket.io/*` to `BACKEND_URL`, so **cookies stay first-party**. This applies **only when `BACKEND_URL` is set**; if it is empty there is no backend proxy at all.
+- **Socket.IO:** two `/socket.io/` rewrites are required, a literal `/socket.io/` plus `/socket.io/:path+`. Next 14 collapses the trailing slash on `:path*`, which breaks the polling handshake.
+- `skipTrailingSlashRedirect: true` is load-bearing.
+- **Meet Scheduler:** `/meet` and `/meet/:path*` rewrite to `MEET_URL` (default `http://127.0.0.1:3100`; empty disables). These rewrites are added even when `BACKEND_URL` is unset (§16).
+- **Security headers:**
+  - The global rule sets `X-Frame-Options: DENY`. A later rule gives `/meet/:path*` `SAMEORIGIN`.
+  - `Permissions-Policy` includes `microphone=(self)`. The voice-note recorder needs it; removing it breaks voice notes silently.
 
-### Design tokens
+### 12.6 Design tokens
 `frontend/app/globals.css` + `frontend/tailwind.config.js`, sourced from `design-system/whatsapp-operations-portal/MASTER.md`. **No hex in components** — use `text-text-*` / `bg-bg-*` token classes.
+
+### 12.7 Sidebar (`components/shell/Sidebar.tsx`)
+- **Main menu:** deliberately stripped to WhatsApp-first. It has a hardcoded `/whatsapp` link plus `MENU`: Employees, Notifications, System Health, Agent Performance, Issues, Sync & Recovery, Forex News.
+- **Admin-only items** (System Health, Agent Performance, Forex News) are hidden by `MENU.filter((it) => !it.adminOnly || isAdmin)`.
+- **Unlisted pages:** Chat Tags and Canned Replies are intentionally left out, so several pages are reachable by URL only.
+- **`BOTTOM_NAV`:** a separate section pinned under the main nav (border-top), in both the desktop aside and the mobile drawer. It holds **Meetings** (`CalendarClock`, `/meetings`, not admin-only).
+- Item rendering is factored into `navLink(it)`.
+
+### 12.8 Chat-UI behaviours (`ChatPanel.tsx` + friends)
+
+#### Clickable URLs + WhatsApp text formatting (`frontend/lib/linkify.tsx`)
+Turns URL substrings inside already-rendered plain message text into safe external links. Called from `ChatPanel`'s `MessageBodyText` on the **non-mention text segments only**, so mentions, alignment, reactions, replies, and edited-message rendering are untouched. Two security layers: (1) the regex matches `http(s)://` / bare `www.` only — every other scheme (`javascript:`, `data:`, …) is structurally unmatchable; (2) `safeHref` re-parses with the `URL` constructor and hard-fails anything not http/https. Web → `<a target="_blank" rel="noopener noreferrer">`. Native (Capacitor Android) → the tap is routed to the device browser via Capacitor's `onCreateWindow` (Android Intent), so the chat WebView never navigates away. No native plugin and **no APK rebuild** — the existing APK picks this up from `server.url`.
+
+**WhatsApp inline markdown** (`formatWhatsAppText` in `ChatPanel.tsx`, commit `e3061e7`) renders `*bold*` → `<strong>`, `_italic_` → `<em>`, `~strikethrough~` → `line-through`, and ` ```monospace``` ` → `<code>`. It runs in the **same non-mention pipeline** as `linkify` (the plain segments between mentions/team-name highlights), recurses to support nesting, and delegates each leaf text run to `linkify` — so formatting, links, mentions, and team-name highlighting compose without any of them clobbering the others. Keep this ordering intact: mention/team-name split first, then `formatWhatsAppText`, then `linkify` on the leaves.
+
+#### Message action menu (`wa-menu-in` keyframe)
+WhatsApp-Web-style per-message actions (commit `007c75e`):
+- **Trigger:** a single `⌄` (`ChevronDown`) pinned to each bubble's top-right corner. It is hidden by default and revealed by **hover** on desktop (`group-hover/bubble:opacity-100`) or by **bubble-tap** on touch. Touch is detected via `isTouch` = `matchMedia("(hover: none)")`, and tapping a bubble toggles `touchActionsOpen`.
+- **Dropdown items:** React / Reply / Edit (own text messages only, §6.6) / Forward / Delete.
+  - React swaps in a 6-emoji quick-picker (`👍 ❤️ 😂 😮 😢 🙏`).
+  - Delete opens `DeleteMessageDialog` (for me / for everyone), then calls `onDelete(scope)`.
+- **Popovers:** both render through `AnchoredPopover`, which portals to `<body>` with viewport-clamped fixed positioning and its own `fixed inset-0` dismiss overlay. The scrolling list therefore can never clip them.
+- **Animation:** entrance via `animate-[wa-menu-in_120ms_ease-out]` (keyframe in `globals.css`).
+- **State:** `menuOpen`, `reactOpen`, `touchActionsOpen`, `deleteOpen`, `menuTriggerRef`.
+
+**Invariant:** the menu only changes the *access pattern*. It calls the existing `onReact` / `onReply` / `onEdit` / `onForward` / `onDelete` handlers. Don't reintroduce inline action handlers on the bubble.
+
+#### Composer paste-to-attach + album grid
+Pasting (commits `5a00633`, `7b851ac`, `d7465b7`) stages **every** file the clipboard carries: `onComposerPaste` loops all items, and `pastedAttachments` is a list.
+
+- **Gallery preview:** while anything is staged, the message list is replaced by a WhatsApp-style gallery. It has a large active preview and a thumbnail strip (click a thumb to promote it, per-thumb ×). An "add more" **+** tile is backed by a hidden `multiple` input that stages files rather than sending them. A close **×** clears the whole batch. The composer stays as the caption + send bar.
+- **Sending:** each file goes through the **existing** media flow, one `/send/media` upload per file via the shared `uploadOneFile` core. The caption goes on the **first** file only, and optimistic `ts` values are staggered to keep paste order. No new API was added.
+- **Anti-ban pacing:** `/send/media` sits behind the per-user `send` bucket (20 burst + 5/s). On a 429, `uploadOneFile` honours `Retry-After` and retries the same file, up to `MAX_RATE_RETRIES` (8).
+- **Paperclip vs paste:** the paperclip stays single-file / immediate-send; paste is the multi-file staged path.
+- **Cleanup:** every preview object URL is revoked on remove, send, chat switch and unmount. Revocation is array-aware, with a `pastedUrlsRef` mirror for the unmount closure.
+
+**There is no file-type allow-list.**
+- Client: `ACCEPT_FILES = ""`, and `isAllowedFile` accepts any file. It is kept as the single hook point in case a restriction returns.
+- Server: `classifyMedia` (`company-routes.js`) picks image, video or audio by MIME prefix or extension, and sends everything else as a document (`application/octet-stream` when the type is blank). `ALLOWED_DOC_MIMES` / `ALLOWED_DOC_EXTS` still exist, but they only choose the bubble kind.
+- Size cap: `UPLOAD_MAX_BYTES` (200 MiB, buffered in RAM per send).
+
+**Album grid** (sent/received media, `AlbumBubble` / `AlbumTile` in `ChatPanel.tsx`):
+- **Grouping:** `getAlbumRun` (inside the message `.map`) collapses consecutive `image`/`video` messages accepted by `isAlbumMedia` into ONE WhatsApp-style grid bubble. Members must share the same **direction** (`fromMe`) and day, with a gap under `ALBUM_GAP_MS` (60 s). `albumAdjacent` does **not** compare sender identity, so in a group, consecutive captionless images from different participants can merge. The run's lead renders `<AlbumBubble>`; later members `return null`.
+- **Layout:** `AlbumBubble` lays out 2/3/4 `<AlbumTile>`s (`grid-cols-2`; in the 3-up case the lead gets a wide `col-span-2`). Each tile is overlaid with its time + `StatusTick`, and the 4th tile is dimmed with a **+N** when the run exceeds 4.
+- **Tiles:** every tile opens the shared `MediaViewer`. An `onError` on the tile `<img>` degrades TTL-expired or unfetchable media to a placeholder icon instead of a broken image.
+- **Pure rendering:** the grid groups the N separate media rows Baileys already delivers for an album (the `[album × N]` parent stub stays filtered out), and the N rows our own multi-file paste sends. There is no backend or schema change.
+- **Exclusions:** `isAlbumMedia` keeps a media row OUT of an album, rendering it as a full `Bubble`, when the grid can't faithfully show it:
+  - it carries a caption, a reply (`quoted`), reactions, or an `isForwarded` label;
+  - it is a `failed` send (needs the retry affordance);
+  - it is a delete-for-everyone tombstone;
+  - it is still optimistic (`local-*`).
+
+#### Message search, jump-to-message, upload progress, typing, pairing splash
+Four surfaces that landed together (`ea8e328` + `fbca29a`); all are UI/route additions — none touches the persistence pipeline.
+
+- **Two different search engines, deliberately.** `GET /api/wa/company/search` (global) is **word-level tsvector** over the `messages.search_tsv` GIN index with `ts_headline` snippets. `GET /api/wa/company/chats/:chatId/messages/search` (in-chat, `components/MessageSearchPanel.tsx`) is a case- and accent-insensitive **substring** match accelerated by `pg_trgm`, because the panel searches as-you-type and `"hell"` must find `"Hello"` — a tsquery can't do that. `unaccent` is probed once lazily and skipped when the extension isn't installed (degrades to accent-sensitive, never fails). Keyset-paginated (`"<ts>_<id>"` cursor), newest first, with optional `senderId` / `before` filters; an unparseable `before` is **ignored, not rejected**, so a half-typed date can't break the panel. **Highlight offsets are computed server-side** and re-based onto the truncated `snippet` (`buildMatch`), so the client never reasons about the truncation offset — keep that split. `chatId` is never trusted alone: every query is scoped by the server-resolved `req.companySession.id`.
+- **`MessageSearchPanel` owns its own state** and talks to the thread through exactly two callbacks (`onJump`, `onClose`). It never reads or mutates thread message state, so opening search can't disturb scroll position or live socket updates.
+- **Jump-to-message** — tapping a quoted reply or a search hit scrolls to the original and plays the `wa-jump-flash` keyframe (`globals.css`). The target carries a **nonce** so the animation replays when the same message is jumped to twice; React bails on identical state, so without it the second tap looks dead.
+- **Real upload progress** — `postFormWithProgress` in `frontend/lib/api.ts` uses `XMLHttpRequest` purely for `upload.onprogress` (`fetch` can't report request-body progress). Its thrown-error shape is kept byte-compatible with `handle()` (`{status, body}`), so the existing 429 / `Retry-After` pacing in `ChatPanel` works unchanged — don't "modernize" it back to `fetch`. 100% means *the backend has the bytes*, not delivered; the bubble's tick still owns delivery state. Cancel aborts the XHR and drops the bubble; a genuine failure keeps the bubble with Retry and holds the `File` so the retry can re-send it.
+- **Contact typing indicator** — `useWaTyping` (`frontend/lib/hooks/useWaTyping.ts`) subscribes **once, chat-list-wide** (the sidebar must show "X is typing…" for chats that aren't open) to the `wa:typing` socket event, and sweeps on a 1s tick against each entry's `until` so a lost "paused" packet, a closed socket, or a backend restart clears the bubble on its own. Purely ephemeral — nothing persisted. Sibling of `useTypingIndicator` (teammates, `AGENT_TYPING`); don't merge them.
+- **The pairing splash is keyed on `paired`, not `connected`.** Reads are DB-backed (`/chats` and `/messages` carry no `requireCompanyConnected`), so a two-second socket drop must leave the inbox up — keying it on `connected` blanked the whole inbox and falsely told the user an admin had to re-scan a QR. `ConnectionBanner` covers the gap.
 
 ---
 
-## 13. Observability
+## 13. Native shells (Android + Windows)
+
+### 13.1 Native Android app (Capacitor)
+`frontend/capacitor.config.ts` + `frontend/android/` — an installable Android APK that is a **thin native shell** around the live production portal. Capacitor's `server.url` points the WebView at the prod HTTPS host, so auth, Socket.IO, media, routing, and notifications all run against prod exactly as the browser does — **a new VPS deploy updates the app with no APK rebuild**. The only bundled web asset is `frontend/capacitor-fallback/index.html` (a tiny offline page shown on load failure). There is no second frontend, embedded DB, or offline clone. `appId` `com.fourxbo.portal`, `appName` `4XBO Support`. Full build/sign/release runbook: `ANDROID_CAPACITOR.md`.
+
+- Native-only client glue lives in `frontend/lib/native/`: `capacitor.ts` (`isNativeApp()` guard), `back-button.tsx` (hardware-back interceptor registry — chat view is React state not a route, so a plain `history.back()` isn't enough: Chat → Inbox → Exit), `push-native.ts` (FCM, above). Everything is `isNativeApp()`-gated so the same bundle runs unchanged in a plain browser.
+- The APK loads code from `server.url`, so client changes (e.g. the back-button hook) reach the app only **after** the frontend is deployed to the VPS. A native-config change (e.g. adding `google-services.json`) is the only thing that needs an APK rebuild + `cap:sync`.
+- **Composer Enter divergence:** in `ChatPanel`'s textarea `onKeyDown`, an `isNativeApp()` gate makes Enter insert a newline (send is Send-button-only) on native Android, while web/PWA keeps Enter-to-send / Shift+Enter-for-newline. Same single bundle, branched on the platform guard — don't unify them.
+
+### 13.2 Native Windows desktop app (Tauri)
+`desktop/` (**not** part of the npm workspace — its own `package.json`, run from inside `desktop/`) — a **Tauri v2** thin-shell Windows client, the desktop sibling of the Capacitor Android app. The WebView2 window simply loads the live prod site (`DEFAULT_URL = "https://chat.4xbo.com"` in `src-tauri/src/lib.rs`, override at runtime via `FOURXBO_URL`), so auth, Socket.IO, media, RBAC, routes, and notifications all run against prod unchanged — **a new VPS deploy updates the desktop app with no rebuild**. It bundles **no** backend, DB, Express, API, or Baileys; the only bundled asset is `desktop/src/index.html` (the offline fallback, reused from the Android offline page). `productName` `4XBO Support`, `identifier` `com.fourxbo.support.desktop`. Full runbook in `desktop/README.md`.
+
+- **Commands (run from `desktop/`):** `npm install` (installs `@tauri-apps/cli`) → `npm run dev` (window on the live site) / `npm run build` (compiles + emits `msi` + `nsis` installers under `src-tauri/target/release/bundle/`) / `npm run icon` (regenerate `src-tauri/icons/*` from `icons/app-icon.png`). Build host needs Rust stable + MSVC C++ Build Tools + WebView2 (preinstalled on Win 10/11).
+- **Native glue in `src-tauri/src/lib.rs`:** single-instance focus, system tray (Open · Reload · Start-with-Windows · Quit), minimize-to-tray on window close (quit only from tray), launch-on-startup (`tauri-plugin-autostart`), and a **non-destructive** notification bridge that forwards the web app's existing `new Notification(...)` calls to native OS toasts (no website code changed; silently no-ops if unavailable). `capabilities/remote.json` grants the live site **notification access only**.
+- **Native OS toasts only fire for an *installed* build** (MSI/NSIS) — in `npm run dev` they show under the "PowerShell" name. The in-window sound/popup the site already renders work as-is regardless.
+- Auto-updater is **not** enabled (needs signing keys + a release endpoint); `desktop/README.md` documents the opt-in steps.
+
+### 13.3 Prebuilt binaries (`releases/`)
+`releases/4XBO-Support-1.0.0-release.apk` and `releases/4XBO-Support_1.0.0_x64-setup.exe` are **tracked in git** (commit `c40449f`; there is no `.gitignore` rule for them). Both shells load the live site, so they only need rebuilding, and replacing here, after a native-config change.
+
+---
+
+## 14. Issues board
+`/api/issues` (`src/issues/routes.js` + `src/issues/db.js`) — a **self-contained** internal issue tracker for the support team, fully decoupled from the WhatsApp engine. The router owns only its two tables (`issues` + `issue_comments`) and never imports WhatsApp / notification / presence code; its schema inits in Phase 2 (`initIssuesSchema`, `boot_issues_schema_ready`). `GET /` (any authed user, `?status=` filter) / `POST /` (any authed user, create) / `GET /:id` (detail + comment thread) / `POST /:id/comments` (any authed user) / `PATCH /:id` (**admin only** — status change: Mark Solved / Reopen / In Progress). All mutations are CSRF-protected. **There is intentionally no delete endpoint** — issues are permanent by spec. Frontend at `/issues` + `/issues/[id]`. (The older standalone Support Center module and its `/api/support` routes/tables were removed in 3d92d8b — not to be confused with the WhatsApp support-CRM at `/api/wa/company/support`, which is untouched.)
+
+---
+
+## 15. Forex News module
+`/api/news` (`src/news/{db,routes,service}.js`) — a **self-contained, additive** module that scrapes a forex economic calendar into PostgreSQL and broadcasts curated events to WhatsApp groups, both **manually** (operator picks events/groups, clicks Send) and on a **daily auto-schedule** (Phase 2, now shipped — see Daily scheduler below). Spec lives in `News Bot Md Files/` — the four UPPERCASE files (`00-ARCHITECTURE`, `01-BACKEND-SPEC`, `02-FRONTEND-SPEC`, `03-BUILD-CHECKLIST`) are the authoritative set. (The folder once also carried an unrelated lowercase spec set for a trading/backtest system that was never implemented in this repo — those files have been deleted; if a stray copy resurfaces, ignore it.)
+
+- **Owns only its four tables** (`news_sources`, `news_events`, `news_groups`, `news_deliveries`); schema inits in Phase 2 (`initNewsSchema`, `boot_news_schema_ready`). Auto-seeds one `news_sources` row (Forex Factory weekly JSON feed `ff_calendar_thisweek.json`).
+- **The hard constraint (C1–C6 in the spec): it never touches Baileys or the inbound pipeline.** It is a *caller* of the engine, never a modifier. The **only** outbound path is `sessionManager.sendText` — which is what inherits the anti-ban rate cap, the durable outbox, and `(session_id, chat_id, id)` dedup. There is **no direct `@whiskeysockets/baileys` import** anywhere under `src/news/`, and no `require("server")` (would be a circular import). Every row scopes by `session_id` (resolved via `getCompanySession()`).
+- **Scraper** = one low-frequency `setInterval` registered in **Phase 4** (default `NEWS_SCRAPE_INTERVAL_MS` 30min, one warm fetch ~20s post-boot), same wall-clock idiom as `computeAgentSlaDaily` — **no cron/Redis/BullMQ**. `runNewsScrape` **never throws** (a down feed logs `news_fetch_failed` and the interval keeps running). **Outbound throttle state lives on the `news_sources` ROW, not in a module variable** (`last_fetch_at`, `cooldown_until`, `fail_streak`, added by `initNewsSchema`) — the thing that actually hammered Forex Factory into 429s was *process restarts*: every boot fires a warm scrape, so `node --watch` / a crash loop / a deploy issues one request per restart and an in-memory cooldown resets with it. The attempt is stamped **before** the request, so a crash mid-fetch still consumes the budget. `fetchJson` **never retries a 429/503 inline** (the old 1.5s retry doubled the request count against a server that had just asked us to slow down) — it breaks out, honours `Retry-After` when present, and otherwise backs off exponentially (`NEWS_FETCH_BACKOFF_MS` 60s → `NEWS_FETCH_MAX_BACKOFF_MS` 30min). `getEnabledSources` **must keep selecting the three throttle columns** — an absent column reads as `undefined` and silently disables both gates. Idempotent upsert: `news_events` UNIQUE `(source_id, session_id, dedup_key)` where `dedup_key = external_id || sha1(eventTime|currency|title)`, `ON CONFLICT DO UPDATE` refreshes only the volatile released values (`actual/forecast/previous/fetched_at`).
+- **Daily scheduler** (`runSessionBroadcasts` in `service.js`): the Phase-2 auto-broadcast. It is a second wall-clock tick (~30 s, `NEWS_SESSION_TICK_MS`), also registered in Phase 4.
+  - **One daily all-currency broadcast, not two market sessions.**
+    - The scheduler loop iterates only `["london"]`, and the frontend renders one panel.
+    - The `us` session is dormant: its schema columns, `/session/us` routes, `NEWS_LONDON_CURRENCIES` / `NEWS_US_CURRENCIES`, `assignSession`, `NEWS_SESSION_HEADING` and the 🇬🇧/🇺🇸 headings are dead code kept for rollback.
+    - The live `london` slot is repurposed as the all-currency daily: `NEWS_SESSIONS.london.currencies = [...NEWS_CURRENCIES]` (default USD/EUR/GBP/CAD).
+  - **Send time:**
+    - The default is **11:00 UAE** (`london_send_time` default `'11:00'`). An every-boot migration moves rows still on the old `'09:30'` default to `'11:00'`, so an operator can't pin a group to exactly 09:30.
+    - The header's `*Time*` line shows **each group's configured send time**, rendered 12-hour via `hhmmTo12h`; `sendNewsToGroups` passes `groupJid` to `formatFn`. `NEWS_DISPLAY_TIME` ("11:00 AM") is only the fallback.
+  - **Tick:**
+    - Each tick coalesces one pre-send scrape. Then, for each enabled slot inside its catch-up window (`NEWS_SEND_WINDOW_MIN`: 90 min after send time by default, max 360) that hasn't sent today, it dispatches via the same `sendNewsToGroups` pipeline, attributed to a synthetic **"News Bot"** profile.
+    - Send-once is guaranteed by an atomic per-day claim (`claimSessionSend`). A failed tick releases the claim, so a later tick in the window retries.
+  - **Clock:**
+    - All times resolve in UAE (`Asia/Dubai`, `NEWS_TIMEZONE`). The `uaeHhmm` gate is ICU-validated at boot (`checkNewsTimezone` → `news_timezone_ok` / `news_timezone_unresolved`).
+    - If ICU can't resolve the zone, the gate falls back to a fixed offset (`NEWS_UTC_OFFSET_MIN` 240, no DST). That failure mode would otherwise silence auto-send while the manual button, which has no time gate, still works.
+  - **Impact set: `high` / `medium` / `holiday`.**
+    - `listTodayByCurrency` / `listUpcomingTodayByCurrency` filter `impact IN ('high','medium','holiday')`, so low impact is excluded.
+    - Titles matching `NEWS_TITLE_OVERRIDES` (case-insensitive substrings, default `FOMC,Crude Oil Inventories,Natural Gas Storage`) pass regardless of impact.
+  - **Daily list** (`buildSessionTodayList` → `dedupeNewsEvents`):
+    - It is **uncapped**: it sends every qualifying event in the current "news day", the 24 h window starting at `NEWS_DAY_START` (11:00 UAE).
+    - `dedupeNewsEvents` first collapses near-duplicate feed rows (same identity, drifted time → keep the earliest).
+    - `NEWS_SESSION_MAX` / `selectNewsMessageEvents` only govern the dormant `buildSessionSelection` and the legacy `POST /send` picker. That picker caps at `NEWS_MESSAGE_MAX` and excludes holidays.
+    - A day with no qualifying event sends nothing (the manual send returns `no_eligible_news`).
+  - **Message body** (`formatSessionMessage` ignores the key and always emits `formatMessage`):
+    - Header: `📊 *Forex News Today*` + `*Date*` + `*Time*: <send time> UAE TIME`.
+    - One block per event: 🔴/🟠 by impact, bold currency + title, UAE 12-hour 🕒 time, `*Forecast …*` | `*Previous …*` (both bold, **never Actual**).
+    - Events are grouped by UAE calendar day. Events after midnight follow a `━━━━━━━━━━━━` divider and a `📅 *Tomorrow — <date>*` (or bare date) heading.
+    - Market **holidays render last**, as 🎌 blocks with a `• 📅 *<date>*` line.
+    - Sign-off: `Best regards,` + `*4XBO Team*`, with WhatsApp single-asterisk bold.
+  - **Send serialization:** `sendNewsToGroups` serializes the claim→send→mark section per group JID (`runExclusivePerGroup`), so a manual Send and the auto tick can't split a day's events. Sends are also spaced by `NEWS_SEND_SPACING_MS`.
+- **Routes — the whole module is admin-only:** every route stacks `requireAuth → requireRole("admin")` (mutations also `requireCsrf`); a non-admin gets **403** (`role_denied`). `GET /released-today` (today + released + impact-filtered, default high-only per D8, pre-formatted `pasteLine` + `asOf`), `GET /groups` (picker), `GET /groups/available` + `POST /groups` + `DELETE /groups/:id` + `PATCH /groups/:id/schedule` (curate the picker + each group's per-session `london`/`us` enable + send-time schedule from the live `chats` group list — read-only against `chats`), `GET /session/:key` (read-only — today's eligible events for the slot + a preformatted `message` + `status`/`asOf`; the live UI only calls `london`, though `us` is still routable), `POST /session/:key/send` (manual "Send" of today's news to the groups opted into that slot), `POST /refresh` (fires the **same** overlap-guarded `runNewsScrape` the scheduler uses — read-from-source + idempotent upsert, sends nothing; rate-limited 3 burst / 1-per-min on top of admin+CSRF, because admin+CSRF stops strangers, not an admin holding the button down), `POST /send` (the manual event→group send). The send paths dedup per `(event_id, group_jid)` so the same event can't go to the same group twice, and **space sends** (`NEWS_SEND_SPACING_MS`) so a multi-group burst never starves live agent replies on the shared send budget.
+- **Frontend:** `/news-bot` route (label "Forex News") → `components/news/ForexNewsConsole.tsx` + `lib/news.ts`. **Admin-only surface** — the sidebar item carries `adminOnly: true` (hidden for non-admins by the `MENU.filter((it) => !it.adminOnly || isAdmin)` in `Sidebar.tsx`, same as System Health / Agent Performance), and `ForexNewsConsole` renders an inline `useAuth` "Admin only." guard (mirroring `/admin/users`) so a direct visit to `/news-bot` by a non-admin is blocked, not the console. **A single daily panel** (one `SessionPanel`, still keyed `london` under the hood but titled "📊 Forex News Today" / "Daily") — released-news table, per-group enable toggles (persisting `london_enabled` via `PATCH /groups/:id/schedule`), a Refresh, and a manual **Send** of today's news. The US panel was removed (the backend `us` slot is dormant, above). The Manage-groups modal curates membership **and** edits each group's send-time + scrape-before-min schedule (`GroupScheduleEditor`, UAE times). No socket subscription (non-goal); polls + refetches on focus like the Issues board.
+- **Log keys:**
+  - **Boot:** `boot_news_schema_ready`. `news_timezone_ok` / `news_timezone_unresolved` is the scheduler-clock self-check; `unresolved` means ICU can't resolve `NEWS_TIMEZONE` and the fixed-offset fallback is in use.
+  - **Scrape:**
+    - `news_fetch_start/ok/failed`, `news_scrape_done`.
+    - `news_fetch_skip_overlap` / `news_fetch_skip_no_session` / `news_fetch_skip_no_source`: scrape no-ops.
+    - `news_fetch_throttled` (WARN): the outbound gate held a request back; fields `reason=cooldown|min_interval` + `waitMs`.
+    - `news_event_upsert_failed`: one row failed mid-scrape; the loop continues.
+    - `news_dedupe`: near-duplicate feed rows were collapsed.
+  - **Send:** `news_send_attempt/ok/skip_dup/failed`, `news_session_assignment` (per-session event counts).
+  - **Scheduler tick:**
+    - `news_session_scrape`, `news_session_sent` (carries `uaeNow` + `lateMin`), `news_session_skip_empty`, `news_session_failed`.
+    - `news_session_window_open` (INFO): the first in-window tick of the day per `(group, session)`. It is the **clock heartbeat**: if it is missing at ~11:00 UAE (or the group's configured send time), the clock is the suspect.
+    - `news_session_skip_claimed` (DEBUG): already sent today.
+    - `news_session_tick` (DEBUG): a per-tick dump of `uaeNow` plus every candidate's window status. Set `LOG_LEVEL=debug` to see exactly why nothing fired.
+- **Env knobs:** `NEWS_TIMEZONE` (`Asia/Dubai`), `NEWS_UTC_OFFSET_MIN` (240 = UTC+4 — ICU-free fallback clock for the send-time gate), `NEWS_CURRENCIES` (`USD,EUR,GBP,CAD` — the daily broadcast's whole allow-list), `NEWS_TITLE_OVERRIDES` (`FOMC,Crude Oil Inventories,Natural Gas Storage` — titles matching any of these substrings bypass the high/medium/holiday impact gate; empty string disables), `NEWS_DAY_START` (`11:00` — UAE boundary of the 24h "news day" window the daily list/send covers), `NEWS_DISPLAY_TIME` (`11:00 AM` — **fallback** for the header's `*Time*` line, which normally renders the group's configured send time; the fallback shows only when no schedule time resolves, e.g. the legacy `POST /send` picker), `NEWS_LONDON_CURRENCIES` (`EUR,GBP,CHF`) / `NEWS_US_CURRENCIES` (`USD,CAD`) — **dormant** (only feed the unused `us` slot), `NEWS_SESSION_MAX` (5) / `NEWS_MESSAGE_MAX` (20 — these now only cap the legacy `POST /send` event-picker; the daily auto/manual send is uncapped), `NEWS_SESSION_TICK_MS` (30_000), `NEWS_SEND_WINDOW_MIN` (90, max 360 — catch-up horizon), `NEWS_SEND_SPACING_MS` (600), `NEWS_SCRAPE_INTERVAL_MS` (30min), `NEWS_FETCH_TIMEOUT_MS` (12s), plus the outbound-throttle set: `NEWS_MIN_FETCH_INTERVAL_MS` (5min — persisted floor between any two feed fetches, boot + manual included), `NEWS_FETCH_BACKOFF_MS` (60s) / `NEWS_FETCH_MAX_BACKOFF_MS` (30min), `NEWS_REFRESH_RATE_CAPACITY` (3) / `NEWS_REFRESH_RATE_REFILL_PER_SEC` (1/60).
+- **Rollback is clean** (additive): `news_sources.enabled=false` stops scraping; `DROP TABLE news_*` + revert the four append-only wiring edits removes it with zero effect on chat/Baileys.
+
+---
+
+## 16. Meetings (Meet Scheduler)
+
+`Meet Scheduler/` is a **separate sub-project**: a Google Meet booking app with public booking links, an `/admin` team panel, Google Calendar events with Meet links, Gmail confirmations and day-of reminders.
+
+- **Stack:** Node ≥ 22.5 (`node:sqlite`) and Express 5. SQLite lives at `Meet Scheduler/data/scheduler.db`.
+- **Repo status:** untracked so far. Its own `Meet Scheduler/.gitignore` covers `data/`, `.env`, `node_modules/` and `shots/`.
+- **Guide and tests:** its own guide is `Meet Scheduler/CLAUDE.md`, and its own tests run with `npm --prefix "Meet Scheduler" test` (node:test). It is **not** an npm workspace.
+- **Process:**
+  - Runs on `:3100`. Root `npm run dev:meet` starts it alone, and it is part of `npm run dev` / `npm start` (concurrently names `backend,frontend,meet`). Root `install:all` installs it.
+  - PM2 app `meet-scheduler`: cwd `./Meet Scheduler`, script `src/server.js`, flag `--disable-warning=ExperimentalWarning`.
+  - The VPS needs Node ≥ 22.5 for it, while the portal's engines are `>=20 <25`.
+- **Portal wiring (the CRM backend code is unchanged):**
+  - `frontend/next.config.js` rewrites `/meet` and `/meet/:path*` to `MEET_URL`. The default is `http://127.0.0.1:3100`; an empty value disables it. The rewrite is added even when `BACKEND_URL` is unset. `MEET_URL` is documented in `frontend/.env.example`.
+  - A later header rule gives `/meet/:path*` `X-Frame-Options: SAMEORIGIN`. The global rule is `DENY`.
+  - The sidebar link **Meetings** (`CalendarClock`, `/meetings`, not admin-only) sits in `BOTTOM_NAV` (§12.7).
+- **`/meetings` page** (`frontend/app/meetings/page.tsx`; Topbar keeps the default "4XBO Support", as on Forex News):
+  - Header in the Forex News layout: `CalendarClock` icon tile, **Meetings**, subtitle "Google Meet · booking links · scheduling · reminders", a Google status (dot + connected account, "Google not connected" or "Reconnect Google", from `GET /meet/api/admin/overview`, re-read on every frame load), and, once Google is usable, a **Schedule meeting** button and a settings icon that set the frame's hash (`#schedule`, `#settings`).
+  - Frames `/meet/admin`. Framed, the panel's `theme.js` adds `in-portal` and `admin.css` lays it out for the frame: its own top bar is hidden, its card menu becomes a row of tabs (Dashboard, Bookings) above the content, and its `.portal-dup` copies of what the header or the tabs offer (Bookings' **Schedule a meeting**, **Settings** in its menu, the Dashboard's **All bookings**) are hidden, so each action appears once.
+  - Client pages (booking links `<CLIENT_BASE_URL>/<link_key>`, cancel links `<CLIENT_BASE_URL>/cancel/<token>`) show only the booking UI: no signed-in line even in a browser signed in to the portal, and they call only the scheduler's `/api/public/*` (there is no `/api/admin/me`).
+  - **Clients' own address** (`MEET_CLIENT_BASE_URL`, production `https://meeting.4xbo.com`, setup in `docs/deploy.md` §6a; `Meet Scheduler/src/links.js`): every client link (booking and cancel links, the links in client emails) is built on it, so clients never see `chat.4xbo.com` or `/meet`. It is a separate host pointed at the scheduler (nginx `proxy_pass http://127.0.0.1:3100` with `proxy_set_header Host $host` and `X-Forwarded-Host $host`). On it only the client pages, `/css|js|img` and `/api/public/*` answer; `/`, `/admin`, `/api/admin/*` and `/auth/google` are 404. The scheduler tells the hosts apart by `req.host` (`trust proxy` loopback); Next's proxy always forwards the portal's own host, so the panel is never taken for the clients' host. A client page opened at the portal's `/meet/...` answers 302 to the same path on the clients' address. Host emails link to the portal's `/meetings`.
+  - First health-checks `/meet/api/public/config`. If that fails, it shows a "scheduler is not running" card with **Try again**.
+  - Forwards `?google=` / `?welcome=` (Connect Google results) into the frame src once, then strips them from its own URL. A ref guard keeps this to one pass under React Strict Mode.
+  - Syncs the portal theme into the frame by writing `ms-theme` to localStorage and setting the frame's `data-theme`.
+  - On Capacitor (`isNativeApp()`) shows a note: Google blocks its sign-in inside apps, so connect once from a browser.
+- **Portal mode** (scheduler env `CRM_API_URL`, e.g. `http://127.0.0.1:4000`):
+  - **Session binding:** the middleware in `Meet Scheduler/src/crm.js` guards `/admin`, `/api/admin` and `/auth/google`. It reads the `portal_session` cookie (the proxy forwards it) and keeps the scheduler's own session bound to an HMAC of that cookie.
+  - **Re-validation:** when the cookie changes, it asks the portal `GET /api/auth/me` server-to-server. A portal sign-out, or a different portal user, ends the scheduler session.
+  - **No passwords:** login, forgot, reset and account-password return 404. `/admin` without a session serves `portal.html`, which points to `/login?next=%2Fmeetings`.
+  - **Per-user dashboards:** each portal user gets their own dashboard by connecting their own Google account. Table `crm_users` maps portal user id → dashboard. In simulation mode (no Google client) the scheduler creates a placeholder dashboard `portal-user-<id>@portal.local`.
+- **Config:**
+  - Settings live in the portal's `backend/.env` as `MEET_` keys (`Meet Scheduler/src/config.js` reads only those, prefix dropped; `PORTAL_ENV_FILE` points elsewhere; a real env var or a stand-alone `Meet Scheduler/.env` also work, in that precedence after the real env). `MEET_PUBLIC_BASE_URL` must be the portal origin + `/meet`. Dev: `http://localhost:3000/meet`. Prod: e.g. `https://chat.4xbo.com/meet`.
+  - The Google OAuth client must list `<PUBLIC_BASE_URL>/auth/google/callback` as a redirect URI.
+- **Gotchas:**
+  - Connect Google navigates the **whole window**, because Google refuses to be framed. It returns to `/meetings?google=<result>`.
+  - Google blocks OAuth inside the Capacitor WebView.
+  - The dev portal cookie may be `SameSite=Strict`, in which case it is not sent on Google's redirect. The bridge therefore lets `/auth/google/callback` through when the portal cookie is absent.
+  - The scheduler's SQLite file is not covered by `scripts/backup.sh`.
+
+---
+
+## 17. Observability
 
 Structured `pino` logs are the contract for verification and ops dashboards. Set `LOG_LEVEL=debug` to enable DEBUG rows (default `info`). PII paths are redacted regardless. Don't rename keys without updating `scripts/verify-24x7.ps1`.
 
-Selected keys (full table in `CLAUDE.md`):
+Full key table:
 
-| Key | Level | Fires when |
-|---|---|---|
-| `boot_start` / `boot_listening` | INFO | boot begin / port bind |
-| `boot_dir_ready` / `boot_dir_unwritable` | INFO/FATAL | volume writable probe |
-| `boot_resume_scheduled` | INFO | Phase 4 session resume |
-| `wa_connected` / `wa_connection_close` | INFO | Baileys open/close |
-| `wa_reconnect_scheduled/_firing/_failed` | INFO/ERROR | backoff lifecycle |
-| `wa_watchdog_stale_forcing_reconnect` | WARN | half-open socket forced reconnect |
-| `wa_messages_upsert` / `wa_history_set` | INFO | inbound batches |
-| `wa_message_persisted` / `_skipped` / `_duplicate` | DEBUG | per-row persist outcome |
-| `wa_reaction_*` | DEBUG/WARN | reaction apply / target-not-found |
-| `media_downloaded` / `media_download_failed` | DEBUG/WARN | media pipeline (`expired:true` = 410 TTL) |
-| `dlq_write_failed_critical` / `dlq_drain_cycle` | ERROR/INFO | DLQ health |
-| `socket_emit_success` | DEBUG | live emit latency |
-| `[NOTIFICATION_SENT]` | — | notification fan-out (manual-test signal) |
+| Key | Level | Fires when | Fields |
+|---|---|---|---|
+| `boot_start` | INFO | first line of the boot IIFE | `env` |
+| `boot_dir_ready` / `boot_dir_unwritable` | INFO/FATAL | AUTH/UPLOAD/MEDIA dir mkdir + W_OK probe | `dir`, `path` |
+| `boot_auth_hr_ready` / `boot_*_schema_ready` | INFO | each Phase 2 schema init success | — |
+| `boot_listening` | INFO | server.js Phase 3 bind | `port`, `host` |
+| `boot_resume_scheduled` | INFO | Phase 4 calls `sessionManager.start(id)` from on-disk creds | `sessionId` |
+| `boot_purged_unsupported_messages` | INFO | Phase 4 one-shot cleanup found rows | `sessionId`, `messagesDeleted` |
+| `wa_qr_emitted` | INFO | Baileys yields a new QR | `sessionId` |
+| `wa_connected` | INFO | `connection === "open"` | `phoneNumber`, `attempt`, `durationMs` |
+| `wa_connection_close` | INFO | `connection === "close"` | `code`, `loggedOut`, `durationMs` |
+| `wa_reconnect_scheduled` / `_firing` / `_failed` | INFO/ERROR | backoff timer lifecycle | `attempt`, `delayMs`, `err` |
+| `wa_watchdog_stale_forcing_reconnect` | WARN | no events for `WA_WATCHDOG_STALE_MS` while connected | `idleMs` |
+| `wa_watchdog_tick` | DEBUG | every `WA_WATCHDOG_INTERVAL_MS` heartbeat | `idleMs`, `connected`, `staleThreshold` |
+| `wa_messages_upsert` | INFO | Baileys `messages.upsert` batch handled | `count`, `type`, `emitted` |
+| `wa_history_set` | INFO | Baileys `messaging-history.set` chunk handled | `count`, `inserted`, `isLatest`, `progressTotal` |
+| `wa_message_persisted` | DEBUG | one row inserted via `_persistIncomingMessage` | `id`, `chatId`, `type`, `fromMe`, `source` |
+| `wa_message_skipped` | DEBUG | `_normalize` returned null (causes: unresolved lid / bot / protocol / broadcast) | `id`, `reason` (always `normalize_skip`), `source` |
+| `wa_message_duplicate` | DEBUG | `insertMessage` hit `ON CONFLICT DO NOTHING` | `id`, `chatId`, `source` |
+| `wa_reaction_outbound_emitted` / `wa_reaction_inbound_emitted` | INFO | `applyReaction` updated a row and emitted `message-update` (local-apply vs WA echo) | `msgId`, `chatId`, `count`, `emoji` (+ `sender` inbound) |
+| `wa_reaction_target_not_found` | WARN | reaction arrived for a message id not in `messages` (even after the chat-id-agnostic fallback SELECT) | `msgId` |
+| `media_downloaded` | DEBUG | `downloadAndPersistMedia` wrote file | `sessionId`, `chatId`, `msgId`, `bytes`, `relUrl` |
+| `media_download_failed` | WARN/ERROR | download failed (`expired:true` for 410 TTL) | `err`, `sessionId`, `chatId`, `msgId`, `expired` |
+| `eager_media_failed` | ERROR | eager hook in `_persistIncomingMessage` rejected | `err`, `msgId`, `chatId` |
+| `dlq_write_failed_critical` | ERROR | `writeToDlq` itself failed (disk full / EACCES) | `err`, `sessionId` |
+| `dlq_drain_cycle` / `dlq_drain_failed` | INFO/ERROR | scheduled `replayDlq` tick (cycle logs only when entries are pending) | `pendingBefore`, `replayed`, `failed`, `archived`, `remaining` / `err` |
+| `socket_emit_success` | DEBUG | live emit after persist completed | `id`, `chatId`, `source`, `emit_latency_ms` |
+| `outbox_enqueued` | INFO | a send was queued (session mid-reconnect or inline send threw) | `sessionId`, `chatId`, `id`, `kind` |
+| `outbox_drain_cycle` / `outbox_send_retry` | INFO/WARN | scheduled `drainOutbox` tick / a connected retry failed and re-queued | `sent`, `retried`, `dead`, `remaining` / `id`, `attempt` |
+| `outbox_write_failed_critical` | ERROR | `enqueueOutbox` itself failed to append (disk full / EACCES) | `err`, `sessionId`, `id` |
+| `voice_duration_failed` / `voice_waveform_failed` | WARN | PTT transcode produced bytes but duration/waveform derivation failed (non-fatal) | `err` |
+| `voice_transcode_failed` | ERROR | company voice-send route transcode threw; the send **proceeds** with the raw WebM bytes (corrupt-audio risk) | `err` |
+| `media_sweep_window_open` / `media_sweep_done` | INFO | weekend sweep entered its window / finished a pass | `day`, `hour` / `trigger`, `dryRun`, `scanned`, `deleted`, `failed`, `mbFreed`, `minMb`, `minAgeDays`, `durationMs` |
+| `media_sweep_would_delete` | INFO | dry-run candidate (nothing unlinked) | `relUrl`, `bytes` |
+| `media_sweep_skip_no_dir` / `_skip_unreadable` / `_skip_outside_root` / `_unlink_failed` / `_db_reset_failed` / `media_sweep_failed` | WARN/ERROR | one candidate skipped, or the whole pass aborted (never rethrown) | `trigger` (no_dir/unreadable), `rel` (outside_root), `err` |
+| `LONG_DISCONNECT` | WARN | no Baileys event for `WA_LONG_DISCONNECT_MS`, regardless of connected state; fires the `wa_alert` admin banner | `idleMs`, `connected` |
+
+Other boot/ops keys:
+- `boot_resume_failed`, `boot_resume_scan_failed`
+- `boot_purge_unsupported_failed`, `boot_name_repair_failed`, `boot_group_lid_backfill_done` / `_failed`
+- `outbox_drain_tick_failed`, `media_sweep_tick_failed`
+- `auto_backfill_started` / `_failed`
+- `dlq_replay_done`
+
+Feature-specific keys:
+- FCM: §11.
+- Forex News: §15.
+- Manual notification signals (`[NOTIFICATION_SENT]`, `[POPUP_SHOWN]`, `[SOUND_PLAYED]`, `[NOTIFICATION_SKIPPED]{reason}`): §19.2.
 
 ### Liveness / readiness (unauthenticated, for load balancers & uptime probes)
 - `GET /` — service info / docs pointer.
@@ -496,63 +982,140 @@ Selected keys (full table in `CLAUDE.md`):
 - `GET /readyz` — readiness: 200 only when DB + WhatsApp session are healthy, 503 otherwise. Wire alerting to flip after 3 consecutive non-200s.
 
 ### System health surface (`/api/system/*`, admin-only, read-only)
-- `GET /health` — flat status (db, sessions, pending media). 5 s poll target.
+- `GET /health` — flat status (db, sessions, pending media, `messagesToday`) plus per-session drift (`sessionHealth`, `drifted` via `detectAllSessionHealth`). Built for a 5 s poll.
 - `GET /realtime` — Socket.IO snapshot (room counts, connected clients).
-- `GET /stats` — extended counters + per-session breakdown.
+- `GET /stats` — extended counters + per-session breakdown. It is heavier than `/health`; use it sparingly, not for high-frequency polling.
 
 Feeds `/admin/system-health`. `wa_alert` socket emit fires to `role:admin` when the watchdog flags a long disconnect (`WA_LONG_DISCONNECT_MS`, 15 min).
 
 ---
 
-## 14. Deployment & operations
+## 18. Deployment & operations
 
-### Process model
-PM2 single-instance **fork** (NOT cluster — Baileys holds one socket per session and in-process state), `autorestart`, graceful SIGTERM, `kill_timeout: 30_000` (`ecosystem.config.cjs`). Backend serves on `:4000`, frontend on `:3000`. Frontend proxies `/api`, `/media`, `/socket.io` to the backend so everything is same-origin.
+### 18.1 Process model
+PM2 runs everything as a single-instance **fork**. Never cluster: Baileys holds one socket per session plus in-process state. Settings: `autorestart`, graceful SIGTERM, `kill_timeout: 30_000` (`ecosystem.config.cjs`).
+
+| PM2 app | Runs | Port |
+|---|---|---|
+| `whatsapp-backend` | cwd `./backend` | `:4000` |
+| `portal-frontend` | `next start -p 3000` (needs a prior `next build`) | `:3000` |
+| `meet-scheduler` | cwd `./Meet Scheduler`, `src/server.js` | `:3100` |
+
+The frontend proxies `/api`, `/media` and `/socket.io` to the backend and `/meet` to the scheduler, so everything is same-origin.
+
+`start.bat` / `stop.bat` are the Windows wrappers. They also create, start and stop the Docker `wa-postgres` container, which has a hard-coded password; `stop.bat --keep-db` leaves it running.
 
 ```bash
-npm run install:all                       # root + backend + frontend deps
-npm run dev                               # concurrently: backend (node --watch) + frontend (next dev)
-pm2 start ecosystem.config.cjs            # prod
-pm2 start ecosystem.config.cjs --env development   # local prod-mode with dev cookies
+npm run install:all                       # root + backend + frontend + Meet Scheduler deps
+npm run dev                               # concurrently: backend (node --watch) + frontend (next dev) + Meet Scheduler
+pm2 start ecosystem.config.cjs            # prod — NODE_ENV=production is hard-coded; there is no env_development block,
+                                          # so `--env development` selects nothing
 ```
 
-### Persistent volumes (mount on VPS, point envs at them)
-`AUTH_DIR`, `MEDIA_DIR`, `UPLOAD_DIR`, `DLQ_DIR` — all validated writable at boot. **Losing `AUTH_DIR` forces a fresh QR scan.**
+### 18.2 Persistent volumes (mount on VPS, point envs at them)
+- `AUTH_DIR`, `MEDIA_DIR` and `UPLOAD_DIR` are validated writable at boot. `DLQ_DIR` and `HR_AVATAR_DIR` are not (§5).
+- **Losing `AUTH_DIR` forces a fresh QR scan.**
+- The Meet Scheduler's SQLite file lives in `Meet Scheduler/data/`.
 
-### Database bootstrap (UTF8 mandatory)
+### 18.3 Database bootstrap (UTF8 mandatory)
 ```bash
 psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE='C' LC_CTYPE='C';"
-# Windows pw reset helper: scripts/fix-postgres.ps1 (admin shell)
+# scripts/fix-postgres.ps1 is NOT a UTF8 setup: it resets a hard-coded postgres password (pg_hba trust flip) and creates `whatsapp_demo` with the default encoding
 ```
 No migrations — schema auto-creates on boot.
 
-### Backups (`scripts/backup.sh`)
+### 18.4 Backups (`scripts/backup.sh`)
 Full snapshot of DB + `AUTH_DIR` + `MEDIA_DIR` + `DLQ_DIR` → `tar.gz`, retention via `BACKUP_DIR` / `BACKUP_RETENTION_DAYS` (14). See `docs/backup-restore.md`.
 
 ```bash
 ENV_FILE=/srv/4xbo/backend/.env scripts/backup.sh
 ```
 
-### Maintenance
+`backup.sh` parses `backend/.env` **literally**, reading `KEY=VALUE` line by line and never using `source`. A Neon `DATABASE_URL` carries `&` / `?`, which the shell would treat as operators. That blanks the variable and silently drops the DB dump into the empty-PGHOST branch. Don't switch it back to `source`.
+
+### 18.5 Maintenance
 ```bash
-npm run media:cleanup        # delete UPLOAD_DIR media older than UPLOADS_TTL_DAYS (30)
-npm run media:cleanup:dry    # DRY_RUN=1 — log only
+npm run media:cleanup        # delete <repo-root>/uploads/{images,videos,audio,documents} files older than UPLOADS_TTL_DAYS (30); ignores UPLOAD_DIR
+npm run media:cleanup:dry    # DRY_RUN=1 prefix is POSIX-only; on Windows: $env:DRY_RUN='1'; npm run media:cleanup
+node --env-file=.env scripts/media-sweep.js [--dry]   # from backend/: manual weekend large-media sweep (§6.11)
 ```
 
-### Verification harnesses
-- `scripts/verify-24x7.ps1` — automates the 24×7 persistence acceptance test (snapshot DB → close browser → send N from another phone → re-snapshot → assert delta>0, ts advanced, zero duplicates). Read-only, repeatable.
-- `scripts/dlq-recovery-test.mjs` — DB-down → DLQ → recover → replay path.
-- `scripts/verify-push.ps1` — VAPID → subscribe → fan-out → receive.
-- `scripts/verify-production.sh` — staging/prod smoke.
-- `docs/notification-testing.md` — manual two-device notification acceptance pass.
+- **`backend/scripts/media-cleanup.js`:** standalone, with no Baileys, Socket.IO or Express dependencies, so it is safe to cron next to the live backend. It realpath-gates writes under `<repo-root>/uploads/`, allow-lists extensions (`.jpg .jpeg .png .webp .mp4 .mp3 .pdf .doc .docx`) and nulls matching `messages.media_url` rows.
+- **`backend/scripts/reset-admin-password.mjs`:** pepper-rotation recovery. It rehashes `auth_users` rows with the current `AUTH_PEPPER` from `BOOTSTRAP_ADMIN_PASSWORD`. With one username as the argument it resets that user; with no argument, the bootstrap admin. It refuses to run under `NODE_ENV=production`.
+- **Backend dev watch:** `npm --prefix backend run dev` uses `node --watch-path=server.js --watch-path=db.js --watch-path=src`, scoped to source on purpose. A bare `--watch` also reacted to AUTH_DIR/MEDIA_DIR runtime writes, so every inbound media file bounced the server (~60 s Neon reboot).
 
-### Key environment variables
-Required in prod: `DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP_ADMIN_*`, `VAPID_PUBLIC` / `VAPID_PRIVATE` / `VAPID_SUBJECT`.
-Notable tunables: `AUTH_DIR`/`MEDIA_DIR`/`UPLOAD_DIR`/`DLQ_DIR`, `HOST` (`::`), `WA_WATCHDOG_INTERVAL_MS`/`WA_WATCHDOG_STALE_MS`, `DLQ_REPLAY_INTERVAL_MS`, `SEND_RATE_CAPACITY`/`SEND_RATE_REFILL_PER_SEC`, `COOKIE_SAMESITE`/`COOKIE_SECURE`, `SESSION_*`, `BCRYPT_COST`, `AUDIT_RETENTION_DAYS`, `LOG_LEVEL`, `SOCKET_CORS_ORIGIN`, `WA_LONG_DISCONNECT_MS`, `UPLOADS_TTL_DAYS`, `JSON_BODY_LIMIT`/`UPLOAD_MAX_BYTES`/`TRUST_PROXY`, `SKIP_DB=1` (dev only).
+### 18.6 Environment variables (full list)
+Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP_ADMIN_*`):
+
+- `AUTH_DIR`, `MEDIA_DIR`, `UPLOAD_DIR` (validated writable at boot), `DLQ_DIR` (created lazily; a bad mount surfaces as `dlq_write_failed_critical` / `outbox_write_failed_critical`) — persistent volume mounts.
+- `HOST` (`::`) — listener bind address. Keep dual-stack on Windows.
+- `WA_WATCHDOG_INTERVAL_MS` (30_000), `WA_WATCHDOG_STALE_MS` (600_000) — half-open socket detection.
+- `DLQ_REPLAY_INTERVAL_MS` (300_000) — background DLQ drain cadence; `DLQ_MAX_ATTEMPTS` (50) + `DLQ_MAX_AGE_MS` (30d) — replay budget before an entry archives to `inbound.dead.jsonl`.
+- `OUTBOX_DRAIN_INTERVAL_MS` (30_000), `OUTBOX_MAX_ATTEMPTS` (8), `OUTBOX_MAX_AGE_MS` (86_400_000), `OUTBOX_BASE_BACKOFF_MS` (2_000), `OUTBOX_MAX_BACKOFF_MS` (60_000) — outbound send-queue drain + retry budget.
+- `SEND_RATE_CAPACITY` (20), `SEND_RATE_REFILL_PER_SEC` (5) — anti-ban send cap.
+- `JSON_BODY_LIMIT` (1mb), `UPLOAD_MAX_BYTES` (200 MiB — the whole file is buffered in RAM per send), `TRUST_PROXY` (1).
+- `BCRYPT_COST` (12). `AUTH_RECOVERY_SECRET` (optional; if set it must be ≥ 32 chars — prod boot refuses a shorter one, dev silently disables recovery). `AUDIT_RETENTION_DAYS` is in `.env.example` but **unused** (no pruning job reads it).
+- `COOKIE_SAMESITE` (prod `None`, else `Strict`), `COOKIE_SECURE` (tracks prod) — session-cookie overrides; set `Lax`/`false` for a plain-HTTP same-origin prod host (§10).
+- `LOG_LEVEL` (info in prod, debug elsewhere — pino, PII paths redacted regardless).
+- `PG_POOL_MAX`, `PG_STATEMENT_TIMEOUT_MS`, `PG_IDLE_TX_TIMEOUT_MS`, `PG_CONNECTION_TIMEOUT_MS`, `PG_SSL` / `PGSSLMODE`, `SESSION_CACHE_*`, `SYNC_IDLE_MS` — perf knobs (defaults in §8).
+- `UPLOADS_TTL_DAYS` (30) — age threshold for `npm run media:cleanup` (which sweeps `<repo-root>/uploads`, not `UPLOAD_DIR`). `DRY_RUN=1` flips the script to log-only.
+- `SOCKET_CORS_ORIGIN` — overrides `FRONTEND_ORIGIN` for socket.io CORS; comma-separated list allowed.
+- `BACKUP_DIR`, `BACKUP_RETENTION_DAYS` (14) — used by `scripts/backup.sh`.
+- `SKIP_DB=1` — in-memory chat-only dev mode; auth still needs Postgres; prod boot refuses.
+- `VAPID_PUBLIC`, `VAPID_PRIVATE`, `VAPID_SUBJECT` — Web Push keys. Generate once with `npx web-push generate-vapid-keys`. **Long-lived** — rotating invalidates every existing browser subscription (each agent re-enables push). Treat as `AUTH_PEPPER`-level secret. Prod boot refuses without all three; dev runs with push as a no-op.
+- `FIREBASE_SERVICE_ACCOUNT_JSON` (inline JSON) / `FIREBASE_SERVICE_ACCOUNT` (file path) / `GOOGLE_APPLICATION_CREDENTIALS` — pick ONE; the FCM sender credential. Treat as `AUTH_PEPPER`-level. Missing/blank → FCM is a clean no-op (boot does NOT refuse, unlike VAPID). See `FCM_PUSH.md`.
+- `MEDIA_SWEEP_TICK_MS` (900_000), `MEDIA_SWEEP_DAYS` (`0,6`), `MEDIA_SWEEP_HOUR` (18), `MEDIA_SWEEP_MIN_BYTES` (20 MiB), `MEDIA_SWEEP_MIN_AGE_DAYS` (14 — do NOT lower below WhatsApp's ~14d media TTL or swept files become unrecoverable), `MEDIA_SWEEP_EXTS`, `MEDIA_SWEEP_PACING_MS` (25), `MEDIA_SWEEP_DRY_RUN` — weekend large-media sweep.
+- `WA_LONG_DISCONNECT_MS` (900_000) — threshold the admin banner / `wa_alert` socket emit fires at.
+- `HR_AVATAR_DIR` (`backend/uploads/avatars`) — employee avatar uploads; point it at a persistent volume.
+- `AUTH_COOKIE_NAME` — overrides the `portal_session` cookie name.
+- Frontend: `BACKEND_URL` (proxy target; empty means no proxy), `MEET_URL` (`http://127.0.0.1:3100`; empty disables `/meet`), `NEXT_PUBLIC_DISABLE_AUTH`.
+- Meet Scheduler (`MEET_`-prefixed keys in `backend/.env`; this backend ignores them): `MEET_PUBLIC_BASE_URL` (portal origin + `/meet`), `MEET_CLIENT_BASE_URL` (the clients' own address for booking/cancel links; blank = `MEET_PUBLIC_BASE_URL`), `MEET_CRM_API_URL` (portal mode), `MEET_SESSION_SECRET`, `MEET_TOKEN_KEY`, the `MEET_GOOGLE_*` OAuth client vars, `MEET_DB_PATH`. Template: `backend/.env.example`; meanings: `Meet Scheduler/.env.example`.
+- Forex News knobs: §15.
 
 ---
 
-## 15. Architectural invariants (do not violate)
+## 19. Verification harnesses & governance
+
+### 19.1 24×7 persistence harness
+`scripts/verify-24x7.ps1` automates the acceptance test for 24×7 persistence:
+
+```powershell
+pwsh scripts\verify-24x7.ps1                                     # auto-detect first session
+pwsh scripts\verify-24x7.ps1 -SessionId company-mpd1v79k
+pwsh scripts\verify-24x7.ps1 -SessionId <id> -BackendLog backend.log
+```
+
+Walks: snapshot DB → prompt to close browser → prompt to send N msgs from another phone → re-snapshot → assert delta > 0, ts advanced, zero duplicates, optional log correlation. Read-only against the running DB. Safe to repeat.
+
+`scripts/dlq-recovery-test.mjs` exercises the DB-down → DLQ → recover → replay path. `scripts/verify-production.sh` is the staging/prod smoke harness. `scripts/verify-push.ps1` walks the VAPID-key → subscribe → fan-out → receive path for the Web Push surface.
+
+`verify-24x7.ps1` also takes `-DockerContainer` (default `wa-postgres`), `-PgUser` and `-PgDb`. It queries through `docker exec … psql`, so it only works against the local Docker Postgres, not Neon or a remote `DATABASE_URL`. `verify-push.ps1` has the same limitation; it takes `-UserId` and `-BackendLog`.
+
+### 19.2 Notification verification
+`docs/notification-testing.md` is the **manual** two-device acceptance pass for the shared-inbox notification system (sound + desktop popup + unread badge + tab title). Run it before merging notification changes. It covers:
+
+- shared notifications (every logged-in role alerts)
+- active-reader suppression (no sound/popup on the chat you're reading + visible)
+- flood protection (burst collapses to one `Name (N new messages)` card, one debounced ding)
+- browser-minimized behaviour (popup still fires)
+- WhatsApp reconnect (history replay is `source:"history"` → **no** `[NOTIFICATION_SENT]`, so no storm)
+- mute + quiet hours (no alert, badge still increments)
+
+Each step is tied to an observable log signal so a pass is objective, not eyeballed: backend `[NOTIFICATION_SENT]` and frontend-console `[POPUP_SHOWN]` / `[SOUND_PLAYED]` / `[NOTIFICATION_SKIPPED]{reason}`. The persistence/reconnect mechanics behind those tests are also exercised automatically by `scripts/verify-24x7.ps1`.
+
+### 19.3 Governance + specs
+`.specify/memory/constitution.md` (v1.1.0) was the binding governance doc. **The entire `.specify/` tree is absent from this repo**; whether older commits hold it is unverified (the history has many commits, including a `filter-branch` rewrite). Its rules (auth/RBAC/audit/secrets/design-token governance) still apply. Re-supply the file if you need to amend them.
+
+Feature specs present in `specs/`:
+- `001-portal-auth-rbac` — auth + RBAC (OpenAPI contracts only)
+- `003-employee-mgmt` — HR directory (OpenAPI contracts only)
+- `004-multi-session-portal` — multi-session model (predecessor to current shared-inbox surface)
+
+`005-shared-company-inbox/DESIGN.md` is referenced elsewhere but is **not present** in this repo. Re-supply it if needed. `IMPLEMENTATION_PLAN.md` remains the 24×7 persistence north star.
+
+---
+
+## 20. Architectural invariants (do not violate)
 
 These are the load-bearing rules that keep the system correct under failure and concurrency:
 
@@ -561,25 +1124,36 @@ These are the load-bearing rules that keep the system correct under failure and 
 3. **DLQ on persistence failure** — never swallow an insert error silently; write to the DLQ.
 4. **Single media pipeline** — all downloads via `downloadAndPersistMedia`; no inline route logic.
 5. **Postgres is truth, socket is a nudge** — frontend rehydrates from REST, socket events only append.
-6. **Notifications fire once, gated frontend-side** — backend always emits; only `NotificationProvider` consults prefs; the push/socket divergence is only active-chat suppression.
-7. **Locks are advisory** — never block a send; record the override.
+6. **Notifications fire once; the socket emit is never gated server-side.** The backend always emits `new_notification`, and `NotificationProvider` applies prefs in-app. The OS-push gates (`evaluatePushPolicy`, active-chat suppression, manual Online/Offline) live once in `service.js` and apply to Web Push + FCM only.
+7. **Locks are advisory**: never block a send. No override audit row is written today.
 8. **Claim ≠ lock** — persistent ownership vs transient typing-lock; different tables.
 9. **Presence-bridge for services** — services import `presence-bridge.js`, never `server.js`.
-10. **Drop `@lid`/`@bot` JIDs at every ingest point**; keep LID→name in `contacts`.
+10. **Only `@s.whatsapp.net` / `@g.us` become chats.** `@lid` is remapped to PN and dropped only if unresolvable; `@bot` and broadcast are dropped. Keep LID→name in `contacts`.
 11. **No hardcoded hex** in frontend components — design tokens only.
-12. **`safeText` never on reaction emoji**; tag colors are CHECK-constrained — update constant *and* DB constraint together.
+12. **Tag colors are app-validated** (`TAG_COLORS`, no DB CHECK). Extend the constant and the frontend palette together.
 13. **Boot order is load-bearing** — Phase 2 schema init order, Phase 4 auto-resume, `jsonErrorFallback` registered last, `HOST=::` dual-stack.
 
 ---
 
-## 16. Known gotchas
+## 21. Known gotchas
 
-- **`backend/server.js` contains an embedded NUL byte** in a regex char class — valid JS but `grep`/`git diff` treat the file as binary. Use `Read`/`Edit` tools (UTF-8 aware) or `grep -a`.
+- **`backend/server.js` and `backend/db.js` are not valid UTF-8.**
+  - server.js has a literal NUL in its `safeContentDispositionFilename` regex.
+  - db.js has NUL + Latin-1 bytes in `NON_LATIN1_RE` / `safeText`.
+  - grep tools silently return nothing for them, and `git diff` treats them as binary. Read them with line ranges (`:raw` for db.js), or use `grep -a`.
 - **`/media/*` requires auth** — it's not a public mount; works in `<img>` only via the cookie-forwarding rewrite.
 - **No migration tool** — all schema via `CREATE TABLE IF NOT EXISTS` / `ALTER … ADD COLUMN IF NOT EXISTS`.
 - **Cookie/`NODE_ENV` decoupling** — see §10; the #1 cause of local prod-mode login loops.
-- **Stale README** — README lists Baileys 6.7 and references absent `.specify/` / `specs/005`; `CLAUDE.md` + this doc are current.
-- **Absent-from-repo, not recoverable from git history:** `.specify/` constitution, `render.yaml`, `DEPLOY.md`, `specs/005-shared-company-inbox/`, `.vercelignore`. Re-supply if needed; current deploy notes live in `docs/deploy.md` + `docs/backup-restore.md`.
+- **Stale README:** it lists Baileys 6.7 and references the absent `.specify/` / `specs/005`. `CLAUDE.md` + this doc are current.
+- **Absent from this repo:** `.specify/` constitution, `render.yaml`, `DEPLOY.md`, `specs/005-shared-company-inbox/`, `.vercelignore`, `baileys Readme doc.md`. Git history has many commits, including a `filter-branch` rewrite; whether older commits hold these files is unverified. Re-supply them if needed. Current deploy notes live in `docs/deploy.md` + `docs/backup-restore.md`.
+- **`logs/edit-debug.jsonl` is an always-on Baileys event firehose.**
+  - `sessionManager.js` writes a `BAILEYS_EVENT` line synchronously (`appendFileSync`) for every non-suppressed event, plus a `boot-v2` line at load, to `<cwd>/logs/edit-debug.jsonl`. That is `backend/logs/` under both dev and PM2.
+  - The code marks it "DEBUG (temporary)", but it is live in prod and unbounded. Prune or rotate it.
+- **`/api/whatsapp/repair` is destructive** for `credsless_connected` / `logged_out_pending_repair`. It wipes creds, chats, messages and contacts, and forces a fresh QR. Combined with the cwd-relative `AUTH_DIR` fallback in `health-detector.js`, an unset `AUTH_DIR` is dangerous.
+- **`releases/` holds tracked binaries** (§13.3).
+- **`sw.js` references a non-existent `/icons/badge.png`**, so the push badge falls back to the OS default.
+- **Capacitor:** `android/local.properties` `sdk.dir` must use forward slashes (`.properties` treats `\` as an escape). `google-services.json` is gitignored and applied conditionally; adding it requires `cap:sync` + an APK rebuild.
+- **Meetings:** see §16 for the OAuth, framing and Node-version gotchas.
 
 ---
 

@@ -10,8 +10,8 @@ Target: Ubuntu 22.04 / Debian 12. Steps require sudo. Backend listens on `:4000`
 sudo apt update
 sudo apt install -y curl ca-certificates build-essential git jq
 
-# Node.js 20 (Baileys requires >=20 <23)
-curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+# Node.js 22 (Baileys requires >=20 <23; the Meet Scheduler needs >=22.5 for node:sqlite)
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt install -y nodejs
 
 # PostgreSQL 14+ (or use a managed PG — Neon, Supabase, RDS)
@@ -21,7 +21,7 @@ sudo apt install -y postgresql postgresql-contrib
 sudo npm install -g pm2
 
 # Verify
-node --version    # v20.x
+node --version    # v22.x (22.5 or later)
 pm2 --version
 psql --version
 ```
@@ -88,10 +88,11 @@ cd 4xbo-app
 # Install
 npm --prefix backend  ci
 npm --prefix frontend ci
+npm --prefix "Meet Scheduler" ci
 
 # Configure
 cp backend/.env.example backend/.env
-$EDITOR backend/.env   # fill DATABASE_URL, AUTH_PEPPER, BOOTSTRAP_ADMIN_PASSWORD, FRONTEND_ORIGIN
+$EDITOR backend/.env   # fill DATABASE_URL, AUTH_PEPPER, BOOTSTRAP_ADMIN_PASSWORD, FRONTEND_ORIGIN, the MEET_ keys (§6a)
 
 # Build frontend (PRODUCTION mode)
 NODE_ENV=production npm --prefix frontend run build
@@ -127,7 +128,7 @@ Verify:
 
 ```bash
 sudo -u 4xbo pm2 list
-# Expected: whatsapp-backend  online   ;  portal-frontend  online
+# Expected: whatsapp-backend  online   ;  portal-frontend  online   ;  meet-scheduler  online
 sudo -u 4xbo pm2 logs whatsapp-backend --lines 50 --nostream | grep -E "boot_dir_ready|boot_listening"
 ```
 
@@ -171,6 +172,58 @@ portal.your-domain.example {
 ```
 
 After enabling HTTPS the backend will set cookies as `SameSite=None; Secure` (NODE_ENV=production switches this — see `backend/src/auth/config.js`). Plain-HTTP localhost would silently drop these cookies; the proxy must terminate TLS.
+
+---
+
+## 6a. Meetings: the clients' address (meeting.4xbo.com)
+
+The Meet Scheduler (PM2 app `meet-scheduler`, `127.0.0.1:3100`) is reached two ways:
+
+- **The panel:** `https://chat.4xbo.com/meet`, through the frontend's `/meet` rewrite. Nothing to add to the proxy.
+- **Clients:** booking links `https://meeting.4xbo.com/<key>`, cancel links and every link in client emails. It is a host of its own, so clients never see `chat.4xbo.com`. Only the client pages answer there; `/admin` and the panel's API are 404.
+
+1. **DNS** (4xbo.com's DNS is at GoDaddy): add an `A` record, name `meeting`, value = the server's IP (the one `chat.4xbo.com` points to).
+2. **nginx** (`/etc/nginx/sites-available/meeting.4xbo.com`):
+
+   ```nginx
+   server {
+       listen 80;
+       server_name meeting.4xbo.com;
+
+       location / {
+           proxy_pass http://127.0.0.1:3100;
+           proxy_http_version 1.1;
+           proxy_set_header Host $host;
+           proxy_set_header X-Forwarded-Host $host;
+           proxy_set_header X-Forwarded-Proto $scheme;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+       }
+   }
+   ```
+
+   ```bash
+   sudo ln -s /etc/nginx/sites-available/meeting.4xbo.com /etc/nginx/sites-enabled/
+   sudo nginx -t && sudo systemctl reload nginx
+   sudo certbot --nginx -d meeting.4xbo.com   # HTTPS, and http -> https
+   ```
+
+   Keep `Host $host`: the scheduler tells the clients' host from the portal by it. `X-Forwarded-For` keeps the booking rate limits per client. (Caddy: `meeting.4xbo.com { reverse_proxy localhost:3100 }`.)
+3. **`backend/.env`**, then `sudo -u 4xbo pm2 restart meet-scheduler`:
+
+   ```
+   MEET_PUBLIC_BASE_URL=https://chat.4xbo.com/meet
+   MEET_CLIENT_BASE_URL=https://meeting.4xbo.com
+   ```
+
+   The startup log then shows `Client links: https://meeting.4xbo.com/<link key> (a host of their own; ...)`.
+4. **Check:**
+
+   ```bash
+   curl -s https://meeting.4xbo.com/api/public/config                        # JSON
+   curl -s -o /dev/null -w "%{http_code}\n" https://meeting.4xbo.com/admin   # 404
+   ```
+
+   Booking links in Meetings now read `https://meeting.4xbo.com/<key>`. Links sent earlier (`chat.4xbo.com/meet/book/...`) redirect there. Google Cloud needs no change: Connect Google stays on `https://chat.4xbo.com/meet/auth/google/callback`.
 
 ---
 

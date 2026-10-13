@@ -1,5 +1,10 @@
 /** @type {import('next').NextConfig} */
 const BACKEND_URL = (process.env.BACKEND_URL || "").replace(/\/$/, "");
+// Meet Scheduler (`Meet Scheduler/`, its own Node process) is served under
+// /meet on this origin, so its pages share the portal's cookies: it reads the
+// portal session to know who is signed in (Meet Scheduler/src/crm.js) and the
+// /meetings page frames it same-origin. MEET_URL= (empty) turns the proxy off.
+const MEET_URL = (process.env.MEET_URL ?? "http://127.0.0.1:3100").replace(/\/$/, "");
 
 const nextConfig = {
   reactStrictMode: true,
@@ -13,7 +18,13 @@ const nextConfig = {
   // chat widget. Skipping the redirect lets the rewrite see the slash intact.
   skipTrailingSlashRedirect: true,
   async rewrites() {
-    if (!BACKEND_URL) return [];
+    const meet = MEET_URL
+      ? [
+          { source: "/meet", destination: `${MEET_URL}/` },
+          { source: "/meet/:path*", destination: `${MEET_URL}/:path*` },
+        ]
+      : [];
+    if (!BACKEND_URL) return meet;
     return [
       { source: "/api/:path*", destination: `${BACKEND_URL}/api/:path*` },
       { source: "/media/:path*", destination: `${BACKEND_URL}/media/:path*` },
@@ -25,6 +36,7 @@ const nextConfig = {
       // with a real path segment.
       { source: "/socket.io/", destination: `${BACKEND_URL}/socket.io/` },
       { source: "/socket.io/:path+", destination: `${BACKEND_URL}/socket.io/:path+` },
+      ...meet,
     ];
   },
   async headers() {
@@ -43,6 +55,12 @@ const nextConfig = {
           // disabled because the app does not use them.
           { key: "Permissions-Policy", value: "camera=(), microphone=(self), geolocation=()" },
         ],
+      },
+      // The /meetings page shows the scheduler in a same-origin frame. The later
+      // rule wins for the same key, so only /meet/* relaxes DENY.
+      {
+        source: "/meet/:path*",
+        headers: [{ key: "X-Frame-Options", value: "SAMEORIGIN" }],
       },
     ];
   },

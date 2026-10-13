@@ -1,0 +1,268 @@
+'use strict';
+// The booking calendar on a booking link. Availability is only reachable through such a link.
+window.Booker = class Booker {
+  constructor(root, { types, slug, googleConnected, hostName = '' }) {
+    this.root = root;
+    this.types = types;
+    this.type = types.find(t => t.slug === slug) || types[0];
+    this.googleConnected = googleConnected;
+    this.hostName = hostName;
+    this.tz = MS.browserTz();
+    const t = MS.todayIn(this.tz);
+    this.month = { y: +t.slice(0, 4), m: +t.slice(5, 7) };
+    this.days = {};
+    this.lastBookable = null;
+    this.selectedDate = null;
+    this.selectedTime = null;
+    this.loading = false;
+    this.req = 0;
+    this.renderShell();
+    this.load();
+  }
+
+  renderShell() {
+    const { esc } = MS;
+    const multi = this.types.length > 1;
+    this.root.innerHTML = `
+      <div class="booker" aria-live="off">
+        ${multi ? `<div class="type-picker" role="group" aria-label="Meeting type">${this.types.map(t =>
+          `<button type="button" data-slug="${esc(t.slug)}" aria-pressed="${t.slug === this.type.slug}">${esc(t.title)}, ${t.durationMin} min</button>`).join('')}</div>` : ''}
+        <div class="booker-head">
+          <div class="booker-intro">
+            ${this.hostName ? `<p class="booker-kicker">Meeting with ${esc(this.hostName)}</p>` : ''}
+            <h2 class="booker-title" data-el="title"></h2>
+            <ul class="booker-facts">
+              <li>${MS.clock()}<span class="booker-meta" data-el="meta"></span></li>
+              <li>${MS.videocam()}<span>Google Meet</span></li>
+            </ul>
+            <p class="booker-desc" data-el="desc"></p>
+          </div>
+          <ul class="booker-steps" aria-label="How it works">
+            <li>${MS.check()}Pick a day and a time</li>
+            <li>${MS.check()}Get a confirmation email with the Meet link</li>
+            <li>${MS.check()}Cancel from that email if plans change</li>
+          </ul>
+        </div>
+        <div data-el="main"></div>
+        <p class="sr-only" aria-live="polite" data-el="live"></p>
+      </div>`;
+    this.$ = name => this.root.querySelector(`[data-el="${name}"]`);
+    if (multi) this.root.querySelector('.type-picker').addEventListener('click', e => {
+      const b = e.target.closest('button[data-slug]'); if (!b) return;
+      this.type = this.types.find(t => t.slug === b.dataset.slug);
+      this.root.querySelectorAll('.type-picker button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+      this.selectedDate = null; this.selectedTime = null;
+      this.load();
+    });
+    this.renderPicker();
+  }
+
+  renderHead() {
+    this.$('title').textContent = this.type.title;
+    this.$('meta').textContent = `${this.type.durationMin} minutes`;
+    this.$('desc').textContent = this.type.description || '';
+    this.$('desc').hidden = !this.type.description;
+  }
+
+  renderPicker() {
+    this.renderHead();
+    this.$('main').innerHTML = `
+      <h3 class="pick-title">Select a date and time</h3>
+      <div class="booker-body">
+        <div class="booker-cal">
+          <div class="cal-head">
+            <p class="cal-month" data-el="month" aria-live="polite"></p>
+            <div class="cal-nav">
+              <button type="button" class="icon-btn" data-el="prev" aria-label="Previous month">${MS.chevron('left')}</button>
+              <button type="button" class="icon-btn" data-el="next" aria-label="Next month">${MS.chevron('right')}</button>
+            </div>
+          </div>
+          <div class="cal-grid" data-el="grid" role="group" aria-label="Choose a date"></div>
+          <div class="tz-row">
+            <label for="tz-${this.type.id}">Times are shown in</label>
+            <select id="tz-${this.type.id}" data-el="tz">${MS.timeZoneOptions(this.tz)}</select>
+          </div>
+        </div>
+        <div class="booker-times" data-el="times"></div>
+      </div>`;
+    this.$('prev').addEventListener('click', () => this.shiftMonth(-1));
+    this.$('next').addEventListener('click', () => this.shiftMonth(1));
+    this.$('tz').addEventListener('change', e => { this.tz = e.target.value; this.selectedDate = null; this.selectedTime = null; this.load(); });
+    this.$('grid').addEventListener('click', e => {
+      const b = e.target.closest('button.cal-day.open'); if (!b) return;
+      this.selectedDate = b.dataset.date; this.selectedTime = null;
+      this.renderCalendar(); this.renderTimes();
+      this.$('times').querySelector('.time-btn')?.focus();
+    });
+    this.$('times').addEventListener('click', e => {
+      const t = e.target.closest('.time-btn');
+      if (t) { this.selectedTime = t.dataset.time; this.renderForm(); return; }
+      if (e.target.closest('[data-act=next-month]')) this.shiftMonth(1);
+    });
+    this.renderCalendar(); this.renderTimes();
+  }
+
+  monthKey(y = this.month.y, m = this.month.m) { return `${y}-${String(m).padStart(2, '0')}`; }
+
+  shiftMonth(n) {
+    let { y, m } = this.month; m += n;
+    if (m > 12) { m = 1; y++; } if (m < 1) { m = 12; y--; }
+    this.month = { y, m }; this.selectedDate = null; this.selectedTime = null;
+    this.load();
+  }
+
+  async load() {
+    const id = ++this.req;
+    this.loading = true; this.error = null;
+    this.renderHead();
+    if (this.$('grid')) { this.renderCalendar(); this.renderTimes(); } else this.renderPicker();
+    const last = new Date(Date.UTC(this.month.y, this.month.m, 0)).getUTCDate();
+    const from = `${this.monthKey()}-01`, to = `${this.monthKey()}-${String(last).padStart(2, '0')}`;
+    try {
+      const r = await MS.api('GET', `/api/public/availability?type=${encodeURIComponent(this.type.slug)}&from=${from}&to=${to}&tz=${encodeURIComponent(this.tz)}`);
+      if (id !== this.req) return;
+      this.days = r.days; this.lastBookable = r.lastBookableDate;
+      if (!this.selectedDate || !this.days[this.selectedDate]) this.selectedDate = Object.keys(this.days).sort()[0] || null;
+    } catch (e) {
+      if (id !== this.req) return;
+      this.days = {}; this.error = e.message;
+    }
+    this.loading = false;
+    this.renderCalendar(); this.renderTimes();
+    const n = Object.keys(this.days).length;
+    this.$('live').textContent = this.error ? this.error : `${n} ${n === 1 ? 'day has' : 'days have'} open times in ${this.$('month').textContent}.`;
+  }
+
+  renderCalendar() {
+    const grid = this.$('grid'); if (!grid) return;
+    const { y, m } = this.month;
+    this.$('month').textContent = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(Date.UTC(y, m - 1, 15));
+    const today = MS.todayIn(this.tz);
+    this.$('prev').disabled = this.monthKey() <= today.slice(0, 7);
+    const nextFirst = `${this.monthKey(m === 12 ? y + 1 : y, m === 12 ? 1 : m + 1)}-01`;
+    this.$('next').disabled = Boolean(this.lastBookable && nextFirst > this.lastBookable) && !this.loading;
+    const dows = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const first = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7;
+    const count = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    let html = dows.map(d => `<div class="cal-dow" aria-hidden="true">${d}</div>`).join('');
+    html += '<div class="cal-day pad"></div>'.repeat(first);
+    for (let d = 1; d <= count; d++) {
+      const date = `${this.monthKey()}-${String(d).padStart(2, '0')}`;
+      if (this.loading) { html += `<div class="sk sk-day" aria-hidden="true"></div>`; continue; }
+      const open = Boolean(this.days[date]);
+      const label = MS.fmtDateStr(date) + (open ? `, ${this.days[date].length} times available` : ', no times');
+      html += `<button type="button" class="cal-day${open ? ' open' : ''}${date === today ? ' today' : ''}" data-date="${date}"
+        ${open ? `aria-pressed="${date === this.selectedDate}"` : 'disabled'} aria-label="${MS.esc(label)}">${d}</button>`;
+    }
+    grid.innerHTML = html;
+    grid.setAttribute('aria-busy', String(this.loading));
+  }
+
+  renderTimes() {
+    const box = this.$('times'); if (!box) return;
+    if (this.loading) {
+      box.innerHTML = `<div class="sk sk-line sk-gap" aria-hidden="true"></div><div class="times-list" aria-hidden="true">${'<div class="sk sk-time"></div>'.repeat(8)}</div><p class="sr-only">Loading open times</p>`;
+      return;
+    }
+    if (this.error) {
+      box.innerHTML = `<div class="notice notice-error" role="alert">${MS.esc(this.error)}</div><p class="gap-top"><button type="button" class="btn btn-quiet btn-small" data-act="retry">Try again</button></p>`;
+      box.querySelector('[data-act=retry]').addEventListener('click', () => this.load());
+      return;
+    }
+    if (!this.selectedDate) {
+      const monthName = this.$('month').textContent;
+      const canNext = !this.$('next').disabled;
+      box.innerHTML = `<div class="times-empty">
+        <p class="times-head">No open times in ${MS.esc(monthName)}.</p>
+        ${canNext ? `<p>The next month may have space.</p><button type="button" class="btn btn-quiet btn-small" data-act="next-month">Show next month</button>`
+                  : `<p>Times open up to ${MS.esc(MS.fmtDateStr(this.lastBookable || MS.todayIn(this.tz), { weekday: undefined }))}. Check back soon for new dates.</p>`}
+      </div>`;
+      return;
+    }
+    const times = this.days[this.selectedDate] || [];
+    box.innerHTML = `
+      <p class="times-head">${MS.esc(MS.fmtDateStr(this.selectedDate))}</p>
+      <div class="times-list" role="group" aria-label="Available start times">
+        ${times.map(t => `<button type="button" class="time-btn" data-time="${t}" aria-pressed="${t === this.selectedTime}">${MS.esc(MS.fmtTime(t, this.tz))}</button>`).join('')}
+      </div>`;
+  }
+
+  renderForm() {
+    const { esc } = MS;
+    const t = this.selectedTime;
+    this.$('main').innerHTML = `
+      <form class="booker-cal reveal" novalidate data-el="form">
+        <div class="chosen">
+          <div><strong class="tnum">${esc(MS.fmtDate(t, this.tz))}, ${esc(MS.fmtTime(t, this.tz))}</strong>
+            <p class="fine">${this.type.durationMin} minutes, ${esc(this.tz.replace(/_/g, ' '))} time</p></div>
+          <button type="button" class="linklike" data-act="back">Change time</button>
+        </div>
+        <div class="field"><label for="bk-name">Your name</label>
+          <input id="bk-name" name="name" type="text" autocomplete="name" required maxlength="100">
+          <span class="field-error" data-error-for="name"></span></div>
+        <div class="field"><label for="bk-email">Gmail or email address</label>
+          <input id="bk-email" name="email" type="email" autocomplete="email" required maxlength="200" placeholder="name@gmail.com">
+          <span class="field-error" data-error-for="email"></span></div>
+        <div class="field"><label for="bk-notes">Reason for the meeting</label>
+          <textarea id="bk-notes" name="notes" required maxlength="1000"></textarea>
+          <span class="field-error" data-error-for="notes"></span></div>
+        <div class="notice notice-error" role="alert" data-el="formerr"></div>
+        <div class="form-actions">
+          <button class="btn" type="submit" data-el="submit">Book meeting</button>
+          <p class="fine">By booking you agree to our <a href="${MS.url('/terms')}">Terms</a> and <a href="${MS.url('/privacy')}">Privacy Policy</a>.</p>
+        </div>
+      </form>`;
+    const form = this.$('form');
+    form.querySelector('#bk-name').focus();
+    form.querySelector('[data-act=back]').addEventListener('click', () => { this.renderPicker(); this.$('times').querySelector(`[data-time="${t}"]`)?.focus(); });
+    form.addEventListener('submit', e => { e.preventDefault(); this.submit(form); });
+  }
+
+  async submit(form) {
+    const fd = new FormData(form);
+    const btn = this.$('submit');
+    const err = this.$('formerr');
+    err.textContent = '';
+    const local = {};
+    if (!fd.get('name').trim()) local.name = 'Enter your name.';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fd.get('email').trim())) local.email = 'Enter an email address like name@gmail.com.';
+    if (!fd.get('notes').trim()) local.notes = 'Tell us the reason for the meeting.';
+    if (Object.keys(local).length) return MS.showFieldErrors(form, local);
+    MS.showFieldErrors(form, {});
+    btn.disabled = true; btn.textContent = 'Booking…'; btn.setAttribute('aria-busy', 'true');
+    try {
+      const b = await MS.api('POST', '/api/public/bookings', {
+        type: this.type.slug, start: this.selectedTime, timezone: this.tz,
+        name: fd.get('name'), email: fd.get('email'), notes: fd.get('notes'),
+      });
+      this.renderDone(b);
+    } catch (e) {
+      btn.disabled = false; btn.textContent = 'Book meeting'; btn.removeAttribute('aria-busy');
+      if (e.fields) return MS.showFieldErrors(form, e.fields);
+      err.textContent = e.message;
+      if (e.status === 409) {
+        err.innerHTML = `${MS.esc(e.message)} <button type="button" class="linklike" data-act="pick">See open times</button>`;
+        err.querySelector('[data-act=pick]').addEventListener('click', () => { this.selectedTime = null; this.renderPicker(); this.load(); });
+      }
+    }
+  }
+
+  renderDone(b) {
+    const { esc } = MS;
+    this.$('main').innerHTML = `
+      <div class="done reveal" tabindex="-1" data-el="done">
+        <h3><span class="done-icon">${MS.check()}</span>You are booked</h3>
+        <dl>
+          <dt>When</dt><dd class="tnum">${esc(MS.fmtDate(b.start, this.tz))}, ${esc(MS.fmtTime(b.start, this.tz))} to ${esc(MS.fmtTime(b.end, this.tz))}<br><span class="fine">${esc(this.tz.replace(/_/g, ' '))} time</span></dd>
+          <dt>Google Meet</dt><dd>${b.meetLink
+            ? `<a href="${esc(b.meetLink)}" target="_blank" rel="noopener">${esc(b.meetLink)}</a>`
+            : this.googleConnected
+              ? `<span class="notice notice-info notice-inline">Google is still creating the Meet link. We will email it to you before the meeting.</span>`
+              : `<span class="notice notice-info notice-inline">Simulation mode: Google is not connected on this server, so no Meet link was created.</span>`}</dd>
+          <dt>Confirmation</dt><dd>Sent to ${esc(b.clientEmail)}</dd>
+        </dl>
+        <p class="next">We will email a reminder before the call with the same link. To cancel, use the link in the email or <a href="${esc(b.cancelUrl)}">cancel here</a>.</p>
+      </div>`;
+    this.$('done').focus();
+  }
+};

@@ -33,6 +33,14 @@ export async function initNotificationSchema() {
     `ALTER TABLE notification_settings
        ADD COLUMN IF NOT EXISTS desktop_enabled BOOLEAN NOT NULL DEFAULT TRUE`
   );
+  // The time zone the quiet hours were set in (IANA name, e.g. "Asia/Kolkata"),
+  // sent by the client with them. The push gate reads the hour there, not in
+  // the server's own clock zone (UTC on a VPS). NULL on rows saved before it
+  // existed: the server's local hour, as before.
+  await pool.query(
+    `ALTER TABLE notification_settings
+       ADD COLUMN IF NOT EXISTS time_zone TEXT`
+  );
   // Per-employee unread baseline (additive). The floor below which inbound
   // messages are NOT counted as unread for this user — set to "now" the first
   // time the user's settings row is created. This bounds the initial unread at
@@ -62,6 +70,7 @@ function rowToApi(r) {
     muteUntil: r.mute_until == null ? null : Number(r.mute_until),
     quietHoursStart: r.quiet_hours_start == null ? null : Number(r.quiet_hours_start),
     quietHoursEnd: r.quiet_hours_end == null ? null : Number(r.quiet_hours_end),
+    timeZone: r.time_zone || null,
     updatedAt: Number(r.updated_at),
   };
 }
@@ -79,6 +88,7 @@ export async function getOrCreateSettings(userId) {
       muteUntil: null,
       quietHoursStart: null,
       quietHoursEnd: null,
+      timeZone: null,
       updatedAt: Date.now(),
     };
   }
@@ -105,7 +115,19 @@ const FIELD_MAP = {
   muteUntil: "mute_until",
   quietHoursStart: "quiet_hours_start",
   quietHoursEnd: "quiet_hours_end",
+  timeZone: "time_zone",
 };
+
+// An IANA zone name this runtime knows ("Asia/Kolkata"), else null.
+function validTimeZone(raw) {
+  if (typeof raw !== "string" || !raw || raw.length > 64) return null;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: raw });
+    return raw;
+  } catch {
+    return null;
+  }
+}
 
 function coerce(api, raw) {
   if (api === "soundEnabled" || api === "desktopEnabled") return !!raw;
@@ -125,6 +147,7 @@ function coerce(api, raw) {
     if (!Number.isFinite(n)) return null;
     return Math.max(0, Math.min(23, n));
   }
+  if (api === "timeZone") return validTimeZone(raw);
   return raw;
 }
 

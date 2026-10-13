@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/img/favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="/img/apple-touch-icon.png">
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/site.css">
+  <link rel="stylesheet" href="/css/admin.css">
+  <script src="/js/theme.js"></script>
+  <title>{{COMPANY}}</title>
+  <meta name="robots" content="noindex">
+</head>
+<body class="app">
+  <!-- Signed out: /admin serves this when there is no session. The 4XBO Portal sign-in is the only one,
+       so this only points there (target _top: the panel usually sits in a portal frame). -->
+  <main id="main" class="signin-wrap">
+    <div class="signin">
+      <div class="signin-body">
+        <div class="signin-intro">
+          <h1>Sign in to 4XBO Portal</h1>
+          <p>Meetings use your 4XBO Portal sign-in. Sign in there, then open Meetings from the menu.</p>
+        </div>
+        <div class="form-actions signin-action"><a class="btn btn-block" id="portal-signin" href="{{PORTAL_LOGIN}}" target="_top">Go to sign-in</a></div>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

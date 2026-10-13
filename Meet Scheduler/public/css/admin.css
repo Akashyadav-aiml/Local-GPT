@@ -1,0 +1,399 @@
+/* Admin panel. Same tokens as the public site, in the Soft UI style: a white top bar, a card sidebar with
+   icons, and every section as white cards with soft shadows on the tinted canvas. */
+.app { background: var(--app-bg); }
+.admin-top { position: sticky; top: 0; z-index: 15; background: var(--surface); border-bottom: 1px solid var(--line); box-shadow: var(--shadow-1); }
+.admin-top .wrap { width: min(100% - 2 * var(--s5), 1280px); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3); min-height: 64px; }
+.admin-top .status { font-size: var(--fs-small); color: var(--ink-2); display: flex; gap: var(--s2) var(--s4); align-items: center; flex-wrap: wrap; }
+.admin-top .status[hidden] { display: none; }
+/* Items the Connect Google step hides (they set display above and below, which would beat [hidden]). */
+.admin-top .status > [hidden], #google-status[hidden] { display: none; }
+#google-status { display: inline-flex; align-items: center; min-height: 32px; padding: 0 var(--s3); border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--surface-sunk); color: var(--ink); font-weight: 600; }
+.admin-top .status a { color: var(--ink-2); font-weight: 500; text-decoration: none; display: inline-flex; align-items: center; min-height: 32px; }
+.admin-top .status a:hover { color: var(--ink); text-decoration: underline; }
+#who { color: var(--ink); font-weight: 600; }
+/* A block opened by address (#settings/google) stops below the sticky top bar, which is taller on phones. */
+.panel section[id] { scroll-margin-top: calc(64px + var(--s4)); }
+@media (max-width: 899px) { .panel section[id] { scroll-margin-top: 190px; } }
+/* Inside 4XBO Portal (theme.js sets .in-portal when framed) the portal's /meetings header shows the
+   Google status and shortcuts, and the portal sets the theme, so this top bar goes. */
+.in-portal .admin-top { display: none; }
+.in-portal .panel section[id] { scroll-margin-top: var(--s4); }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--notice); margin-right: var(--s2); }
+.dot.ok { background: var(--ok); }
+
+/* Light/dark toggle, always at the top right: on phones it takes the first row and the status wraps
+   under it; on wide screens the status sits to its left. A plain icon button: a moon in the light theme
+   (switch to dark), a sun in the dark theme (switch to light). */
+.theme-toggle { order: 1; margin-left: auto; flex: none; width: 40px; height: 40px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--ink); cursor: pointer; transition: background-color .15s var(--ease); }
+.theme-toggle:hover { background: var(--hover); }
+.theme-toggle svg { width: 22px; height: 22px; grid-area: 1 / 1; transition: transform .25s var(--ease), opacity .2s var(--ease); }
+.theme-toggle .i-sun, .theme-toggle[aria-pressed=true] .i-moon { opacity: 0; transform: rotate(-90deg) scale(.6); }
+.theme-toggle[aria-pressed=true] .i-sun { opacity: 1; transform: none; }
+.admin-top .status { order: 2; }
+@media (max-width: 899px) { .admin-top .status { flex-basis: 100%; } }
+@media (min-width: 900px) { .admin-top .status { order: 1; margin-left: auto; } .theme-toggle { order: 2; margin-left: 0; } }
+
+.admin-shell { width: min(100% - 2 * var(--s5), 1280px); margin: var(--s5) auto 0; display: grid; gap: var(--s4); grid-template-columns: 1fr; }
+@media (min-width: 900px) { .admin-shell { grid-template-columns: 240px 1fr; gap: var(--s6); } }
+.side-nav { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); }
+@media (min-width: 900px) { .side-nav { display: flex; flex-direction: column; gap: var(--s1); position: sticky; top: calc(64px + var(--s5)); align-self: start; padding: var(--s3); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-panel); box-shadow: var(--shadow-1); } }
+.side-nav a { display: flex; align-items: center; gap: var(--s3); min-height: 46px; white-space: nowrap; padding: 0 var(--s4); border-radius: var(--r-control); color: var(--ink-2); text-decoration: none; font-size: 0.9375rem; font-weight: 600; transition: background-color .15s var(--ease), color .15s var(--ease); }
+.side-nav a svg { width: 20px; height: 20px; flex: none; }
+@media (max-width: 899px) { .side-nav a { justify-content: center; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow-1); } }
+.side-nav a:hover { background: var(--hover); color: var(--ink); }
+.side-nav a[aria-current=page] { background: var(--nav-active); color: var(--nav-active-ink); font-weight: 700; border-color: var(--nav-active); }
+.side-nav a[aria-current=page] svg { color: var(--accent); }
+/* Settings sits apart from the sections: full width under them on phones, at the bottom left of the screen on wide screens. */
+.side-nav .nav-bottom { grid-column: 1 / -1; }
+@media (min-width: 900px) {
+  .side-nav { min-height: calc(100vh - 64px - 2 * var(--s5)); }
+  .side-nav .nav-bottom { margin-top: auto; }
+}
+/* Inside 4XBO Portal: the portal already has a sidebar, so instead of the tall card menu the sections
+   are a row of tabs above the content, drawn like the segmented controls (.seg). */
+.in-portal .admin-shell { grid-template-columns: minmax(0, 1fr); gap: var(--s4); margin-top: var(--s4); }
+.in-portal .side-nav { display: inline-flex; flex-direction: row; justify-self: start; position: static; min-height: 0; gap: 2px; padding: 3px; background: var(--surface-sunk); border: 1px solid var(--line); border-radius: var(--r-control); box-shadow: none; }
+.in-portal .side-nav a { min-height: 36px; padding: 0 var(--s4); gap: var(--s2); font-size: var(--fs-small); justify-content: flex-start; background: transparent; border: 0; box-shadow: none; }
+.in-portal .side-nav a svg { width: 18px; height: 18px; }
+.in-portal .side-nav a:hover { background: var(--hover); }
+.in-portal .side-nav a[aria-current=page] { background: var(--nav-active); color: var(--nav-active-ink); }
+/* The tabs name Dashboard and Bookings already, so their page titles stay for screen readers only, and
+   the content starts right under the tabs. Section headings go a size down next to the portal's header. */
+.in-portal .panel[data-sec=home] .page-head h1, .in-portal .panel[data-sec=bookings] .page-head h1 { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.in-portal .panel[data-sec=home] .page-head + .block, .in-portal .panel[data-sec=bookings] .page-head + .block { margin-top: 0; }
+.in-portal .panel > h1, .in-portal #links-view > h1, .in-portal .page-head h1 { font-size: 1.375rem; }
+/* The panel takes focus when a section opens (for keyboards and screen readers); no ring around all of it. */
+#main:focus, #main:focus-visible { outline: none; box-shadow: none; }
+/* Inside 4XBO Portal the /meetings header already has Schedule meeting and the settings button, and the
+   tabs have Bookings, so the panel's own copies (.portal-dup: Bookings' Schedule a meeting, Settings in
+   the menu, the Dashboard's All bookings) are hidden. */
+.in-portal .portal-dup { display: none; }
+
+.panel { min-width: 0; padding: 0 0 var(--s7); }
+.panel > h1, #links-view > h1, .page-head h1 { font-size: 1.875rem; letter-spacing: -0.02em; }
+.panel > .sub, #links-view > .sub, .page-head .sub { color: var(--ink-2); margin-top: var(--s2); max-width: var(--measure); font-size: var(--fs-small); }
+.page-head { display: flex; flex-wrap: wrap; gap: var(--s4); justify-content: space-between; align-items: center; }
+.kicker { font-size: var(--fs-tiny); font-weight: 700; letter-spacing: .02em; color: var(--ink-2); }
+.sep::before { content: "·"; margin: 0 var(--s2); color: var(--ink-3); }
+
+/* Bookings: the next meeting at a glance */
+.glance-grid { display: grid; gap: var(--s4); grid-template-columns: 1fr 1fr; }
+.glance-grid > .glance { grid-column: 1 / -1; }
+@media (min-width: 760px) { .glance-grid { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); } .glance-grid > .glance { grid-column: auto; } }
+.glance-grid .box + .box { margin-top: 0; }
+.box.glance { background: var(--hero); color: var(--hero-ink); border-color: transparent; border-radius: var(--r-panel); box-shadow: var(--shadow-2); }
+.box.glance .kicker { color: var(--hero-gold); }
+.glance-when { font-family: var(--font-display); font-size: 1.5rem; font-weight: 700; letter-spacing: -0.015em; margin-top: var(--s1); font-variant-numeric: tabular-nums; }
+.glance-who { margin-top: var(--s1); color: var(--hero-ink-2); }
+.glance-who strong { color: var(--hero-ink); }
+.glance-actions { margin-top: var(--s4); display: flex; gap: var(--s2); flex-wrap: wrap; }
+.box.glance .btn { background: var(--hero-ink); color: var(--hero); border-color: transparent; }
+.box.glance .btn:hover { background: var(--hero-ink-2); }
+.stat { display: flex; align-items: center; gap: var(--s4); }
+.stat-icon { flex: none; width: 46px; height: 46px; display: grid; place-items: center; border-radius: var(--r-control); background: var(--accent-soft); color: var(--accent); }
+.stat-icon svg { width: 22px; height: 22px; }
+.stat p { display: grid; color: var(--ink-2); font-size: var(--fs-small); }
+.stat strong { font-family: var(--font-display); font-size: 2rem; line-height: 1.1; font-weight: 800; letter-spacing: -0.02em; color: var(--ink); }
+.row-who strong { margin-right: var(--s1); font-weight: 700; }
+.block { margin-top: var(--s6); }
+.block > h2, .block > h3 { font-size: 1.125rem; font-weight: 700; margin-bottom: var(--s3); }
+.block > .sub { color: var(--ink-2); font-size: var(--fs-small); margin: calc(-1 * var(--s2)) 0 var(--s4); max-width: var(--measure); }
+.box { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); padding: var(--s5); box-shadow: var(--shadow-1); }
+.box + .box { margin-top: var(--s4); }
+.narrow { max-width: 560px; }
+
+/* Segmented control: a tinted track with the chosen option raised as a white card */
+.seg { display: inline-flex; gap: 2px; padding: 3px; background: var(--surface-sunk); border: 1px solid var(--line); border-radius: var(--r-control); margin-top: var(--s5); }
+.seg button { font: inherit; font-size: var(--fs-small); font-weight: 600; min-height: 36px; padding: 0 var(--s4); background: transparent; border: 0; border-radius: var(--r-chip); color: var(--ink-2); cursor: pointer; transition: background-color .15s var(--ease); }
+.seg button:hover { background: var(--hover); color: var(--ink); }
+.seg button[aria-pressed=true] { background: var(--surface); color: var(--accent); box-shadow: var(--shadow-1); }
+:root[data-theme=dark] .seg button[aria-pressed=true] { background: var(--nav-active); color: var(--nav-active-ink); }
+
+.list-tools { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: center; margin-top: var(--s5); }
+.list-tools .seg { margin-top: 0; }
+.list-search { display: flex; gap: var(--s2); flex: 1 1 16rem; max-width: 28rem; }
+.list-search input { flex: 1; min-width: 0; padding-inline: var(--s4); min-height: 40px; }
+.row-reason { margin-top: var(--s1); white-space: pre-line; }
+
+.day-group { margin-top: var(--s4); padding: var(--s1) var(--s5); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); box-shadow: var(--shadow-1); }
+.day-group > h3 { font-family: var(--font); font-size: var(--fs-small); font-weight: 700; color: var(--accent); padding: var(--s3) 0; border-bottom: 1px solid var(--line); }
+.day-group .rows > li:last-child, .list-card > li:last-child { border-bottom: 0; }
+.rows.list-card { margin-top: var(--s4); padding: 0 var(--s5); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); box-shadow: var(--shadow-1); }
+.rows { list-style: none; padding: 0; margin: 0; }
+.rows > li { padding: var(--s4) 0; border-bottom: 1px solid var(--line); display: grid; gap: var(--s2) var(--s5); grid-template-columns: 1fr; }
+@media (min-width: 720px) { .rows.bookings > li { grid-template-columns: 9rem 1fr auto; align-items: start; } }
+.row-time { font-weight: 700; font-variant-numeric: tabular-nums; }
+.row-time span { display: block; font-weight: 400; color: var(--ink-2); font-size: var(--fs-small); }
+.row-main { min-width: 0; }
+.row-main p { overflow-wrap: anywhere; }
+.row-meta { color: var(--ink-2); font-size: var(--fs-small); }
+.row-actions { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+@media (min-width: 720px) { .row-actions { justify-content: flex-end; } }
+.row-meta > .tag:first-child { margin-left: 0; }
+/* Settings > Google account: the status tag, then the account. */
+.g-state > .tag { margin: 0 var(--s2) 0 0; }
+/* Tags: small tonal pills. Green means available or done, amber a notice, red cancelled. */
+.tag { display: inline-block; font-size: var(--fs-tiny); font-weight: 600; line-height: 1.5; padding: 1px 10px; border: 1px solid transparent; border-radius: var(--r-pill); color: var(--ink-2); background: var(--surface-sunk); margin-left: var(--s2); vertical-align: 1px; }
+.tag.warn { color: var(--notice); background: var(--notice-soft); }
+.tag.bad { color: var(--danger); background: var(--danger-soft); }
+.tag.good { color: var(--ok); background: var(--ok-soft); }
+details summary { cursor: pointer; font-size: var(--fs-small); color: var(--accent); }
+details p { margin-top: var(--s2); font-size: var(--fs-small); white-space: pre-wrap; }
+
+.empty { margin-top: var(--s4); padding: var(--s6) var(--s5); color: var(--ink-2); text-align: center; background: var(--surface); border: 1px dashed var(--line-strong); border-radius: var(--r-card); }
+.empty strong { display: block; color: var(--ink); font-weight: 700; margin-bottom: var(--s1); }
+
+.week { list-style: none; margin: 0; padding: 0; }
+.week > li { display: grid; grid-template-columns: 1fr; gap: var(--s2); padding: var(--s2) 0; border-bottom: 1px solid var(--line); }
+@media (min-width: 640px) { .week > li { grid-template-columns: 9rem 1fr; align-items: start; } }
+/* A day's ranges with its Add hours on the same line, so a week is seven short rows. */
+.week > li > div { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s2) var(--s4); }
+.week [data-act=add-range] { margin-top: 0; min-height: 40px; font-size: var(--fs-small); }
+.check { display: inline-flex; align-items: center; gap: var(--s3); min-height: 40px; font-weight: 600; cursor: pointer; }
+.check input { width: 18px; height: 18px; accent-color: var(--accent); }
+.ranges { display: grid; gap: var(--s2); }
+.range { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.range .picker { width: 9.5rem; }
+.range .to { color: var(--ink-2); font-size: var(--fs-small); }
+/* Phones: keep "from, to, until, Remove" on one row. */
+@media (max-width: 560px) {
+  .box { padding: var(--s4); }
+  .range:not(.spread) { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; }
+  .range .picker { width: 100%; }
+  .range .picker-btn { padding-inline: var(--s3); font-size: .9375rem; }
+  .range .picker-btn svg { display: none; }
+  .range .btn-small { padding-inline: var(--s3); }
+  .admin-shell, .admin-top .wrap { width: min(100% - 2 * var(--s4), 1280px); }
+}
+.week-box .linklike { text-align: left; }
+.closed { color: var(--ink-3); font-size: var(--fs-small); min-height: 40px; display: flex; align-items: center; }
+
+/* Date and time fields (public/js/pickers.js): a button shaped like an input that opens a month
+   calendar or a list of times. */
+.picker { position: relative; }
+.picker-btn { width: 100%; min-height: 44px; display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s3); font: inherit; font-size: 1rem; text-align: left; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-control); cursor: pointer; transition: border-color .15s var(--ease), box-shadow .15s var(--ease); }
+.picker-btn:hover { border-color: var(--ink); }
+.picker-btn:focus-visible, .picker-btn[aria-expanded=true] { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-ring); }
+.picker-btn svg { width: 18px; height: 18px; flex: none; color: var(--ink-2); }
+.picker-btn[aria-expanded=true] svg { color: var(--accent); }
+.picker-value { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-btn.is-empty .picker-value { color: var(--ink-3); }
+.picker:has(input[aria-invalid=true]) .picker-btn { border-color: var(--danger); }
+.range .picker-btn { min-height: 40px; }
+.picker-pop { position: absolute; z-index: 30; top: calc(100% + 6px); left: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); box-shadow: var(--shadow-3); animation: picker-in .14s var(--ease); }
+.picker-pop.up { top: auto; bottom: calc(100% + 6px); }
+.picker-pop.end { left: auto; right: 0; }
+@keyframes picker-in { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
+.picker-pop-date { width: 300px; max-width: calc(100vw - 2 * var(--s4)); padding: var(--s3); }
+.picker-head { display: flex; align-items: center; justify-content: space-between; padding: 0 0 var(--s2) var(--s2); }
+.picker-month { font-weight: 600; }
+.picker-nav { display: flex; gap: 2px; }
+.picker-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
+.picker-dow { text-align: center; font-size: var(--fs-tiny); font-weight: 600; color: var(--ink-2); padding: var(--s1) 0; }
+.picker-day { aspect-ratio: 1 / 1; display: grid; place-items: center; font: inherit; font-size: var(--fs-small); font-variant-numeric: tabular-nums; color: var(--ink); background: transparent; border: 0; border-radius: 50%; cursor: pointer; transition: background-color .12s var(--ease); }
+.picker-day:hover:not([disabled]) { background: var(--accent-soft); color: var(--accent); }
+.picker-day.today { box-shadow: inset 0 0 0 1px var(--accent); color: var(--accent); font-weight: 700; }
+.picker-day[aria-pressed=true], .picker-day[aria-pressed=true]:hover { background: var(--accent); color: var(--accent-ink); font-weight: 700; box-shadow: none; }
+.picker-day[disabled] { color: var(--ink-3); cursor: not-allowed; opacity: .55; }
+.picker-day:focus-visible { box-shadow: var(--focus); }
+.picker-pop-time { min-width: 100%; width: 10rem; padding: var(--s1); }
+.picker-list { list-style: none; margin: 0; padding: 0; max-height: 15rem; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.picker-list li { padding: 8px var(--s3); border-radius: var(--r-chip); font-size: var(--fs-small); cursor: pointer; }
+.picker-list li:hover { background: var(--hover); }
+.picker-list li[aria-selected=true] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.picker-list li:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.radio-row { display: flex; flex-wrap: wrap; gap: var(--s5); margin: var(--s2) 0 var(--s3); }
+.radio-row label { display: inline-flex; gap: var(--s2); align-items: center; cursor: pointer; }
+.radio-row input { accent-color: var(--accent); width: 18px; height: 18px; }
+
+.grid-2 { display: grid; gap: var(--s4); grid-template-columns: 1fr; }
+@media (min-width: 640px) { .grid-2 { grid-template-columns: 1fr 1fr; } }
+.grid-2 .field + .field { margin-top: 0; }
+.grid-2 + .field, .field + .grid-2 { margin-top: var(--s4); }
+legend { padding: 0; }
+
+.link-row { display: flex; gap: var(--s2); margin-top: var(--s3); }
+.link-row input[readonly] { background: var(--surface-sunk); border-color: var(--line); }
+.link-row input { font-size: var(--fs-small); min-height: 36px; color: var(--ink-2); }
+.type-title { font-weight: 700; font-size: 1.125rem; letter-spacing: -0.01em; }
+.inline-form { margin-top: var(--s4); padding: var(--s4); background: var(--surface-sunk); border-radius: var(--r-card); }
+
+.slot-pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: var(--s2); margin-top: var(--s2); }
+
+/* Schedule a meeting: "When" and "Client" side by side on wide screens */
+.sched { display: grid; gap: var(--s6); grid-template-columns: 1fr; }
+@media (min-width: 1040px) { .sched { grid-template-columns: 1fr 1fr; gap: 0; } .sched-part + .sched-part { border-left: 1px solid var(--line); padding-left: var(--s6); } .sched-part:first-child { padding-right: var(--s6); } }
+.sched-part { min-width: 0; }
+.sched-part + .sched-part { border-top: 1px solid var(--line); padding-top: var(--s5); }
+@media (min-width: 1040px) { .sched-part + .sched-part { border-top: 0; padding-top: 0; } }
+.step { font-family: var(--font); font-size: 1rem; font-weight: 700; display: flex; align-items: center; gap: var(--s3); margin-bottom: var(--s4); }
+.step span { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: var(--r-chip); background: var(--accent-soft); color: var(--accent); font-size: var(--fs-small); font-weight: 800; }
+/* Two weeks of days as a grid, never cut off: a week per row, and on phones as many as fit. */
+.day-strip, .day-skel { display: grid; grid-template-columns: repeat(auto-fill, minmax(58px, 1fr)); gap: var(--s2); }
+.day-strip { padding: 2px; margin: 0 -2px; }
+@media (min-width: 560px) { .day-strip, .day-skel { grid-template-columns: repeat(7, minmax(0, 1fr)); max-width: 640px; } }
+.day-btn { min-width: 0; display: grid; justify-items: center; gap: 1px; padding: var(--s2) var(--s1); font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); box-shadow: var(--shadow-1); cursor: pointer; transition: background-color .15s var(--ease); }
+.day-btn:hover { background: var(--accent-soft); border-color: var(--accent-line); }
+.day-dow { font-size: var(--fs-tiny); font-weight: 600; color: var(--ink-2); }
+.day-num { font-family: var(--font-display); font-size: 1.375rem; font-weight: 800; line-height: 1.2; }
+.day-open { font-size: var(--fs-tiny); color: var(--ok); font-weight: 700; }
+.day-btn.is-closed { background: transparent; border-color: var(--line); box-shadow: none; }
+.day-btn.is-closed .day-open, .day-btn.is-closed .day-num { color: var(--ink-3); }
+.day-btn[aria-pressed=true] { background: var(--accent); border-color: var(--accent); }
+.day-btn[aria-pressed=true] span, .day-btn.is-closed[aria-pressed=true] span { color: var(--accent-ink); }
+.other-date { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); margin-top: var(--s2); }
+.other-date .label { color: var(--ink-2); font-weight: 400; }
+.other-date .picker { width: 15rem; }
+.summary { margin-top: var(--s5); padding: var(--s4); background: var(--surface-sunk); border-radius: var(--r-card); }
+.summary p + p { margin-top: 2px; }
+.summary:empty { display: none; }
+
+.type-list { list-style: none; margin: var(--s4) 0 0; padding: 0; display: grid; gap: var(--s4); grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr)); align-items: start; }
+.type-list > li.box + li.box { margin-top: 0; }
+.type-list .row-meta a { white-space: nowrap; }
+/* New meeting type: the last tile of the grid, as tall as the cards next to it. */
+.type-list > li.type-add { align-self: stretch; display: flex; }
+.type-add-btn { flex: 1; min-height: 120px; display: flex; align-items: center; justify-content: center; gap: var(--s2); padding: var(--s5); font: inherit; font-weight: 700; color: var(--link); background: transparent; border: 1px dashed var(--line-strong); border-radius: var(--r-card); cursor: pointer; transition: background-color .15s var(--ease), border-color .15s var(--ease); }
+.type-add-btn:hover { background: var(--hover); border-color: var(--accent-line); }
+.type-add-btn span { font-size: 1.25rem; line-height: 1; }
+
+/* Specific dates: the form, and next to it on wide screens the dates already set. */
+.ov-grid { display: grid; gap: var(--s4); grid-template-columns: minmax(0, 1fr); align-items: start; }
+@media (min-width: 900px) { .ov-grid { grid-template-columns: minmax(0, 500px) minmax(0, 1fr); } }
+.ov-grid > .box.narrow { max-width: none; }
+.ov-grid > .list-card, .ov-grid > .empty { margin-top: 0; }
+/* Settings on wide screens: the settings form, and the Google account card next to it. */
+@media (min-width: 1000px) {
+  .panel[data-sec=settings] { display: grid; grid-template-columns: minmax(0, 560px) minmax(0, 1fr); column-gap: var(--s5); align-items: start; }
+  .panel[data-sec=settings] > h1 { grid-column: 1 / -1; }
+  .panel[data-sec=settings] > .box.block { margin-top: var(--s5); }
+  .panel[data-sec=settings] > .box.narrow { max-width: none; }
+}
+
+.table-wrap { overflow-x: auto; margin-top: var(--s4); border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); box-shadow: var(--shadow-1); }
+table.data { border-collapse: collapse; width: 100%; font-size: var(--fs-small); min-width: 720px; }
+table.data th, table.data td { text-align: left; padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line); vertical-align: top; }
+table.data th { font-weight: 700; color: var(--ink-2); background: var(--surface-sunk); }
+table.data tr:last-child td { border-bottom: 0; }
+
+.offsets { display: grid; gap: var(--s2); }
+.offset { display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap; }
+.offset input { width: 4.75rem; }
+.offset select { width: 7.5rem; }
+
+/* Dialog: a raised card, actions on the right. */
+dialog { border: 1px solid var(--line); border-radius: var(--r-dialog); background: var(--surface); color: var(--ink); padding: var(--s6); max-width: min(440px, calc(100% - 2 * var(--s4))); box-shadow: var(--shadow-3); }
+dialog::backdrop { background: var(--backdrop); }
+dialog h2 { font-size: 1.375rem; }
+dialog p { margin-top: var(--s4); color: var(--ink-2); font-size: var(--fs-small); }
+dialog .form-actions { justify-content: flex-end; }
+
+/* The Connect Google step and the signed-out page (portal.html): one card, centred on the page. */
+.signin-wrap { min-height: calc(100vh - 64px); min-height: calc(100dvh - 64px); display: grid; place-items: center; padding: var(--s6) var(--s5) var(--s8); }
+.signin { width: min(100%, 460px); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-dialog); box-shadow: var(--shadow-2); overflow: hidden; }
+.signin-body { padding: var(--s7) var(--s7) var(--s6); }
+.signin h1 { font-size: 2rem; letter-spacing: -0.025em; }
+.signin-intro p { color: var(--ink-2); margin-top: var(--s2); max-width: 36ch; }
+.signin .form-actions { margin-top: var(--s5); }
+/* Connect Google: the button in the same card. */
+.signin-action { margin-top: var(--s6); }
+.signin-note { margin-top: var(--s4); color: var(--ink-2); font-size: var(--fs-small); }
+.btn-block { width: 100%; min-height: 48px; font-size: 1rem; }
+/* Connect Google: white button with the Google "G", as on Google's own sign-in buttons. */
+.btn-google, .btn-google:hover { background: var(--surface); color: var(--ink); border-color: var(--line); gap: var(--s3); font-weight: 700; }
+.btn-google:hover { background: var(--surface-sunk); }
+.btn-google img { width: 24px; height: 24px; flex: none; }
+@media (max-width: 480px) { .signin-wrap { padding: var(--s4) var(--s4) var(--s6); place-items: start stretch; } .signin-body { padding: var(--s5); } .signin h1 { font-size: 1.75rem; } }
+
+/* Snackbar */
+.toast { position: fixed; left: var(--s4); right: var(--s4); bottom: var(--s4); background: var(--ink); color: var(--bg); padding: 14px var(--s5); border-radius: var(--r-card); font-size: var(--fs-small); font-weight: 600; z-index: 20; box-shadow: var(--shadow-3); }
+@media (min-width: 640px) { .toast { left: var(--s5); right: auto; bottom: var(--s5); max-width: 560px; } }
+.toast[hidden] { display: none; }
+
+.plain-fieldset { border: 0; padding: 0; margin: var(--s4) 0 0; min-width: 0; }
+.range.spread { justify-content: space-between; }
+
+/* Dashboard: availability, scheduling and booking links on one page */
+.dash-sec { margin-top: var(--s7); }
+.dash-sec > h2, .dash-sec #links-view > h2 { font-size: var(--fs-h3); }
+.dash-sec > .sub, .dash-sec #links-view > .sub { color: var(--ink-2); margin-top: var(--s2); max-width: var(--measure); }
+
+/* ---------- Motion. Short and quiet; all of it is switched off under prefers-reduced-motion (site.css). ---------- */
+/* Section skeletons (skeleton() in admin.js): invisible for 120 ms so a fast load never flashes, then fade in.
+   The shimmer comes from .sk in site.css. */
+.sk-page { display: grid; gap: var(--s4); animation: fade-in .2s var(--ease) .12s both; }
+.sk-title { height: 34px; width: min(260px, 70%); border-radius: var(--r-chip); margin-bottom: var(--s3); }
+.sk-page .sk { background: var(--line); }
+.sk-glance-row { display: grid; gap: var(--s4); grid-template-columns: 1fr 1fr; }
+.sk-glance-row .sk-glance { grid-column: 1 / -1; }
+@media (min-width: 760px) { .sk-glance-row { grid-template-columns: 2fr 1fr 1fr; } .sk-glance-row .sk-glance { grid-column: auto; } }
+.sk-glance { height: 132px; border-radius: var(--r-panel); }
+.sk-stat { height: 132px; border-radius: var(--r-card); }
+.sk-sub { height: 24px; width: 180px; margin-top: var(--s5); border-radius: var(--r-chip); }
+.sk-link { height: 196px; border-radius: var(--r-card); }
+.sk-tabs { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.sk-tab { height: 36px; width: 104px; border-radius: var(--r-chip); }
+.sk-row { height: 64px; border-radius: var(--r-card); }
+.sk-card { height: 168px; border-radius: var(--r-card); }
+.sk-label { height: 14px; width: 140px; margin-top: var(--s2); }
+.sk-field { height: 44px; max-width: 480px; }
+
+/* A section that has just opened rises in, its blocks one after another. Re-renders after a save do not. */
+.panel.enter > * { animation: rise .32s var(--ease) both; }
+.panel.enter > :nth-child(2) { animation-delay: .04s; }
+.panel.enter > :nth-child(3) { animation-delay: .08s; }
+.panel.enter > :nth-child(4) { animation-delay: .12s; }
+.panel.enter > :nth-child(n+5) { animation-delay: .16s; }
+.signin { animation: rise .36s var(--ease) both; }
+
+/* Dialog scales in over a fading backdrop; the snackbar slides up and back down. */
+dialog[open] { animation: dialog-in .2s var(--ease); }
+dialog[open]::backdrop { animation: fade-in .2s var(--ease); }
+.toast:not([hidden]) { animation: toast-in .22s var(--ease); }
+.toast.leaving { animation: toast-out .16s var(--ease) forwards; }
+
+/* Switching theme cross-fades colors for a moment (theme.js adds .theme-fade for 350 ms). */
+@media (prefers-reduced-motion: no-preference) {
+  .theme-fade, .theme-fade *, .theme-fade *::before, .theme-fade *::after {
+    transition: background-color .3s var(--ease), color .3s var(--ease), border-color .3s var(--ease), box-shadow .3s var(--ease), transform .15s var(--ease) !important;
+  }
+}
+
+/* Thin progress bar along the top edge while any admin request takes longer than 150 ms (api() in admin.js). */
+.top-progress { position: fixed; inset: 0 0 auto; height: 3px; z-index: 40; overflow: hidden; pointer-events: none; opacity: 0; transition: opacity .2s var(--ease); }
+.top-progress::before { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 35%; background: var(--gold); border-radius: 0 var(--r-pill) var(--r-pill) 0; transform: translateX(-100%); }
+.is-loading .top-progress { opacity: 1; }
+.is-loading .top-progress::before { animation: progress 1.2s var(--ease) infinite; }
+@media (prefers-reduced-motion: reduce) { .top-progress::before { width: 100%; transform: none; } }
+
+/* Refreshing the open section keeps its content on screen; it dims only if the load takes over 150 ms. */
+.panel { transition: opacity .2s var(--ease); }
+.panel.refreshing { opacity: .55; transition-delay: .15s; pointer-events: none; }
+
+/* Small skeletons inside a section (Schedule days and times) also wait a moment before showing. */
+.sk-soft { animation: fade-in .2s var(--ease) .12s both; }
+.sk-day-btn { height: 74px; border-radius: var(--r-card); }
+
+/* Hover and done states. */
+.type-list > li.box { transition: border-color .15s var(--ease); }
+.type-list > li.box:hover { border-color: var(--line-strong); }
+.rows.bookings > li { padding-inline: var(--s3); margin-inline: calc(-1 * var(--s3)); border-radius: var(--r-chip); transition: background-color .15s var(--ease); }
+.rows.bookings > li:hover { background: var(--hover); }
+.btn.is-done { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
+.day-btn:active, .seg button:active, .time-btn:active { transform: scale(.97); }
+.day-btn, .seg button { transition: background-color .15s var(--ease), border-color .15s var(--ease), color .15s var(--ease), transform .1s var(--ease); }
+
+@keyframes fade-in { from { opacity: 0; } }
+@keyframes progress { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+@keyframes dialog-in { from { opacity: 0; transform: scale(.96); } }
+@keyframes toast-in { from { opacity: 0; transform: translateY(12px); } }
+@keyframes toast-out { to { opacity: 0; transform: translateY(12px); } }
+
+/* Reschedule dialog: wider than the confirm dialog so a day of times fits; the current time is shown but cannot be picked. */
+dialog.move-dialog { max-width: min(560px, calc(100% - 2 * var(--s4))); width: 100%; }
+.move-dialog .slot-pick { max-height: 240px; overflow-y: auto; }
+.time-btn.is-current { opacity: .5; text-decoration: line-through; cursor: not-allowed; }
+/* Its two groups: your open times, then the other free times of the day (outside your hours). */
+.move-dialog .slot-group { margin-top: var(--s3); color: var(--ink-2); font-size: var(--fs-small); font-weight: 500; }
+.move-dialog .slot-more { display: inline-flex; align-items: center; min-height: 44px; margin-top: var(--s2); font-size: var(--fs-small); }

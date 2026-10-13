@@ -28,7 +28,7 @@ import {
   ChevronUp,
 } from "lucide-react";
 import { useNotifications } from "@/lib/hooks/useNotifications";
-import { useNotificationSound } from "@/lib/notification-context";
+import { localTimeZone, useNotificationSound } from "@/lib/notification-context";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { notificationDesktop } from "@/lib/notification-desktop";
 import {
@@ -300,13 +300,13 @@ export default function NotificationSettings() {
           <HourSelect
             value={settings.quietHoursStart}
             disabled={busy}
-            onChange={(v) => patch({ quietHoursStart: v })}
+            onChange={(v) => patch({ quietHoursStart: v, timeZone: localTimeZone() })}
           />
           <span className="text-xs text-text-tertiary">to</span>
           <HourSelect
             value={settings.quietHoursEnd}
             disabled={busy}
-            onChange={(v) => patch({ quietHoursEnd: v })}
+            onChange={(v) => patch({ quietHoursEnd: v, timeZone: localTimeZone() })}
           />
         </div>
       </Row>

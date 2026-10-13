@@ -1,45 +1,68 @@
 # Agent Instructions
 
-4XBO Portal — internal ops portal around a **shared company WhatsApp inbox** (Baileys) + support-CRM, RBAC, realtime presence, Web Push / native Android (FCM), a Forex-news broadcaster, and thin Capacitor-Android + Tauri-desktop shells. Backend = Node 20 / Express 4 / Socket.IO / Baileys 7 + PostgreSQL; frontend = Next.js 14 (App Router) / React 18 / Tailwind.
+4XBO Portal is an internal ops portal built around a **shared company WhatsApp inbox** (Baileys). Around the inbox it adds:
+- support-CRM, RBAC and realtime presence;
+- Web Push and native Android push (FCM);
+- an Issues board and a Forex-news broadcaster;
+- a Meetings page that frames the separate `Meet Scheduler/` app;
+- thin Capacitor-Android and Tauri-desktop shells.
 
-**Read `CLAUDE.md` first** — it is the load-bearing architecture, conventions, gotchas, log keys, and key-paths map. Deeper: `ARCHITECTURE.md` (full system), `project.md` (product), `docs/{deploy,backup-restore,runbook,notification-testing}.md`, `FCM_PUSH.md`, `ANDROID_CAPACITOR.md`. News module spec: the four UPPERCASE files in `News Bot Md Files/`.
+Stack: Node 20 / Express 4 / Socket.IO / Baileys 7 + PostgreSQL on the backend; Next.js 14 (App Router) / React 18 / Tailwind on the frontend.
+
+**Read `CLAUDE.md` first.** It holds the commands, conventions, gotchas and key paths. Further reading:
+- `ARCHITECTURE.md`: the full system, with numbered sections.
+- `project.md`: the product.
+- `docs/{deploy,backup-restore,runbook,notification-testing}.md`, `FCM_PUSH.md`, `ANDROID_CAPACITOR.md`, `desktop/README.md`.
+- `Meet Scheduler/CLAUDE.md`: the scheduler's own guide.
+- `News Bot Md Files/` (the four UPPERCASE files): the News module spec.
 
 ## Package Manager
-Use **npm** (Node `>=20 <25`). Monorepo via `npm --prefix`; `desktop/` is separate (run from inside it).
+Use **npm**. The portal runs on Node `>=20 <25`; Meet Scheduler needs Node ≥ 22.5. The monorepo is driven via `npm --prefix`. `desktop/` and `Meet Scheduler/` are separate packages, not workspaces.
 ```bash
-npm run install:all   # root + backend + frontend
-npm run dev           # concurrently: backend :4000 (node --watch) + frontend :3000
+npm run install:all   # root + backend + frontend + "Meet Scheduler"
+npm run dev           # concurrently: backend :4000 (node --watch) + frontend :3000 + Meet Scheduler :3100
 ```
-Prefer `npm run dev` over `start.bat`/PM2 locally — those run the prod profile (cookie redirect-loop gotcha).
+Use `npm run dev` locally rather than `start.bat`/PM2. Those run the prod profile and hit the cookie redirect loop.
 
 ## Verify Changes
-No test framework, no backend lint. Confirm behavior by driving the actual flow.
+There is no backend test framework and no backend lint. Confirm behaviour by driving the actual flow.
 
 | Task | Command |
 |------|---------|
-| Frontend typecheck | `npm --prefix frontend exec -- tsc -p frontend --noEmit` (`-p frontend` is load-bearing) |
+| Frontend typecheck | `npm --prefix frontend exec -- tsc -p frontend --noEmit` (`-p frontend` is required) |
 | Backend file syntax | `node --check backend/path/to/file.js` |
+| Meet Scheduler tests | `npm --prefix "Meet Scheduler" test` |
 
-`next lint` prompts/hangs — use the tsc line instead. 24×7/DLQ/push acceptance harnesses live in `scripts/verify-*.ps1` + `scripts/dlq-recovery-test.mjs`.
+`next lint` prompts or hangs; use the tsc line instead. The 24×7/DLQ/push harnesses are `scripts/verify-*.ps1` + `scripts/dlq-recovery-test.mjs`.
 
 ## Surgical Mode — do not touch unless the issue requires it
-Auth, RBAC, `_persistIncomingMessage`, the notification gate (`service.js` → `shouldNotify`/`maybeEmitNotification`), Socket.IO event names + rooms, WhatsApp session handling, DB schema, existing public APIs, historical repair jobs. Lead non-trivial changes with PLAN / ROOT CAUSE / RISKS / EDGE CASES / ROLLBACK.
+- Auth and RBAC.
+- `_persistIncomingMessage`.
+- The notification gate (`service.js`: `shouldNotify` / `evaluatePushPolicy` / `maybeEmitNotification`).
+- Socket.IO event names and rooms.
+- WhatsApp session handling.
+- The DB schema and existing public APIs.
+- Historical repair jobs.
+
+Lead non-trivial changes with PLAN / ROOT CAUSE / RISKS / EDGE CASES / ROLLBACK.
 
 ## Load-Bearing Conventions (full list in `CLAUDE.md`)
-- **Multi-tenancy:** every chat/message/media/lock/note row scopes by `session_id` — never omit it.
-- **Single pipelines:** new inbound ingest funnels through `_persistIncomingMessage`; all media download through `downloadAndPersistMedia` (`whatsapp/media.js`); persistence errors go to the DLQ (`writeToDlq`), never swallowed.
-- **Notifications gate lives once** in `service.js` (`shouldNotify`, plus fan-out active-chat suppression + manual online/offline gate) — don't duplicate into `push.js`/`fcm.js`, don't gate the socket `new_notification` emit.
-- **Service modules import `src/realtime/presence-bridge.js`** for `io`/presence — never `require("../../server")` (circular import crashes boot).
-- **Design tokens:** `frontend/app/globals.css` + `tailwind.config.js`; no hex in components (`text-text-*`/`bg-bg-*`). Source: `design-system/whatsapp-operations-portal/MASTER.md`.
-- **`safeText`** (`backend/db.js`) strips codepoints > U+00FF for WIN1252 Postgres — keep until prod DB confirmed UTF8.
-- **Schema:** no migration tool — auto-created on boot via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema`.
-- **News module** never imports Baileys — its only outbound path is `sessionManager.sendText`; admin-only routes.
+- **Multi-tenancy:** every chat/message/media/lock/note row scopes by `session_id`. Never omit it.
+- **Single pipelines:**
+  - New inbound ingest funnels through `_persistIncomingMessage`.
+  - All media downloads go through `downloadAndPersistMedia`.
+  - Persistence errors go to the DLQ (`writeToDlq`) and are never swallowed.
+- **Notifications:** never gate the socket `new_notification` emit server-side. The OS-push gates (`evaluatePushPolicy`, active-chat suppression, the manual Online/Offline gate) live once in `service.js`. Don't duplicate them into `push.js`/`fcm.js`.
+- **Service modules import `src/realtime/presence-bridge.js`.** Never `require("../../server")`; the circular import crashes boot.
+- **Design tokens only:** no hex in components. Use `text-text-*` / `bg-bg-*`.
+- **Schema:** there is no migration tool. Tables are created via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema`. The DB must be UTF8; `safeText` now strips only NUL bytes and lone surrogates.
+- **News module:** never imports Baileys. Its only outbound path is `sessionManager.sendText`, and its routes are admin-only.
 
 ## Gotchas (see `CLAUDE.md` → Gotchas)
-- `backend/server.js` contains an embedded NUL byte → `grep`/`git diff` treat it as binary. Use `read`/`edit` tools; `grep -a` if shelling out.
-- `/media/*` is auth-gated, not a public static mount.
-- Root `*.log` files + `logs/` are gitignored scratch — not authoritative.
-- Windows checkout: benign `LF→CRLF` git warnings; PowerShell needs `$env:VAR='v'; cmd`, not `VAR=v cmd`.
+- **`backend/server.js` and `backend/db.js` are not valid UTF-8.** grep tools silently return nothing for them. Use `read` with line ranges (`:raw` for db.js), or `grep -a`.
+- **`/media/*` is auth-gated**, not a public static mount.
+- **`releases/` holds tracked APK/installer binaries.** Root `*.log` files and `logs/` are gitignored scratch.
+- **Windows checkout:** `LF→CRLF` git warnings are harmless. In PowerShell, use `$env:VAR='v'; cmd`, not `VAR=v cmd`.
 
 ## Commit Attribution
 AI commits MUST include:

@@ -23,9 +23,9 @@ export default function PresenceIndicator() {
     if (!user) return;
     let alive = true;
     getMyPresence()
-      // Reflect the MANUAL toggle choice; fall back to live status only when
-      // the user has never toggled. The button no longer tracks socket churn.
-      .then((p) => alive && setStatus(p.manual_status ?? p.status))
+      // Reflect the MANUAL toggle choice. Never toggled means notifications are
+      // on (the notification gate's default), so show ON, not the socket status.
+      .then((p) => alive && setStatus(p.manual_status ?? "online"))
       .catch(() => {});
     return () => {
       alive = false;

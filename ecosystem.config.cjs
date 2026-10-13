@@ -1,4 +1,5 @@
-// PM2 process file — production supervisor for backend + frontend.
+// PM2 process file — production supervisor for backend + frontend + the
+// meeting scheduler.
 //
 // Deploy:
 //   npm --prefix frontend ci
@@ -104,6 +105,36 @@ module.exports = {
       env: {
         NODE_ENV: "production",
         PORT: "3000",
+      },
+    },
+    {
+      // Meet Scheduler (Meet Scheduler/), proxied by the frontend at /meet and
+      // framed by /meetings. Settings come from the MEET_ keys in
+      // backend/.env (MEET_PUBLIC_BASE_URL=<portal origin>/meet,
+      // MEET_CRM_API_URL=<backend>, MEET_GOOGLE_*); see backend/.env.example.
+      // Needs Node >= 22.5 (node:sqlite). One instance only:
+      // its rate limits and booking transaction assume a single process.
+      name: "meet-scheduler",
+      cwd: "./Meet Scheduler",
+      script: "src/server.js",
+      node_args: "--disable-warning=ExperimentalWarning",
+
+      // ---- runtime ----
+      instances: 1,
+      exec_mode: "fork",
+      autorestart: true,
+      max_restarts: 30,
+      min_uptime: "20s",
+      max_memory_restart: "300M",
+      kill_timeout: 10_000,
+
+      // ---- logging ----
+      out_file: path.join(LOG_DIR, "meet-scheduler.out.log"),
+      error_file: path.join(LOG_DIR, "meet-scheduler.err.log"),
+      time: true,
+
+      env: {
+        NODE_ENV: "production",
       },
     },
   ],
