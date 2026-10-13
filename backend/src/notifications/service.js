@@ -189,6 +189,28 @@ async function getAudienceUserIds(pool) {
   return _audienceCache.ids;
 }
 
+// Quiet hours are a local-time window picked on the user's device, so the hour
+// is read in the zone saved with them (settings.timeZone), never in the
+// server's own clock zone: on a UTC server, 10 PM → 7 AM set in India silenced
+// pushes from 3:30 AM to 12:30 PM IST and let them through at night. Rows
+// without a zone (saved before it was stored) keep the server's local hour.
+const hourFormats = new Map();
+function localHour(now, timeZone) {
+  if (timeZone) {
+    try {
+      let f = hourFormats.get(timeZone);
+      if (!f) {
+        f = new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", hourCycle: "h23" });
+        hourFormats.set(timeZone, f);
+      }
+      return Number(f.format(now));
+    } catch {
+      // Unknown zone: the server's hour below.
+    }
+  }
+  return new Date(now).getHours();
+}
+
 /**
  * Push policy gate. Mirrors the frontend rules so the same prefs always
  * land at the same answer regardless of which fan-out delivers.
@@ -197,7 +219,7 @@ async function getAudienceUserIds(pool) {
  *    (those flags control in-app behaviour; push is a separate channel.
  *    The user can revoke push per-device in settings if they want silence.)
  *  - mute_until > now                            → skip
- *  - in quiet hours (start..end, wrapping ok)    → skip
+ *  - in quiet hours (start..end in the user's zone, wrapping ok) → skip
  *  - chat-level mute for this chat               → skip
  */
 export function evaluatePushPolicy(settings, chatPrefs, now = Date.now()) {
@@ -211,8 +233,7 @@ export function evaluatePushPolicy(settings, chatPrefs, now = Date.now()) {
   const qhs = settings.quietHoursStart;
   const qhe = settings.quietHoursEnd;
   if (qhs != null && qhe != null && qhs !== qhe) {
-    const d = new Date(now);
-    const h = d.getHours();
+    const h = localHour(now, settings.timeZone);
     const inWindow =
       qhs < qhe ? h >= qhs && h < qhe : h >= qhs || h < qhe; // wraps midnight
     if (inWindow) return { deliver: false, reason: "quiet_hours" };

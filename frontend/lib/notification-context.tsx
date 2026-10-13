@@ -52,6 +52,7 @@ export type NotificationSettings = {
   muteUntil: number | null; // ms since epoch
   quietHoursStart: number | null; // 0..23
   quietHoursEnd: number | null; // 0..23
+  timeZone?: string | null; // IANA zone the quiet hours were set in; the push gate reads hours there
   updatedAt?: number;
 };
 
@@ -132,6 +133,16 @@ function inQuietHours(start: number | null, end: number | null) {
 
 function isMuted(s: NotificationSettings) {
   return !!s.muteUntil && Date.now() < s.muteUntil;
+}
+
+/** This device's IANA time zone ("Asia/Kolkata"). Saved with quiet hours so the
+ *  server's push gate reads the hour where the user is, not in its own zone. */
+export function localTimeZone(): string | null {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+  } catch {
+    return null;
+  }
 }
 
 /** True when the user has clearly already seen this message → no alert. */
@@ -228,6 +239,16 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       const s = await getJSON<NotificationSettings>(SETTINGS_PATH, { noStore: true });
       setSettings(s);
       notificationSound.setVolume((s?.volume ?? 80) / 100);
+      // Quiet hours saved before their zone was stored: give the server this
+      // device's zone once, so phone and desktop push go quiet at the right hours.
+      if (s && (s.quietHoursStart != null || s.quietHoursEnd != null) && !s.timeZone) {
+        const tz = localTimeZone();
+        if (tz) {
+          patchJSON<NotificationSettings>(SETTINGS_PATH, { timeZone: tz })
+            .then((next) => next && setSettings(next))
+            .catch(() => {});
+        }
+      }
     } catch {
       // Endpoint missing / transient — permissive defaults keep the UI usable.
       const fallback: NotificationSettings = {
@@ -246,6 +267,23 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   useEffect(() => {
     refreshSettings();
   }, [refreshSettings]);
+
+  // Another tab or device of this user saved new settings (the server sends
+  // them to all of that user's sockets): use them here at once, so a mute, an
+  // unmute or new quiet hours apply on every open device without a reload. A
+  // copy arriving late never replaces a newer one.
+  useSocketEvent<NotificationSettings>("notification_settings", (s) => {
+    if (!s || !user) return;
+    const cur = settingsRef.current;
+    if (cur?.updatedAt && s.updatedAt && s.updatedAt < cur.updatedAt) return;
+    setSettings(s);
+    notificationSound.setVolume((s.volume ?? 80) / 100);
+  });
+  // Saved while this device was disconnected (an app asleep in the background):
+  // fetch them when the socket comes back.
+  useOnReconnect(() => {
+    refreshSettings();
+  });
 
   // ---- own MANUAL presence (Online/Offline toggle) → in-app alert gate ----
   // Seeded from `manual_status` (the deliberate toggle choice, null = never
