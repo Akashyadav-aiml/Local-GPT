@@ -3339,8 +3339,24 @@ class WhatsAppSession {
     // `contactNames` is the saved-name map, so it now ranks BELOW pushName.
     // Keep these two in lockstep: if they diverge, a live bubble paints a
     // different name than the REST refetch of the same row.
-    const senderName =
-      this._customNames.get(sender) || pushName || this.contactNames.get(sender) || null;
+    // The read path's COALESCE guards every contacts lookup with
+    // `jid <> chat_id`. That guard matters: when a group-history row arrives
+    // with no participant in the payload, `sender` falls back to the GROUP's
+    // own jid, and `contactNames.get(sender)` then resolves the group's
+    // SUBJECT — so the group "speaks" as one of its own members. REST returns
+    // NULL for that shape; this path had no such guard, so it both emitted
+    // and PERSISTED the group name as the author (4,104 rows by 2026-09-18).
+    // Any real pushName is still kept in its own `push_name` column, so
+    // nulling here loses no information.
+    // Scoped to GROUPS deliberately: in a 1-on-1 chat there is no participant
+    // field, so `sender` is legitimately equal to `chatId` for every inbound
+    // DM. An unscoped check would blank the sender name on all direct
+    // messages. Only a group can have a participant that is the chat itself,
+    // and only there is the value wrong.
+    const senderIsChatItself = chatId.endsWith("@g.us") && sender === chatId;
+    const senderName = senderIsChatItself
+      ? null
+      : this._customNames.get(sender) || pushName || this.contactNames.get(sender) || null;
     // Mirror the REST read's `sender_is_saved` on the LIVE path: true when the
     // sender has a real saved identity (admin custom OR address-book/verified/
     // notify name), NOT merely a Baileys push_name. The frontend gates the
@@ -3348,7 +3364,7 @@ class WhatsAppSession {
     // so without it a live message from a renamed member showed the number
     // until refresh. _customNames = admin renames, savedNames = saved/verified/
     // notify — exactly the columns the REST expression checks.
-    const senderIsSaved = !!(
+    const senderIsSaved = !senderIsChatItself && !!(
       this._customNames.get(sender) || this.savedNames.get(sender)
     );
 
