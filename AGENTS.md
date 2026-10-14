@@ -31,13 +31,14 @@ Auth, RBAC, `_persistIncomingMessage`, the notification gate (`service.js` → `
 - **Notifications gate lives once** in `service.js` (`shouldNotify`, plus fan-out active-chat suppression + manual online/offline gate) — don't duplicate into `push.js`/`fcm.js`, don't gate the socket `new_notification` emit.
 - **Service modules import `src/realtime/presence-bridge.js`** for `io`/presence — never `require("../../server")` (circular import crashes boot).
 - **Design tokens:** `frontend/app/globals.css` + `tailwind.config.js`; no hex in components (`text-text-*`/`bg-bg-*`). Source: `design-system/whatsapp-operations-portal/MASTER.md`.
-- **`safeText`** (`backend/db.js`) strips codepoints > U+00FF for WIN1252 Postgres — keep until prod DB confirmed UTF8.
+- **`safeText`** (`backend/db.js`) strips only NUL bytes + unpaired surrogates (prod DB is UTF8); the old > U+00FF strip is dead — don't re-wire it.
 - **Schema:** no migration tool — auto-created on boot via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema`.
 - **News module** never imports Baileys — its only outbound path is `sessionManager.sendText`; admin-only routes.
 
 ## Gotchas (see `CLAUDE.md` → Gotchas)
-- `backend/server.js` contains an embedded NUL byte → `grep`/`git diff` treat it as binary. Use `read`/`edit` tools; `grep -a` if shelling out.
+- `backend/server.js` and `backend/db.js` contain literal NUL bytes → `grep`/`git diff` treat them as binary. Use `read`/`edit` tools; `grep -a` if shelling out.
 - `/media/*` is auth-gated, not a public static mount.
+- `securityHeaders()` **is** mounted (`server.js:145`) and sends CSP/HSTS/frame headers — but only on `/api/*` + `/media/*`; the Next pages come from nginx, so check that config, not this middleware.
 - Root `*.log` files + `logs/` are gitignored scratch — not authoritative.
 - Windows checkout: benign `LF→CRLF` git warnings; PowerShell needs `$env:VAR='v'; cmd`, not `VAR=v cmd`.
 
