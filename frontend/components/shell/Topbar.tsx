@@ -29,6 +29,7 @@ const TITLES: Array<{ test: (p: string) => boolean; label: string }> = [
   { test: (p) => p === "/employees", label: "Employees" },
   { test: (p) => p === "/me", label: "My profile" },
   { test: (p) => p === "/sync", label: "Sync & Recovery" },
+  { test: (p) => p === "/apps", label: "Download Apps" },
   { test: (p) => p.startsWith("/me/change-password"), label: "Change password" },
   { test: (p) => p === "/admin/activity", label: "Activity" },
   { test: (p) => p === "/admin/users", label: "Users" },

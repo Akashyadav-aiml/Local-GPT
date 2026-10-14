@@ -21,6 +21,7 @@ import {
   BarChart3,
   Newspaper,
   RefreshCw,
+  Download,
 } from "lucide-react";
 
 type NavItem = {
@@ -48,6 +49,7 @@ const MENU: NavItem[] = [
   // an admin. Flagging it here would contradict the backend.
   { href: "/sync", label: "Sync & Recovery", icon: RefreshCw },
   { href: "/news-bot", label: "Forex News", icon: Newspaper, adminOnly: true },
+  { href: "/apps", label: "Download Apps", icon: Download },
 ];
 const NAV: NavItem[] = [];
 const ADMIN_NAV: NavItem[] = [];
