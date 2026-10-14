@@ -25,6 +25,8 @@ import {
   MessageSquare,
   ShieldCheck,
   Cpu,
+  HardDrive,
+  Server,
   Smartphone,
   PlugZap,
   Check,
@@ -47,6 +49,25 @@ type Health = {
   pendingMedia: number;
   watchdog: "healthy" | "stale";
   messagesToday: number;
+  /**
+   * Local-PostgreSQL + volume telemetry. Optional: the probes return null on
+   * failure and older backends omit them entirely, so every consumer must
+   * tolerate absence rather than assume the fields exist.
+   */
+  postgres?: {
+    sizeBytes: number;
+    connections: number;
+    maxConnections: number;
+    uptimeSeconds: number;
+    version: string | null;
+  } | null;
+  disk?: {
+    path: string;
+    totalBytes: number;
+    freeBytes: number;
+    usedBytes: number;
+    usedPct: number;
+  } | null;
 };
 
 type Stats = {
@@ -140,6 +161,19 @@ function fmtAgo(ms: number | null | undefined) {
   const h = Math.floor(m / 60);
   if (h < 24) return `${h}h ago`;
   return fmtTs(ms);
+}
+
+function fmtBytes(bytes: number | null | undefined) {
+  if (bytes == null || !Number.isFinite(bytes)) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let n = bytes;
+  let u = 0;
+  while (n >= 1024 && u < units.length - 1) {
+    n /= 1024;
+    u++;
+  }
+  // Sub-10 values keep one decimal so "1.4 GB" doesn't collapse to "1 GB".
+  return `${n < 10 && u > 0 ? n.toFixed(1) : Math.round(n)} ${units[u]}`;
 }
 
 function fmtUptime(sec: number | undefined) {
@@ -360,6 +394,16 @@ export default function SystemHealthPage() {
       health.pendingMedia === 0 ? "ok" : health.pendingMedia < 20 ? "warn" : "bad";
     const reconnectTone: Tone =
       health.reconnectCount === 0 ? "ok" : health.reconnectCount < 5 ? "warn" : "bad";
+    // Connection pressure: PG_POOL_MAX can claim most of max_connections, and
+    // running out locks out the whole portal, so warn well before the wall.
+    const pgUsedPct = health.postgres?.maxConnections
+      ? (health.postgres.connections / health.postgres.maxConnections) * 100
+      : 0;
+    const pgConnTone: Tone = pgUsedPct >= 90 ? "bad" : pgUsedPct >= 70 ? "warn" : "ok";
+    // A full volume silently kills the DLQ and outbox appends before anything
+    // else visibly breaks, so this warns earlier than feels necessary.
+    const diskPct = health.disk?.usedPct ?? 0;
+    const diskTone: Tone = diskPct >= 90 ? "bad" : diskPct >= 80 ? "warn" : "ok";
     const eventTone: Tone = !health.lastEvent
       ? "neutral"
       : Date.now() - health.lastEvent < 60_000
@@ -410,6 +454,37 @@ export default function SystemHealthPage() {
           value={health.messagesToday.toLocaleString()}
           sub="all sessions, since 00:00 local"
         />
+        {health.postgres && (
+          <MetricCard
+            icon={Server}
+            label="Database size"
+            tone="neutral"
+            value={fmtBytes(health.postgres.sizeBytes)}
+            sub={
+              health.postgres.version
+                ? `PostgreSQL ${health.postgres.version.split(" ")[0]} · up ${fmtUptime(health.postgres.uptimeSeconds)}`
+                : `up ${fmtUptime(health.postgres.uptimeSeconds)}`
+            }
+          />
+        )}
+        {health.postgres && (
+          <MetricCard
+            icon={PlugZap}
+            label="DB connections"
+            tone={pgConnTone}
+            value={`${health.postgres.connections} / ${health.postgres.maxConnections}`}
+            sub="exhausting these locks out the portal"
+          />
+        )}
+        {health.disk && (
+          <MetricCard
+            icon={HardDrive}
+            label="Disk free"
+            tone={diskTone}
+            value={fmtBytes(health.disk.freeBytes)}
+            sub={`${health.disk.usedPct}% used of ${fmtBytes(health.disk.totalBytes)}`}
+          />
+        )}
       </>
     );
   }, [health, tick]);

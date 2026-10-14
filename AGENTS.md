@@ -9,6 +9,8 @@
 
 Stack: Node 20 / Express 4 / Socket.IO / Baileys 7 + PostgreSQL on the backend; Next.js 14 (App Router) / React 18 / Tailwind on the frontend.
 
+**On the Linux VPS (`/root/4xbo-chat`) the working tree IS live production** — read `CLAUDE.md` → *Host context* before running anything; never `npm run dev`, `git clean`, or bulk-delete under `backend/` there.
+
 **Read `CLAUDE.md` first.** It holds the commands, conventions, gotchas and key paths. Further reading:
 - `ARCHITECTURE.md`: the full system, with numbered sections.
 - `project.md`: the product.

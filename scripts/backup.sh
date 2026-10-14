@@ -7,22 +7,36 @@
 #   * AUTH_DIR  (Baileys WhatsApp creds; losing this = re-scan QR)
 #   * MEDIA_DIR (downloaded media files; ~14d Baileys URL TTL means lost files cannot be re-fetched)
 #   * DLQ_DIR   (dead-letter queue — small unless DB has been down)
+#   * the git repo itself, as a bundle (code + full history, ~5 MB) — the
+#     working tree on the VPS is production, and local commits may not have
+#     been pushed yet, so a disk loss would otherwise take them with it
 #
 # Output bundle:
 #   $BACKUP_DIR/4xbo-YYYY-MM-DD-HHMM.tar.gz
 #
-# Retention:
-#   $BACKUP_RETENTION_DAYS (default 14)
+# Two flavours, so a growing MEDIA_DIR can never starve the nightly DB backup
+# (2026-08-25: 8 x 5.7 GB full snapshots filled the disk and the nightly run
+# started failing at the bundling step — see docs/backup-restore.md):
+#
+#   BACKUP_INCLUDE_MEDIA=0  -> db + auth + dlq only, bundle 4xbo-<TS>-nomedia.tar.gz
+#   BACKUP_INCLUDE_MEDIA=1  -> everything incl. media (default), bundle 4xbo-<TS>.tar.gz
+#
+# Retention (swept separately, since the two differ by ~50x in size):
+#   $BACKUP_RETENTION_DAYS       (default 14) — nomedia bundles
+#   $BACKUP_MEDIA_RETENTION_DAYS (default 90) — full bundles, never below
+#   $BACKUP_MEDIA_KEEP_MIN       (default 2)  full bundles regardless of age
 #
 # Usage:
 #   ENV_FILE=/srv/4xbo/backend/.env /srv/4xbo/scripts/backup.sh
+#   BACKUP_INCLUDE_MEDIA=0 ENV_FILE=... /srv/4xbo/scripts/backup.sh
 #
-# Cron (daily at 02:00 — see docs/deploy.md):
-#   0 2 * * * /srv/4xbo/scripts/backup.sh >> /var/log/4xbo-backup.log 2>&1
+# Cron (see /etc/cron.d/4xbo-backup on the VPS, and docs/deploy.md):
+#   0 2 * * *   BACKUP_INCLUDE_MEDIA=0 .../backup.sh >> /var/log/4xbo-backup.log 2>&1
+#   0 3 1 * *                          .../backup.sh >> /var/log/4xbo-backup.log 2>&1
 #
 # Exit codes:
 #   0 — success
-#   1 — pg_dump failed (critical — no snapshot taken)
+#   1 — pg_dump / bundling failed, or preflight found too little free disk
 #   2 — auth/media tar failed (partial snapshot kept)
 
 set -euo pipefail
@@ -57,13 +71,25 @@ AUTH_DIR="${AUTH_DIR:-/srv/4xbo/auth}"
 MEDIA_DIR="${MEDIA_DIR:-/srv/4xbo/media}"
 DLQ_DIR="${DLQ_DIR:-/srv/4xbo/dlq}"
 RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-14}"
+MEDIA_RETENTION_DAYS="${BACKUP_MEDIA_RETENTION_DAYS:-90}"
+MEDIA_KEEP_MIN="${BACKUP_MEDIA_KEEP_MIN:-2}"
+INCLUDE_MEDIA="${BACKUP_INCLUDE_MEDIA:-1}"
 
 TS="$(date -u +%Y-%m-%d-%H%M)"
 WORK_DIR="$BACKUP_DIR/$TS"
 LOG_FILE="$BACKUP_DIR/backup.log"
-BUNDLE="$BACKUP_DIR/4xbo-$TS.tar.gz"
+if [ "$INCLUDE_MEDIA" = "1" ]; then
+  BUNDLE="$BACKUP_DIR/4xbo-$TS.tar.gz"
+else
+  BUNDLE="$BACKUP_DIR/4xbo-$TS-nomedia.tar.gz"
+fi
 
 mkdir -p "$BACKUP_DIR" "$WORK_DIR"
+
+# Never strand a half-built work dir (it can hold a full copy of MEDIA_DIR —
+# the 2026-08-25 disk-full failure was made worse by exactly that).
+cleanup() { rm -rf "$WORK_DIR"; }
+trap cleanup EXIT
 
 log()  { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*" | tee -a "$LOG_FILE"; }
 warn() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] WARN: $*" | tee -a "$LOG_FILE" >&2; }
@@ -74,7 +100,25 @@ log "  BACKUP_DIR : $BACKUP_DIR"
 log "  AUTH_DIR   : $AUTH_DIR"
 log "  MEDIA_DIR  : $MEDIA_DIR"
 log "  DLQ_DIR    : $DLQ_DIR"
-log "  RETENTION  : ${RETENTION_DAYS}d"
+log "  MEDIA      : $([ "$INCLUDE_MEDIA" = "1" ] && echo included || echo "SKIPPED (BACKUP_INCLUDE_MEDIA=0)")"
+log "  RETENTION  : ${RETENTION_DAYS}d nomedia / ${MEDIA_RETENTION_DAYS}d full (keep >=${MEDIA_KEEP_MIN})"
+
+# ---------- 0. Preflight: enough free disk? ----------
+# Peak usage is ~2x the source size: the per-source tars in WORK_DIR, then the
+# bundle built from them. Fail loudly *before* writing gigabytes we can't finish.
+need_kb=0
+for d in "$AUTH_DIR" "$DLQ_DIR"; do
+  [ -d "$d" ] && need_kb=$((need_kb + $(du -sk "$d" 2>/dev/null | cut -f1)))
+done
+if [ "$INCLUDE_MEDIA" = "1" ] && [ -d "$MEDIA_DIR" ]; then
+  need_kb=$((need_kb + $(du -sk "$MEDIA_DIR" 2>/dev/null | cut -f1)))
+fi
+need_kb=$(( need_kb * 2 + 262144 ))                      # 2x + 256 MB headroom
+free_kb=$(df -Pk "$BACKUP_DIR" | awk 'NR==2 {print $4}')
+log "  DISK       : need ~$((need_kb / 1024)) MB, free $((free_kb / 1024)) MB"
+if [ "$free_kb" -lt "$need_kb" ]; then
+  fail "insufficient free disk in $BACKUP_DIR — need ~$((need_kb / 1024)) MB, have $((free_kb / 1024)) MB. Prune old bundles or run with BACKUP_INCLUDE_MEDIA=0" 1
+fi
 
 rc=0
 
@@ -108,7 +152,9 @@ else
 fi
 
 # ---------- 3. MEDIA_DIR ----------
-if [ -d "$MEDIA_DIR" ]; then
+if [ "$INCLUDE_MEDIA" != "1" ]; then
+  log "skip MEDIA_DIR (BACKUP_INCLUDE_MEDIA=0)"
+elif [ -d "$MEDIA_DIR" ]; then
   log "tar MEDIA_DIR"
   if ! tar -czf "$WORK_DIR/media.tar.gz" -C "$(dirname "$MEDIA_DIR")" "$(basename "$MEDIA_DIR")"; then
     warn "media tar failed (continuing)"
@@ -126,23 +172,47 @@ if [ -d "$DLQ_DIR" ]; then
   fi
 fi
 
+# ---------- 4b. Git repo (code + history) ----------
+# Cheap insurance: the VPS working tree IS production and can hold commits that
+# were never pushed. A bundle is a single self-contained file that `git clone`
+# can restore from directly.
+if [ -d "$ROOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+  log "git bundle repo"
+  if ! git -C "$ROOT_DIR" bundle create "$WORK_DIR/repo.bundle" --all >/dev/null 2>&1; then
+    warn "git bundle failed (non-fatal)"
+  else
+    log "  repo.bundle: $(stat -c%s "$WORK_DIR/repo.bundle" 2>/dev/null) bytes"
+    git -C "$ROOT_DIR" log -1 --format='%H %s' > "$WORK_DIR/repo-head.txt" 2>/dev/null || true
+    git -C "$ROOT_DIR" status --porcelain > "$WORK_DIR/repo-dirty.txt" 2>/dev/null || true
+  fi
+fi
+
 # ---------- 5. Bundle ----------
 log "Bundling → $BUNDLE"
 if ! tar -czf "$BUNDLE" -C "$BACKUP_DIR" "$TS"; then
   fail "bundle tar failed" 1
 fi
-rm -rf "$WORK_DIR"
 log "  bundle: $(stat -c%s "$BUNDLE" 2>/dev/null || stat -f%z "$BUNDLE") bytes"
 
 # ---------- 6. Retention sweep ----------
-log "Pruning bundles older than ${RETENTION_DAYS}d"
-removed=0
-while IFS= read -r f; do
-  rm -f "$f"
-  log "  removed: $f"
-  removed=$((removed + 1))
-done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name "4xbo-*.tar.gz" -mtime "+$RETENTION_DAYS")
-log "Pruned $removed old bundle(s)"
+# Swept per class: nomedia bundles are ~15 MB and kept for weeks; full bundles
+# are GB-scale, so age alone isn't enough — we always keep the newest N.
+prune() {                                   # $1 = find-name pattern, $2 = days, $3 = keep-min
+  local pattern="$1" days="$2" keep="$3" removed=0 total
+  total=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "$pattern" | wc -l)
+  while IFS= read -r f; do
+    [ "$total" -le "$keep" ] && break
+    rm -f "$f"
+    total=$((total - 1))
+    removed=$((removed + 1))
+    log "  removed: $f"
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name "$pattern" -mtime "+$days" | sort)
+  log "Pruned $removed bundle(s) matching $pattern (older than ${days}d, keeping >=${keep})"
+}
+
+log "Pruning old bundles"
+prune "4xbo-*-nomedia.tar.gz" "$RETENTION_DAYS" 3
+prune "4xbo-2*-[0-9][0-9][0-9][0-9].tar.gz" "$MEDIA_RETENTION_DAYS" "$MEDIA_KEEP_MIN"
 
 log "=== Backup OK: $BUNDLE ==="
 exit "$rc"

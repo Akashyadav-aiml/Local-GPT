@@ -6,7 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 4XBO Portal is an internal ops portal built around a **shared company WhatsApp inbox** (Baileys). Around the inbox it adds a support-CRM layer (claim/status/tags), RBAC, realtime presence, Web Push + native Android (FCM), an Issues board, a Forex-news broadcaster and a Meetings page (the separate `Meet Scheduler/` app, framed). Capacitor-Android and Tauri-desktop apps are thin shells around the live prod site. Backend: Node 20 / Express 4 / Socket.IO / Baileys 7 + PostgreSQL. Frontend: Next.js 14 (App Router) / React 18 / Tailwind.
 
-- **Run it:** `npm run install:all`, then `npm run dev`, which starts three processes: backend :4000, frontend :3000 and Meet Scheduler :3100. Use `npm run dev` locally rather than `start.bat`/PM2. Those launch the prod profile and hit the cookie redirect loop (see Gotchas).
+- **First: check which host you're on** (see *Host context*). On the live VPS the dev instructions are wrong.
+- **Run it (dev box only):** `npm run install:all`, then `npm run dev`, which starts three processes: backend :4000, frontend :3000 and Meet Scheduler :3100. Use `npm run dev` locally rather than `start.bat`/PM2. Those launch the prod profile and hit the cookie redirect loop (see Gotchas).
 - **Verify a change:**
   - Frontend: `npm --prefix frontend exec -- tsc -p frontend --noEmit`.
   - Backend: `node --check backend/path/to/file.js`. This checks syntax only; the backend has no test framework and no lint.
@@ -19,6 +20,36 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `docs/PROJECT_AND_RATE_LIMITING.md` lists every limiter in one table. `SECURITY_AUDIT.md` is the Phase 0 audit.
   - `Meet Scheduler/CLAUDE.md` covers the scheduler app.
   - `AGENTS.md` is a short pointer to this file, not a second source of truth.
+
+## Host context — dev box vs LIVE PRODUCTION
+
+This repo is checked out on **two very different kinds of machine**, and most of the commands below assume the first. Tell them apart with `uname -s` + `pm2 list` before running anything:
+
+| | Windows dev box | Linux VPS (`/root/4xbo-chat`, `srv*`) |
+|---|---|---|
+| What it is | scratch checkout | **the live deployment serving `chat.4xbo.com`** |
+| Runs via | `npm run dev` | PM2 — `whatsapp-backend` (cwd `backend/`) + `portal-frontend` (`next start`, cwd `frontend/`); `ecosystem.config.cjs` also defines `meet-scheduler` (needs Node ≥ 22.5) |
+| Editing files | harmless | **edits the running product**; a restart drops every agent's socket + the WhatsApp connection |
+
+**On the VPS, the working tree IS production state** — treat it as such:
+
+- **`npm run dev` is not safe here** (it would also try to start Meet Scheduler on :3100). :3000/:4000 are already bound by PM2; it will either fail or fight the live processes. To exercise a change, restart the real app (below).
+- **Never `git clean -fdx`, `git checkout .` over untracked dirs, or bulk-`rm` in `backend/`.** The persistent volumes are **repo-relative on this host** (`backend/.env` points `AUTH_DIR`/`MEDIA_DIR`/`UPLOAD_DIR`/`DLQ_DIR` at `/root/4xbo-chat/backend/{auth,media,uploads,dlq}`, *not* the `/srv/4xbo` layout `docs/deploy.md` describes). That's ~6 GB of live customer media and the **only** copy of the Baileys creds — wiping `backend/auth/` forces a fresh QR scan of the company phone. They're gitignored, so nothing warns you.
+- **Deploying a change** = rebuild if the frontend changed, then restart the one app you touched:
+  ```bash
+  npm --prefix frontend run build && pm2 restart portal-frontend   # frontend (next start serves .next — no build, no change)
+  pm2 restart whatsapp-backend                                     # backend (drops + auto-resumes the WA session)
+  pm2 logs whatsapp-backend --lines 100                            # verify boot_* phases, then wa_connected
+  ```
+  Restarting is user-visible. Confirm before doing it unless you were asked to deploy.
+- **`backend/.env` says `NODE_ENV=development`, but the running backend is `production`.** PM2's `ecosystem.config.cjs` injects `NODE_ENV=production` into the process env, and `import "dotenv/config"` (first line of `server.js`) never overrides a variable that is already set — so the `.env` line is dead, and every boot logs `boot_start {"env":"production"}`. Consequence: the prod gates (`validateBootEnv`, `validatePushBootEnv`, the `SKIP_DB` refusal, the demo-auth bypass guard) **are active on the live host**. Cookies are `SameSite=None; Secure` via the explicit `COOKIE_SAMESITE=None` + `COOKIE_SECURE=true` (the site is HTTPS). Running `node server.js` by hand from `backend/` *without* PM2 would pick up `development` from `.env` — check `boot_start` rather than assuming.
+- **A third PM2 app, `4x-backoffice`, shares this host** but lives in `/root/4XBO-WEBSITE` — unrelated project, don't touch it.
+- **Logs are rotated now** — `pm2-logrotate` is installed (`max_size 50M`, `retain 10`, `compress true`, daily). Before that, `logs/whatsapp-backend.out-0.log` had reached ~430 MB and `backend/logs/edit-debug.jsonl` ~46 MB; the latter is now opt-in and empty (see Gotchas). Still check `df -h /` before anything disk-heavy.
+- **Prod `.env` overrides that contradict the defaults documented below** — check the file, not this doc, before reasoning about timings: `LOG_LEVEL=debug` (so the log is a `wa_watchdog_tick` + news-tick firehose), `WA_WATCHDOG_STALE_MS=1800000` (30min, not the 10min default), `WA_RECONNECT_THROTTLED_MS=300000`, `PORT=4000`, and the `NODE_ENV`/cookie combination above.
+- **Backups**: nightly full snapshot at 02:00 UTC via `/etc/cron.d/4xbo-backup` → `/var/backups/4xbo`, log at `/var/log/4xbo-backup.log` **and** `/var/backups/4xbo/backup.log`. Nothing alerts when a run fails — check the log tail before assuming you have a restore point (2026-08-25: it had been failing silently for a day; see `docs/backup-restore.md` → *Incident*). `4xbo-…-preprune-keep.tar.gz` is pinned out of the retention sweep on purpose — it holds the only copy of the media purged on 2026-08-25.
+- **`backend/.env.bak-*` / `backend/auth-backup-*.tar.gz` are deliberate, hand-made rollback points** from the Neon/local-Postgres migrations — untracked, unswept, and (for the auth tarball) a spare copy of the Baileys creds. They look like junk in `git status`. Leave them alone.
+- **`backend/media/` holds only what the live DB references** (~100 MB / 176 files after the 2026-08-25 orphan purge). If it balloons again, the cause is usually large document attachments (`.zip`/`.apk`), and the safe cleanup is the **orphan diff** in `docs/backup-restore.md`, never a plain `find -mtime +N -delete` — an age cutoff deletes referenced files whose media is past WhatsApp's ~14d CDN TTL and therefore gone for good.
+- The **CRLF / PowerShell notes** further down are Windows-dev-box-only; on this host git prints no line-ending warnings and the shell is bash.
 
 ## Engineering Contract
 
@@ -200,11 +231,10 @@ Full details are in ARCHITECTURE.md §16.
   - Missing VAPID keys are fatal in prod. Missing Firebase creds only make FCM a no-op.
 - **Repo-relative fallbacks still exist.**
   - `health-detector.js` falls back to `process.cwd()/auth`. If `AUTH_DIR` is unset outside `backend/`, it reports `credsless_connected`, and `/api/whatsapp/repair` would then **wipe** the session.
-  - `media-cleanup.js` ignores `UPLOAD_DIR`.
   - Set the env dirs explicitly.
 - **`/api/whatsapp/repair` is destructive** (admin + CSRF). For `credsless_connected` / `logged_out_pending_repair` it calls `sessionManager.destroy()`, which wipes creds, chats, messages and contacts, and forces a fresh QR.
 - **The auto-backfill fires 12 s after *every* successful connect**, including reconnects and boot resume: `runManualSync` (7-day cutoff, 200/chat) over all anchored chats.
-- **`logs/edit-debug.jsonl` is an always-on Baileys event firehose.** It is written synchronously (`appendFileSync`) for every event to `<cwd>/logs/`, which is `backend/logs/` under both dev and PM2. It is unbounded; prune or rotate it.
+- **`logs/edit-debug.jsonl` is an opt-in Baileys event firehose** (`WA_EDIT_DEBUG=1`). It appends synchronously (`appendFileSync`) on the hot event path for every event, so enable it only while diagnosing edits, then turn it off.
 - **`releases/` holds tracked binaries:** `4XBO-Support-1.0.0-release.apk` and `4XBO-Support_1.0.0_x64-setup.exe`, committed in `c40449f`. Rebuild and replace them after a native-config change. Don't add more binaries casually.
 - **`/media/*` requires auth.** `<img src="/media/…">` works only through the cookie-forwarding rewrite; hot-links get 401.
 - **The upload cap is `UPLOAD_MAX_BYTES` (200 MiB), and the whole file is buffered in RAM per send.** There is no file-type allow-list: anything sends, and non-media goes as a document.
@@ -212,6 +242,9 @@ Full details are in ARCHITECTURE.md §16.
 - **Albums group consecutive captionless media by `fromMe` + day + a gap under 60 s, not by sender.** In groups, images from different participants can merge.
 - **`markOnlineOnConnect: true`.** It is required for contact typing presence (`wa:typing`), and it means the number shows as online to contacts.
 - **Demo bypass:** backend `DISABLE_AUTH=1` refuses to engage in production. The frontend `NEXT_PUBLIC_DISABLE_AUTH=1` is **not** NODE_ENV-gated; it only skips client redirects, and the backend still enforces auth.
+- **Never let a group speak as one of its own members** (group-as-author bug, fixed 2026-09-18, 4,104 rows cleaned). History rows can carry `sender = <the group's own @g.us jid>`. Four places must agree: `sessionManager.js` `senderIsChatItself` (groups only — in a DM `sender === chatId` is normal), `useMessages.ts` `mergeBatch` (`keepLocalAttribution` only for `fromMe` / `local-*`), and in `ChatPanel.tsx` both the render (`senderIsGroupItself`) and the quoted-name harvest (must not learn from `@g.us` senders).
+- **Older messages page from Postgres first** (`ChatPanel` `pageOlderFromDb` → `useMessages.loadOlder`). Only when the DB is exhausted may it call `POST /history`, which re-delivers over WhatsApp and is anti-ban-sensitive.
+- **`/apps` installers are served by nginx, not Next and not git**: `/var/www/4xbo-downloads/` at `/app-files/`, `auth_request`-gated, described by `manifest.json`. Publish with `scripts/publish-app-file.sh <windows|android> <file> [version]` — no rebuild/restart. An APK must be signed with the original keystore or it installs as a separate app.
 - **Capacitor:**
   - `android/local.properties` `sdk.dir` MUST use forward slashes, because Java `.properties` treats `\` as an escape. The file is gitignored and per-machine.
   - `google-services.json` (`frontend/android/app/`) is gitignored and applied only when present. Adding it requires `cap:sync` + an APK rebuild.

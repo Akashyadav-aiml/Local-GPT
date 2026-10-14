@@ -151,9 +151,20 @@ function mergeBatch(cur: Message[], serverRows: Message[]): Message[] {
       byId.set(s.id, s);
       continue;
     }
+    // The attribution-preservation below exists for OUTBOUND rows: an
+    // optimistic bubble knows its sender before the backend has finished
+    // stamping replied_by_user_id, and a refetch must not blank that out.
+    // It must NOT apply to inbound rows. getMessages deliberately resolves
+    // senderName to NULL when the stored sender is the chat's own jid (the
+    // broken group-history shape), while the socket path ships the raw
+    // stored value — the group's own subject. With a blanket `??`, that
+    // null reads as "no answer", the socket's group name wins, and the
+    // group renders as the author of its members' messages forever.
+    // Server is canonical for inbound; only outbound keeps the local value.
+    const keepLocalAttribution = !!local.fromMe || String(local.id).startsWith("local-");
     byId.set(s.id, {
       ...s,
-      senderName: s.senderName ?? local.senderName,
+      senderName: keepLocalAttribution ? (s.senderName ?? local.senderName) : s.senderName,
       senderRole: s.senderRole ?? local.senderRole,
       senderId: s.senderId ?? local.senderId,
     });
@@ -223,6 +234,45 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
       }
     }
   }, [sessionId, chatId]);
+
+  /**
+   * Page older rows straight out of Postgres, keyset-style (`?before=<ts>`).
+   *
+   * This is deliberately NOT the same thing as the "Load earlier" history
+   * fetch: that one calls POST /history, which asks WhatsApp to re-deliver
+   * messages over the wire — an anti-ban-sensitive operation (see the
+   * 2026-08-17 incident). For any message the DB already holds, going back
+   * to WhatsApp is both slower and riskier than a plain indexed query.
+   * So: read from Postgres first, and only fall back to the WhatsApp fetch
+   * once the DB genuinely has nothing older.
+   *
+   * Returns the number of NEW rows added, so the caller can distinguish
+   * "got a page" from "the DB is exhausted".
+   */
+  const loadOlder = useCallback(
+    async (limit = 200): Promise<number> => {
+      if (!sessionId || !chatId) return 0;
+      const myKey = `${sessionId}::${chatId}`;
+      const cur = messagesRef.current;
+      // Buffer is kept sorted by (ts, id), so [0] is the oldest row we hold.
+      const oldestTs = cur.length ? Number(cur[0]?.ts) || 0 : 0;
+      if (!oldestTs) return 0;
+      try {
+        const older = await getJSON<Message[]>(
+          `/api/wa/company/messages/${encodeURIComponent(chatId)}?before=${oldestTs}&limit=${limit}`
+        );
+        if (!mountedRef.current || keyRef.current !== myKey) return 0;
+        if (!Array.isArray(older) || older.length === 0) return 0;
+        const known = new Set(cur.map((x) => x.id));
+        const fresh = older.filter((x) => !known.has(x.id)).length;
+        if (fresh > 0) setMessages((c) => mergeBatch(c, older));
+        return fresh;
+      } catch {
+        return 0;
+      }
+    },
+    [sessionId, chatId]
+  );
 
   // Drop stale buffer immediately on key change.
   useEffect(() => {
@@ -478,6 +528,7 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
     loading,
     connection: rt?.state ?? "disconnected",
     refetch,
+    loadOlder,
     optimisticAdd,
     rollback,
     reconcileId,

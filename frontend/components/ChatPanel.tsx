@@ -177,6 +177,7 @@ export default function ChatPanel({
   const {
     messages,
     refetch,
+    loadOlder,
     optimisticAdd,
     rollback,
     reconcileId,
@@ -194,14 +195,44 @@ export default function ChatPanel({
   // resolved for the visible bubbles cover those cases.
   const senderNameByDigits = useMemo(() => {
     const m = new Map<string, string>();
+    // The chat's own jid is never a participant. Broken history rows carry
+    // sender = <group jid> + sender_name = <group subject>, so harvesting
+    // them unguarded would teach this map "120363… -> Global Admin Team" and
+    // re-introduce the group-as-author bug through the quoted-name path.
+    const selfDigits = String(chat.id).split("@")[0];
+    const learn = (jid: string | null | undefined, name: string | null | undefined) => {
+      if (!jid) return;
+      if (String(jid).endsWith("@g.us")) return;
+      const digits = String(jid).split("@")[0].split(":")[0];
+      const clean = (name || "").trim();
+      if (!digits || !clean || digits === selfDigits) return;
+      if (!m.has(digits)) m.set(digits, clean);
+    };
+    // Pass 1: message id -> its author's display name. A quote names its
+    // original by id, so this is the client-side twin of the backend's
+    // `qm.push_name` join — and it is the only bridge from a participant's
+    // LID alias (how quotes identify people) to the phone-number JID the
+    // original row was stored under (how bubbles identify them).
+    const nameById = new Map<string, string>();
     for (const msg of messages) {
-      if (!msg.sender || msg.fromMe) continue;
-      const digits = String(msg.sender).split("@")[0].split(":")[0];
-      const name = (msg.senderName || "").trim();
-      if (digits && name && !m.has(digits)) m.set(digits, name);
+      if (!msg.id || msg.fromMe) continue;
+      const n = (msg.senderName || msg.pushName || "").trim();
+      if (n && !String(msg.sender || "").endsWith("@g.us")) nameById.set(msg.id, n);
+    }
+    for (const msg of messages) {
+      // A resolved quote is often the ONLY place a LID-aliased participant's
+      // name is available: REST getMessages resolves quoted.senderName via the
+      // contacts/original-message chain, while the socket + history path ships
+      // the quote with no name at all. Harvesting both forms lets a
+      // socket-delivered quote borrow the name a REST-loaded sibling already
+      // resolved, instead of falling back to a raw "+<lid digits>" label.
+      const q = msg.quoted;
+      if (q) learn(q.sender, q.senderName || (q.id ? nameById.get(q.id) : null));
+      if (msg.fromMe) continue;
+      learn(msg.sender, msg.senderName);
     }
     return m;
-  }, [messages]);
+  }, [messages, chat.id]);
   const { lock, mine: lockMine, heldByOther, acquire: takeOverLock } =
     useChatLock(chat.id);
   // Reply state — `replyTo` is the message being replied to. Set via the
@@ -625,6 +656,11 @@ export default function ChatPanel({
   // delta — without this, prepending 50 messages would visually yank
   // the user away from the message they were reading.
   const prependScrollRef = useRef<{ height: number; top: number } | null>(null);
+  // Guards for the Postgres-backed older-message pager (pageOlderFromDb).
+  // `dbExhausted` latches per chat so a thread whose DB history is fully
+  // loaded stops re-querying on every scroll frame.
+  const autoFillingRef = useRef(false);
+  const dbExhaustedRef = useRef(false);
   // Synchronous mirror of `messages` so the deferred load-earlier
   // post-check can observe the latest length without waiting for React
   // to re-render the captured closure.
@@ -770,15 +806,61 @@ export default function ChatPanel({
     setLoadingHistory(false);
     setHasMoreHistory(true);
     prependScrollRef.current = null;
+    autoFillingRef.current = false;
+    dbExhaustedRef.current = false;
     // The pill is per-chat state: opening a new chat snaps to the bottom, so
     // a stale "5 new" from the previous conversation must not ride along.
     setShowJump(false);
     setUnseenCount(0);
     lastMsgIdRef.current = null;
   }, [chat.id]);
+  /**
+   * Pull the next page of older messages out of Postgres.
+   *
+   * The thread only ever held the most recent ~200 rows even when the DB had
+   * a month of history sitting right there, so reading further back meant
+   * pressing "Load earlier" — which asks WHATSAPP to re-send messages we
+   * already stored. That is the anti-ban-sensitive path (2026-08-17), and it
+   * is the wrong tool for rows Postgres can return from an index in
+   * milliseconds. Scrolling up now pages the DB instead; the WhatsApp fetch
+   * is reserved for history the DB genuinely does not have.
+   *
+   * Returns rows added, so callers can tell "paged" from "DB exhausted".
+   */
+  const pageOlderFromDb = useCallback(
+    async (limit = 200): Promise<number> => {
+      if (autoFillingRef.current || dbExhaustedRef.current) return 0;
+      if (messagesRef.current.length === 0) return 0;
+      autoFillingRef.current = true;
+      const el = scrollRef.current;
+      // Anchor the viewport BEFORE the prepend so the rows the user is
+      // reading stay put instead of jumping down by the new page's height.
+      if (el) {
+        prependScrollRef.current = { height: el.scrollHeight, top: el.scrollTop };
+      }
+      try {
+        const added = await loadOlder(limit);
+        if (added === 0) {
+          dbExhaustedRef.current = true;
+          prependScrollRef.current = null;
+        }
+        return added;
+      } finally {
+        autoFillingRef.current = false;
+      }
+    },
+    [loadOlder]
+  );
+
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    // Infinite scroll upward, WhatsApp-style: near the top, quietly pull the
+    // next DB page. Guarded by autoFillingRef so a handler firing every frame
+    // issues one request, not dozens.
+    if (el.scrollTop < 400 && !autoFillingRef.current && !dbExhaustedRef.current) {
+      void pageOlderFromDb();
+    }
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 200;
     wasNearBottomRef.current = near;
     // Same 200px threshold that governs auto-stick, so the pill appears at
@@ -788,7 +870,7 @@ export default function ChatPanel({
     // the common case for a scroll handler firing every frame.
     setShowJump(!near);
     if (near) setUnseenCount(0);
-  }, []);
+  }, [pageOlderFromDb]);
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -877,6 +959,12 @@ export default function ChatPanel({
     // Chat A's older messages appear in Chat B and never sees Chat A's
     // "Loading…" indicator stuck on Chat B's button.
     const requestedChatId = chat.id;
+    // Postgres first. Only when the DB has nothing older do we spend a
+    // WhatsApp history fetch — that call re-delivers messages over the wire
+    // and is rate-limited for anti-ban reasons, so it must never be used to
+    // fetch rows we already have on disk.
+    const fromDb = await pageOlderFromDb(200);
+    if (fromDb > 0 || chat.id !== requestedChatId) return;
     const el = scrollRef.current;
     if (el) {
       prependScrollRef.current = { height: el.scrollHeight, top: el.scrollTop };
@@ -2985,15 +3073,27 @@ function Bubble({
   // Incoming group bubbles get a "+<phone> ~<name>" header matching the
   // WhatsApp Web style. Outgoing bubbles never show a phone label —
   // portalSenderLabel still drives the operator badge below.
+  // Rows ingested through the history path stored the GROUP's own jid as
+  // `sender` and the group's subject as `sender_name` (the real participant
+  // was never persisted). REST getMessages sanitizes that away with its
+  // `jid <> chat_id` guards, but the socket/emit path has no such guard and
+  // ships the raw value — so the same message renders with no header after a
+  // refetch and with "Global Admin Team (…)" as the author when it arrives
+  // live. Never let a group speak as one of its own participants: drop the
+  // name, and senderDisplayLabel's internal-namespace branch then hides the
+  // header entirely rather than printing a meaningless 18-digit "+id".
+  const senderIsGroupItself = !!m.sender && m.sender.endsWith("@g.us");
   const senderLabel = !me && isGroup
-    ? senderDisplayLabel(m.sender, m.senderName, m.pushName)
+    ? senderIsGroupItself
+      ? senderDisplayLabel(m.sender, null, null)
+      : senderDisplayLabel(m.sender, m.senderName, m.pushName)
     : null;
   // A saved/renamed contact has a backing row in `contacts` whose custom_name,
   // saved name, verified_name, or notify is non-NULL — surfaced by the backend
   // as `senderIsSaved`. We trust the flag instead of comparing the resolved
   // name to pushName (Issue #4: that comparison renders "+phone ~Rahul" when
   // admin renames to a string matching the contact's pushName).
-  const resolvedSenderName = (m.senderName || "").trim();
+  const resolvedSenderName = senderIsGroupItself ? "" : (m.senderName || "").trim();
   const savedSender =
     !!senderLabel &&
     !senderLabel.system &&
@@ -3051,7 +3151,12 @@ function Bubble({
           </div>
         )}
         {m.quoted && (
-          <QuotedBlock quoted={m.quoted} me={me} onJump={onJumpToMessage} />
+          <QuotedBlock
+            quoted={m.quoted}
+            me={me}
+            onJump={onJumpToMessage}
+            senderNameByDigits={senderNameByDigits}
+          />
         )}
         {isTouch && touchActionsOpen && (
           <div
@@ -3531,11 +3636,14 @@ function QuotedBlock({
   quoted,
   me,
   onJump,
+  senderNameByDigits,
 }: {
   quoted: NonNullable<Message["quoted"]>;
   me: boolean;
   /** Scroll to the quoted original and flash it (WhatsApp tap-to-jump). */
   onJump?: (messageId: string) => void;
+  /** digits -> display name, harvested from the thread (see ChatPanel). */
+  senderNameByDigits?: Map<string, string>;
 }) {
   const previewText = renderMentionedText(quoted.preview, quoted.mentions);
   const typeMarker = quoted.type !== "text" ? `[${quoted.type}]` : "";
@@ -3544,6 +3652,23 @@ function QuotedBlock({
   // sender. Otherwise an orphan sender row renders on its own and looks
   // like a duplicate label stacked above the portal-sender badge.
   if (!body) return null;
+  // Quoted-author resolution, in WhatsApp's own precedence:
+  //   1. the name the server resolved (REST getMessages fills this in)
+  //   2. the same participant's name harvested elsewhere in the thread —
+  //      covers rows delivered over the socket / "Load earlier", where
+  //      _normalize emits the quote with no senderName at all
+  //   3. the existing label fallback ("+<digits>", never a raw JID)
+  // Without step 2 a LID-aliased participant renders as "+40476191260926"
+  // on socket-delivered rows and as "Iram Mushtaq" after a REST refetch —
+  // the same message, two different authors, depending on how it arrived.
+  const quotedDigits = quoted.sender
+    ? String(quoted.sender).split("@")[0].split(":")[0]
+    : "";
+  const quotedAuthor =
+    quoted.senderName?.trim() ||
+    (quotedDigits ? senderNameByDigits?.get(quotedDigits)?.trim() : "") ||
+    (quoted.sender ? senderSingleLine(quoted.sender, null, null) : "Message");
+
   // Tapping the quote jumps to the original, like WhatsApp. Rendered as a
   // <button> only when we actually have an id AND a jump handler, so the block
   // never advertises an affordance it cannot honour.
@@ -3570,11 +3695,7 @@ function QuotedBlock({
       )}
     >
       <div className="text-[11px] font-semibold opacity-80 truncate">
-        {quoted.senderName?.trim()
-          ? quoted.senderName.trim()
-          : quoted.sender
-            ? senderSingleLine(quoted.sender, null, null)
-            : "Message"}
+        {quotedAuthor}
       </div>
       <div className="text-wa-text-muted truncate">{body}</div>
     </Tag>

@@ -23,7 +23,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
-const UPLOADS_ROOT = path.resolve(REPO_ROOT, "uploads");
+// Honour UPLOAD_DIR — the same env var server.js validates at boot and multer
+// writes through. This used to hardcode <repo>/uploads, which on any deployment
+// that sets UPLOAD_DIR (i.e. all of them — the VPS points it at
+// backend/uploads) meant the sweep scanned an empty path, silently cleaned
+// nothing for its whole lifetime, and CREATED a stray <repo>/uploads tree as a
+// side effect. The realpath gate below is applied against whichever root wins,
+// so the traversal protection is unchanged.
+const UPLOADS_ROOT = process.env.UPLOAD_DIR
+  ? path.resolve(process.env.UPLOAD_DIR)
+  : path.resolve(REPO_ROOT, "uploads");
 const SUBDIRS = ["images", "videos", "audio", "documents"];
 const ALLOWED_EXT = new Set([
   ".jpg", ".jpeg", ".png", ".webp",

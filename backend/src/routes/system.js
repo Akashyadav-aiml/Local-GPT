@@ -11,6 +11,7 @@
 // process; no side effects. Safe to poll aggressively.
 
 import express from "express";
+import { statfs } from "node:fs/promises";
 
 import { requireAuth } from "../middleware/requireAuth.js";
 import { requireRole } from "../middleware/requireRole.js";
@@ -56,6 +57,75 @@ async function countMessagesToday() {
   }
 }
 
+/**
+ * PostgreSQL size / connection / uptime snapshot.
+ *
+ * Mattered little while the DB was managed (Neon watched its own capacity);
+ * since prod moved onto the local cluster (2026-09-18) nobody else is
+ * watching, so surface it where an admin already looks. One round trip,
+ * all catalog reads — cheap enough for the dashboard's 5s poll.
+ *
+ * `connections` vs `maxConnections` is the one worth eyeballing: the pool is
+ * sized by PG_POOL_MAX, and exhausting max_connections locks out the portal.
+ */
+async function postgresStats() {
+  if (!pool) return null;
+  try {
+    const { rows } = await pool.query(
+      `SELECT pg_database_size(current_database())::bigint        AS db_bytes,
+              (SELECT count(*) FROM pg_stat_activity
+                WHERE datname = current_database())::int          AS conns,
+              current_setting('max_connections')::int             AS max_conns,
+              EXTRACT(EPOCH FROM (now() - pg_postmaster_start_time()))::bigint AS uptime_s,
+              current_setting('server_version')                   AS version`
+    );
+    const r = rows?.[0];
+    if (!r) return null;
+    return {
+      sizeBytes: Number(r.db_bytes) || 0,
+      connections: Number(r.conns) || 0,
+      maxConnections: Number(r.max_conns) || 0,
+      uptimeSeconds: Number(r.uptime_s) || 0,
+      version: r.version || null,
+    };
+  } catch (e) {
+    logger.debug({ err: e?.message }, "system_pg_stats_failed");
+    return null;
+  }
+}
+
+/**
+ * Free space on the volume holding the persistent data. MEDIA_DIR is the
+ * right probe point: it is the biggest consumer (cached inbound media) and
+ * on every deployment it sits on whichever volume the operator mounted for
+ * durable state. Falls back to cwd when the env is unset.
+ *
+ * Disk exhaustion is a silent killer here — it takes out the DLQ and outbox
+ * appends (the only durability story for a down-window) before anything else
+ * visibly breaks.
+ */
+async function diskStats() {
+  const path = process.env.MEDIA_DIR || process.cwd();
+  try {
+    const st = await statfs(path);
+    const blockSize = Number(st.bsize) || 0;
+    const totalBytes = Number(st.blocks) * blockSize;
+    const freeBytes = Number(st.bavail) * blockSize;
+    if (!totalBytes) return null;
+    const usedBytes = totalBytes - freeBytes;
+    return {
+      path,
+      totalBytes,
+      freeBytes,
+      usedBytes,
+      usedPct: Math.round((usedBytes / totalBytes) * 1000) / 10,
+    };
+  } catch (e) {
+    logger.debug({ err: e?.message, path }, "system_disk_stats_failed");
+    return null;
+  }
+}
+
 function socketSnapshot(io) {
   if (!io) {
     return { clientsCount: 0, rooms: 0, transports: null };
@@ -85,6 +155,7 @@ router.get(
     const db = await pingDb();
     const sock = socketSnapshot(req.app.get("io"));
     const messagesToday = await countMessagesToday();
+    const [postgres, disk] = await Promise.all([postgresStats(), diskStats()]);
     // Per-session drift detector — surfaces the credsless / logged-out /
     // stale-event-loop states the admin banner cares about. Inexpensive
     // (one fs.existsSync per session + one DB read), safe under a 5s poll.
@@ -111,6 +182,10 @@ router.get(
       messagesToday,
       sessionHealth,
       drifted: drifted.length,
+      // null when the probe fails — the dashboard renders these cards only
+      // when present, so a failing probe degrades instead of breaking.
+      postgres,
+      disk,
     });
   })
 );

@@ -41,12 +41,20 @@ import { recordConnectionEvent } from "./events.js";
 
 const router = express.Router();
 
-// 1 burst, refill 1 token every 120s = roughly one maintenance op per
-// user per 2 minutes. Spam-safe but still responsive to a genuine
-// "let me retry" click.
+// 1 burst, refill 1 token every WA_MAINT_COOLDOWN_S (default 900s = 15min).
+//
+// Raised from 120s on 2026-08-17 after a resync caused a multi-hour outage.
+// One click fans out fetchMessageHistory across every chat AND (with
+// refreshAvatars/forceAvatarCheck) re-probes every profile picture — a single
+// press replayed ~2,800 messages and fired 285 media requests at
+// mmg.whatsapp.net in two minutes, after which WhatsApp refused the account's
+// handshake (405) for 134 minutes. The cost of one press is measured in
+// hundreds of upstream requests, so the cooldown must be measured in minutes,
+// not seconds. This is an anti-ban control, not spam protection.
+const MAINT_COOLDOWN_S = Number(process.env.WA_MAINT_COOLDOWN_S) || 900;
 const maintLimiter = rateLimit({
   capacity: 1,
-  refillPerSec: 1 / 120,
+  refillPerSec: 1 / MAINT_COOLDOWN_S,
   scope: "wa-maint",
 });
 
@@ -75,6 +83,11 @@ function emitHistoryUpdated(req, sessionId, extras = {}) {
 router.post(
   "/resync",
   requireAuth(),
+  // Admin-only since 2026-08-17. Was any-authed-user "so any employee can
+  // repair their own view", but the blast radius is account-wide: a single
+  // click can get the whole company inbox rate-limited off WhatsApp for hours.
+  // That is not a self-service action.
+  requireRole("admin"),
   maintLimiter,
   requireCsrf(),
   loadCompanySession,
@@ -158,6 +171,9 @@ router.post(
 router.post(
   "/recover",
   requireAuth(),
+  // Admin-only — see /resync above. `recover` is the WIDER sweep (~7 days,
+  // more chats), so it is strictly the more expensive of the two.
+  requireRole("admin"),
   maintLimiter,
   requireCsrf(),
   loadCompanySession,

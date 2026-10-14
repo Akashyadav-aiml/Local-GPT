@@ -4,19 +4,30 @@ import fs from "fs";
 import fsp from "fs/promises";
 import { fileURLToPath } from "url";
 
-// DEBUG (temporary): capture every messages.upsert + messages.update that
-// could contain edit data. File is append-only JSONL so a tail -f reveals
-// the live envelope shape. Remove once edit handling is verified stable.
+// DEBUG (opt-in): capture every messages.upsert + messages.update that could
+// contain edit data. File is append-only JSONL so a tail -f reveals the live
+// envelope shape.
+//
+// OFF BY DEFAULT — set WA_EDIT_DEBUG=1 to enable while diagnosing edits.
+// This was originally written as always-on "temporary" scaffolding and ran in
+// production for months: it appends one line per non-suppressed Baileys event,
+// which (a) grew logs/edit-debug.jsonl unbounded with all inbound traffic
+// (46 MB by 2026-08-17) and (b) does a SYNCHRONOUS appendFileSync on the hot
+// event path, blocking the event loop on every message. Keep it opt-in.
+const EDIT_DEBUG_ENABLED = process.env.WA_EDIT_DEBUG === "1";
 const EDIT_DEBUG_DIR = path.resolve(process.cwd(), "logs");
 const EDIT_DEBUG_FILE = path.join(EDIT_DEBUG_DIR, "edit-debug.jsonl");
-try { fs.mkdirSync(EDIT_DEBUG_DIR, { recursive: true }); } catch {}
-try {
-  fs.appendFileSync(
-    EDIT_DEBUG_FILE,
-    JSON.stringify({ ts: Date.now(), event: "boot-v2", cwd: process.cwd() }) + "\n"
-  );
-} catch {}
+if (EDIT_DEBUG_ENABLED) {
+  try { fs.mkdirSync(EDIT_DEBUG_DIR, { recursive: true }); } catch {}
+  try {
+    fs.appendFileSync(
+      EDIT_DEBUG_FILE,
+      JSON.stringify({ ts: Date.now(), event: "boot-v2", cwd: process.cwd() }) + "\n"
+    );
+  } catch {}
+}
 function editDebug(record) {
+  if (!EDIT_DEBUG_ENABLED) return;
   try {
     fs.appendFileSync(EDIT_DEBUG_FILE, JSON.stringify(record) + "\n");
   } catch {}
@@ -350,6 +361,10 @@ const logger = pino({ level: "silent" });
 // a fleet of sessions doesn't reconnect in lockstep after a network blip.
 const RECONNECT_MIN_MS = 2_000;
 const RECONNECT_MAX_MS = 60_000;
+// Cool-off when WhatsApp rejects the handshake outright (405/403) rather than
+// the connection being lost. See _scheduleReconnect.
+const RECONNECT_THROTTLED_MS =
+  Number(process.env.WA_RECONNECT_THROTTLED_MS) || 5 * 60_000;
 
 // Watchdog: Baileys can silently stall (TCP half-open, broken WS) without
 // firing `connection.update`. If no event lands for STALE_MS while we still
@@ -1749,24 +1764,36 @@ class WhatsAppSession {
         await purgeSessionData(this.id).catch(() => {});
         this.emit("reset", { sessionId: this.id });
       }
-      if (!this.stopped) this._scheduleReconnect();
+      if (!this.stopped) this._scheduleReconnect(code);
     }
   }
 
-  _scheduleReconnect() {
+  _scheduleReconnect(code = null) {
     if (this.reconnectTimer || this.stopped) return;
     const attempt = ++this.reconnectAttempts;
     // Cumulative counter (never resets on success) for /api/system/health.
     // `reconnectAttempts` is the backoff cursor that resets on connect.
     this.reconnectCount++;
     // Exponential backoff: 2s, 4s, 8s, … capped at RECONNECT_MAX_MS.
-    const base = Math.min(
+    let base = Math.min(
       RECONNECT_MAX_MS,
       RECONNECT_MIN_MS * 2 ** Math.min(attempt - 1, 6)
     );
+    // Throttle codes get a much longer cool-off. 405/403 are WhatsApp
+    // REFUSING THE HANDSHAKE (the close carries durationMs:null — the socket
+    // never opened), which means the account/IP is being rate-limited rather
+    // than the network having dropped. Retrying every 60s is itself the
+    // abusive pattern that sustains the block: on 2026-08-17 that produced 24
+    // rejected attempts across 71 straight minutes. Back off to
+    // RECONNECT_THROTTLED_MS instead so the cool-off can actually elapse.
+    const throttled = code === 405 || code === 403;
+    if (throttled && attempt > 1) base = Math.max(base, RECONNECT_THROTTLED_MS);
     const jitter = crypto.randomInt(0, 1000);
     const delay = base + jitter;
-    this.log.info({ attempt, delayMs: delay }, "wa_reconnect_scheduled");
+    this.log.info(
+      { attempt, delayMs: delay, code, throttled },
+      "wa_reconnect_scheduled"
+    );
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.stopped) return;
@@ -2940,7 +2967,18 @@ class WhatsAppSession {
 
       // Eager media download. Fire-and-forget; the helper has its own
       // per-session concurrency gate + in-flight dedupe.
+      //
+      // LIVE ROWS ONLY. History-sourced rows (`messaging-history.set`, i.e. a
+      // manual resync/recover or a post-pair backfill) are deliberately
+      // excluded: their media URLs are almost always past WhatsApp's ~14-day
+      // TTL, so the fetch is doomed anyway, and a resync replays thousands of
+      // rows at once. On 2026-08-17 one resync fired 285 doomed requests at
+      // mmg.whatsapp.net in ~2min and the account was met with handshake
+      // rejections (`wa_connection_close code:405`) for the next 71 minutes.
+      // Media for a history row is still fetched lazily, on demand, by the
+      // REST media routes — which is the right time to spend the request.
       if (
+        source !== "history" &&
         !norm.fromMe &&
         !norm.mediaDownloaded &&
         EAGER_MEDIA_TYPES.has(norm.type)
@@ -3301,8 +3339,24 @@ class WhatsAppSession {
     // `contactNames` is the saved-name map, so it now ranks BELOW pushName.
     // Keep these two in lockstep: if they diverge, a live bubble paints a
     // different name than the REST refetch of the same row.
-    const senderName =
-      this._customNames.get(sender) || pushName || this.contactNames.get(sender) || null;
+    // The read path's COALESCE guards every contacts lookup with
+    // `jid <> chat_id`. That guard matters: when a group-history row arrives
+    // with no participant in the payload, `sender` falls back to the GROUP's
+    // own jid, and `contactNames.get(sender)` then resolves the group's
+    // SUBJECT — so the group "speaks" as one of its own members. REST returns
+    // NULL for that shape; this path had no such guard, so it both emitted
+    // and PERSISTED the group name as the author (4,104 rows by 2026-09-18).
+    // Any real pushName is still kept in its own `push_name` column, so
+    // nulling here loses no information.
+    // Scoped to GROUPS deliberately: in a 1-on-1 chat there is no participant
+    // field, so `sender` is legitimately equal to `chatId` for every inbound
+    // DM. An unscoped check would blank the sender name on all direct
+    // messages. Only a group can have a participant that is the chat itself,
+    // and only there is the value wrong.
+    const senderIsChatItself = chatId.endsWith("@g.us") && sender === chatId;
+    const senderName = senderIsChatItself
+      ? null
+      : this._customNames.get(sender) || pushName || this.contactNames.get(sender) || null;
     // Mirror the REST read's `sender_is_saved` on the LIVE path: true when the
     // sender has a real saved identity (admin custom OR address-book/verified/
     // notify name), NOT merely a Baileys push_name. The frontend gates the
@@ -3310,7 +3364,7 @@ class WhatsAppSession {
     // so without it a live message from a renamed member showed the number
     // until refresh. _customNames = admin renames, savedNames = saved/verified/
     // notify — exactly the columns the REST expression checks.
-    const senderIsSaved = !!(
+    const senderIsSaved = !senderIsChatItself && !!(
       this._customNames.get(sender) || this.savedNames.get(sender)
     );
 
