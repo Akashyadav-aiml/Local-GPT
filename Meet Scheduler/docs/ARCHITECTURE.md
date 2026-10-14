@@ -104,7 +104,7 @@ See `src/db.js` for the exact schema.
 
 ## Deployment notes
 
-- Needs Node 22.5 or newer. Ships with the portal: its PM2 file (`../ecosystem.config.cjs`, app `meet-scheduler`) runs it next to the portal, which serves it over HTTPS at `/meet`. Set `MEET_PUBLIC_BASE_URL` to the portal's public address followed by `/meet`, and `NODE_ENV=production` (caches pages). The app listens on `127.0.0.1` unless `LISTEN_HOST` says otherwise.
+- Needs Node 22.13 or newer (`node:sqlite` without a flag). Ships with the portal: its PM2 file (`../ecosystem.config.cjs`, app `meet-scheduler`) runs it next to the portal, which serves it over HTTPS at `/meet`. Set `MEET_PUBLIC_BASE_URL` to the portal's public address followed by `/meet`, and `NODE_ENV=production` (caches pages). The app listens on `127.0.0.1` unless `LISTEN_HOST` says otherwise.
 - Keep the process running so reminders go out on time.
 - Back up `data/scheduler.db` (and its `-wal` file) regularly.
 - Single process only: the in-memory rate limiter and the transaction design assume one instance.

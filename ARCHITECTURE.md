@@ -73,7 +73,7 @@ The defining architectural goal is **24×7 durability**: the WhatsApp connection
 | **Process mgr** | PM2 (single-instance fork, graceful SIGTERM) — `ecosystem.config.cjs` |
 | **Voice notes** | `ffmpeg-static` (WebM/Opus → Ogg/Opus PTT remux) |
 | **Native shells** | Capacitor (Android), Tauri v2 (Windows) |
-| **Meetings sidecar** | `Meet Scheduler/`: Node ≥ 22.5 (`node:sqlite`), Express 5, Google Calendar/Gmail APIs |
+| **Meetings sidecar** | `Meet Scheduler/`: Node ≥ 22.13 (`node:sqlite` without a flag), Express 5, Google Calendar/Gmail APIs |
 
 Frontend libraries already vendored (prefer before adding new): `sonner` (toasts), `lucide-react` (icons), `framer-motion`, `recharts`, `clsx`, `emoji-mart` + `@emoji-mart/data` + `@emoji-mart/react`.
 
@@ -173,7 +173,7 @@ Frontend libraries already vendored (prefer before adding new): `sonner` (toasts
 │   └── android/                 # Android project (gradle)
 │
 ├── desktop/                     # Tauri v2 Windows shell (own package.json, not an npm workspace) — §13.2
-├── Meet Scheduler/              # separate Google Meet booking app (Node ≥ 22.5, Express 5, SQLite in data/), own CLAUDE.md + tests — §16
+├── Meet Scheduler/              # separate Google Meet booking app (Node ≥ 22.13, Express 5, SQLite in data/), own CLAUDE.md + tests — §16
 ├── News Bot Md Files/           # Forex News spec (the four UPPERCASE files)
 ├── design-system/whatsapp-operations-portal/MASTER.md   # design-token source of truth
 ├── docs/                        # PROJECT_OVERVIEW, deploy, runbook, backup-restore, notification-testing, PROJECT_AND_RATE_LIMITING
@@ -885,13 +885,13 @@ Four surfaces that landed together (`ea8e328` + `fbca29a`); all are UI/route add
 
 `Meet Scheduler/` is a **separate sub-project**: a Google Meet booking app with public booking links, an `/admin` team panel, Google Calendar events with Meet links, Gmail confirmations and day-of reminders.
 
-- **Stack:** Node ≥ 22.5 (`node:sqlite`) and Express 5. SQLite lives at `Meet Scheduler/data/scheduler.db`.
-- **Repo status:** untracked so far. Its own `Meet Scheduler/.gitignore` covers `data/`, `.env`, `node_modules/` and `shots/`.
+- **Stack:** Node ≥ 22.13 (`node:sqlite` without a flag) and Express 5. SQLite lives at `Meet Scheduler/data/scheduler.db`.
+- **Repo status:** tracked in this repo since `268eab5` (merged to `feat/main` by PR #3). Its own `Meet Scheduler/.gitignore` keeps out `node_modules/`, `.env` and `data/*.db*`.
 - **Guide and tests:** its own guide is `Meet Scheduler/CLAUDE.md`, and its own tests run with `npm --prefix "Meet Scheduler" test` (node:test). It is **not** an npm workspace.
 - **Process:**
   - Runs on `:3100`. Root `npm run dev:meet` starts it alone, and it is part of `npm run dev` / `npm start` (concurrently names `backend,frontend,meet`). Root `install:all` installs it.
   - PM2 app `meet-scheduler`: cwd `./Meet Scheduler`, script `src/server.js`, flag `--disable-warning=ExperimentalWarning`.
-  - The VPS needs Node ≥ 22.5 for it, while the portal's engines are `>=20 <25`.
+  - The VPS needs Node ≥ 22.13 for it (22.5–22.12 would need `--experimental-sqlite`, which PM2 does not pass), while the portal's engines are `>=20 <25`. Production runbook: `docs/deploy-meetings-release.md`.
 - **Portal wiring (the CRM backend code is unchanged):**
   - `frontend/next.config.js` rewrites `/meet` and `/meet/:path*` to `MEET_URL`. The default is `http://127.0.0.1:3100`; an empty value disables it. The rewrite is added even when `BACKEND_URL` is unset. `MEET_URL` is documented in `frontend/.env.example`.
   - A later header rule gives `/meet/:path*` `X-Frame-Options: SAMEORIGIN`. The global rule is `DENY`.

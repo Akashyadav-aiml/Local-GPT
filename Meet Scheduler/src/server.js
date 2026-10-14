@@ -515,6 +515,30 @@ function createApp(db) {
     res.json(adminBookingView(out, dbm.getSettings(db, req.admin.userId)));
   });
 
+  // Instant meeting: a Google Meet that starts now on the signed-in user's own calendar, for the host to
+  // join and share by hand. Not a booking: no client, no emails, nothing in Bookings; the event's busy
+  // hour keeps that user's booking links off it (freeBusy). Never a fake link (invariant 3): simulation
+  // mode refuses, and an event Google gave no link for is deleted rather than left behind.
+  const INSTANT_MIN = 60;
+  app.post('/api/admin/instant-meeting', async (req, res) => {
+    const uid = req.admin.userId;
+    if (!google.connected(uid)) throw new BookingError(409, 'simulation', 'Simulation mode: connect a Google account to start an instant meeting.');
+    const startUtc = Date.now(), endUtc = startUtc + INSTANT_MIN * MIN;
+    let ev;
+    try {
+      ev = await google.createMeetEvent(uid, { title: 'Instant meeting', description: 'Started from 4XBO Meetings.', startUtc, endUtc });
+    } catch (e) {
+      console.error('[google] instant meeting failed', e.message);
+      throw new BookingError(502, 'calendar_failed', 'We could not create the Google Meet. Try again.');
+    }
+    const meetLink = ev.meetLink || await google.fetchMeetLink(uid, ev.eventId).catch(() => null);
+    if (!meetLink) {
+      google.cancelEvent(uid, ev.eventId).catch(e => console.error('[google] cleanup of instant meeting failed', e.message));
+      throw new BookingError(502, 'meet_pending', 'Google did not give a Meet link in time. Try again.');
+    }
+    res.status(201).json({ meetLink, start: new Date(startUtc).toISOString(), end: new Date(endUtc).toISOString(), durationMin: INSTANT_MIN });
+  });
+
   app.get('/api/admin/emails', (req, res) => {
     res.json(db.prepare(`SELECT n.id, n.kind, n.to_email, n.send_at, n.status, n.attempts, n.last_error, n.subject, n.sent_at, n.simulated, n.booking_id
                          FROM notifications n WHERE n.user_id = ? ORDER BY CASE n.status WHEN 'pending' THEN 0 ELSE 1 END, COALESCE(n.sent_at, n.send_at) DESC LIMIT 150`).all(req.admin.userId)

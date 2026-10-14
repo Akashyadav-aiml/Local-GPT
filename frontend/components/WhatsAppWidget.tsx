@@ -198,7 +198,7 @@ export default function WhatsAppWidget() {
   }, [isAdmin, company.connected, company.paired, company.qr, connect]);
 
   const sessionId = company.sessionId || "company";
-  // `paired` means the account has been linked and its Baileys creds exist;
+  // `paired` means a company session row exists (its creds may be gone);
   // `connected` is the CURRENT socket state, which drops on every WhatsApp
   // reconnect, backend restart or brief network blip.
   //
@@ -377,10 +377,14 @@ export default function WhatsAppWidget() {
   // dropdown (admin-only). InboxHeader no longer needs an onDisconnect
   // handler.
 
-  // Pairing view = "this account has never been linked", NOT "the socket is
-  // momentarily down". Keyed on `paired` so a transient disconnect can never
-  // surface the QR / "not connected" splash.
-  const pairing = !company.paired;
+  // Pairing view = "this account needs linking", NOT "the socket is
+  // momentarily down". A transient disconnect never shows it: a session with
+  // creds reconnects without a QR. But the backend reports `paired: true` for
+  // any session row, so a session whose creds were wiped (phone logged the
+  // device out, repair, disconnect) would otherwise sit on an empty
+  // "Disconnected" inbox while its QRs rotate unseen. Baileys only emits a QR
+  // when there are no creds, so a pending QR on a down socket means "scan me".
+  const pairing = !company.paired || (!company.connected && company.hasQR);
 
   return (
     <div className="h-full w-full flex bg-wa-panel text-wa-text">

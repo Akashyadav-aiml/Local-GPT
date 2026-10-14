@@ -4,7 +4,7 @@ Booking links for Google Meet calls with 4XBO. It runs inside 4XBO Portal (the r
 
 ## Run it
 
-Install Node.js 22.5 or newer (check with `node -v`), then:
+Install Node.js 22.13 or newer (check with `node -v`), then:
 
 - At the portal root: `npm run dev` starts the portal and this app together, or `npm run dev:meet` starts this app alone.
 - Here: `npm install`, then `npm start` (`npm run dev` restarts on file changes). `npm test` runs the backend tests.

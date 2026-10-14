@@ -19,7 +19,7 @@ Stack: Node 20 / Express 4 / Socket.IO / Baileys 7 + PostgreSQL on the backend; 
 - `News Bot Md Files/` (the four UPPERCASE files): the News module spec.
 
 ## Package Manager
-Use **npm**. The portal runs on Node `>=20 <25`; Meet Scheduler needs Node ≥ 22.5. The monorepo is driven via `npm --prefix`. `desktop/` and `Meet Scheduler/` are separate packages, not workspaces.
+Use **npm**. The portal runs on Node `>=20 <25`; Meet Scheduler needs Node ≥ 22.13 (`node:sqlite` without a flag). The monorepo is driven via `npm --prefix`. `desktop/` and `Meet Scheduler/` are separate packages, not workspaces.
 ```bash
 npm run install:all   # root + backend + frontend + "Meet Scheduler"
 npm run dev           # concurrently: backend :4000 (node --watch) + frontend :3000 + Meet Scheduler :3100

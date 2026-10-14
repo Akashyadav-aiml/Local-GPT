@@ -112,7 +112,7 @@ module.exports = {
       // framed by /meetings. Settings come from the MEET_ keys in
       // backend/.env (MEET_PUBLIC_BASE_URL=<portal origin>/meet,
       // MEET_CRM_API_URL=<backend>, MEET_GOOGLE_*); see backend/.env.example.
-      // Needs Node >= 22.5 (node:sqlite). One instance only:
+      // Needs Node >= 22.13 (node:sqlite without a flag). One instance only:
       // its rate limits and booking transaction assume a single process.
       name: "meet-scheduler",
       cwd: "./Meet Scheduler",

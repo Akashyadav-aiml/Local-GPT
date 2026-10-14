@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 4XBO Portal is an internal ops portal built around a **shared company WhatsApp inbox** (Baileys). Around the inbox it adds a support-CRM layer (claim/status/tags), RBAC, realtime presence, Web Push + native Android (FCM), an Issues board, a Forex-news broadcaster and a Meetings page (the separate `Meet Scheduler/` app, framed). Capacitor-Android and Tauri-desktop apps are thin shells around the live prod site. Backend: Node 20 / Express 4 / Socket.IO / Baileys 7 + PostgreSQL. Frontend: Next.js 14 (App Router) / React 18 / Tailwind.
 
 - **First: check which host you're on** (see *Host context*). On the live VPS the dev instructions are wrong.
-- **Run it (dev box only):** `npm run install:all`, then `npm run dev`, which starts three processes: backend :4000, frontend :3000 and Meet Scheduler :3100. Use `npm run dev` locally rather than `start.bat`/PM2. Those launch the prod profile and hit the cookie redirect loop (see Gotchas).
+- **Run it (dev box only):** `npm run install:all`, then `npm run dev`, which starts three processes: backend :4000, frontend :3000 and Meet Scheduler :3100. Use `npm run dev` locally rather than `start.bat`/PM2. With PM2 installed they launch the prod profile and hit the cookie redirect loop (see Gotchas); start.bat's no-PM2 fallback runs dev but skips Meet Scheduler.
 - **Verify a change:**
   - Frontend: `npm --prefix frontend exec -- tsc -p frontend --noEmit`.
   - Backend: `node --check backend/path/to/file.js`. This checks syntax only; the backend has no test framework and no lint.
@@ -19,7 +19,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Product and runbook docs: `project.md` (product), `FCM_PUSH.md`, `ANDROID_CAPACITOR.md`, `desktop/README.md`, `docs/{deploy,backup-restore,runbook,notification-testing}.md`.
   - `docs/PROJECT_AND_RATE_LIMITING.md` lists every limiter in one table. `SECURITY_AUDIT.md` is the Phase 0 audit.
   - `Meet Scheduler/CLAUDE.md` covers the scheduler app.
-  - `AGENTS.md` is a short pointer to this file, not a second source of truth.
+  - `AGENTS.md` is a condensed summary of this file; this file wins on conflict. Its commit-attribution rule (AI commits carry `Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>`) applies here too.
 
 ## Host context — dev box vs LIVE PRODUCTION
 
@@ -28,7 +28,7 @@ This repo is checked out on **two very different kinds of machine**, and most of
 | | Windows dev box | Linux VPS (`/root/4xbo-chat`, `srv*`) |
 |---|---|---|
 | What it is | scratch checkout | **the live deployment serving `chat.4xbo.com`** |
-| Runs via | `npm run dev` | PM2 — `whatsapp-backend` (cwd `backend/`) + `portal-frontend` (`next start`, cwd `frontend/`); `ecosystem.config.cjs` also defines `meet-scheduler` (needs Node ≥ 22.5) |
+| Runs via | `npm run dev` | PM2 — `whatsapp-backend` (cwd `backend/`) + `portal-frontend` (`next start`, cwd `frontend/`); `ecosystem.config.cjs` also defines `meet-scheduler` (needs Node ≥ 22.13) |
 | Editing files | harmless | **edits the running product**; a restart drops every agent's socket + the WhatsApp connection |
 
 **On the VPS, the working tree IS production state** — treat it as such:
@@ -80,8 +80,8 @@ npm run install:all      # root + backend + frontend + "Meet Scheduler"
 npm run dev              # concurrently (backend,frontend,meet): backend :4000 (node --watch), frontend :3000 (next dev), Meet Scheduler :3100
 npm start                # same concurrently runner as dev (NOT a prod start)
 npm run dev:backend | dev:frontend | dev:meet   # one process only
-start.bat                # Windows launcher: seeds .env, creates/starts Docker Postgres `wa-postgres`, PM2 (or fallback `npm run dev` windows), opens browser; subcommands restart | logs [be|fe] | status
-stop.bat                 # stops PM2 apps, taskkill /F on :3000/:4000, stops the `wa-postgres` container; flags --keep-db | --nuke (pm2 delete)
+start.bat                # Windows launcher: seeds backend/.env + frontend/.env.local, creates/starts Docker Postgres `wa-postgres`, `pm2 start ecosystem.config.cjs` (all 3 apps on cold start; restart/logs/status/readiness wait handle only whatsapp-backend + portal-frontend), or without PM2 opens `npm run dev` windows for backend + frontend only; opens browser; subcommands restart | logs [be|fe] | status
+stop.bat                 # stops PM2 whatsapp-backend + portal-frontend only (meet-scheduler and :3100 keep running: `pm2 stop meet-scheduler`), taskkill /F on :3000/:4000, stops `wa-postgres`; flags --keep-db | --nuke (pm2 delete)
 pm2 start ecosystem.config.cjs   # prod: apps whatsapp-backend, portal-frontend (next start, needs a prior build), meet-scheduler; fork, instances 1
 npm --prefix frontend run build | start | dev   # next build / next start -p 3000 / next dev -p 3000
 npm --prefix frontend exec -- tsc -p frontend --noEmit   # frontend typecheck. Use this instead of `next lint`, which prompts or hangs
@@ -89,9 +89,9 @@ npm --prefix backend run dev     # node --watch-path=server.js --watch-path=db.j
 npm --prefix "Meet Scheduler" test   # node:test suite for the scheduler (not an npm workspace)
 npm --prefix frontend run cap:sync | cap:open | cap:icons | android:apk:debug | android:apk:release   # Capacitor Android; see ANDROID_CAPACITOR.md
 npm --prefix desktop run dev | build | icon   # Tauri desktop (own package.json; npm install inside desktop/ first)
-npm run media:cleanup            # sweeps <repo-root>/uploads/{images,videos,audio,documents} by age (UPLOADS_TTL_DAYS). Ignores UPLOAD_DIR
+npm run media:cleanup            # sweeps $UPLOAD_DIR (fallback <repo-root>/uploads)/{images,videos,audio,documents} by age (UPLOADS_TTL_DAYS)
 node --env-file=.env scripts/media-sweep.js [--dry]   # from backend/: manual run of the weekend large-media sweep
-ENV_FILE=/srv/4xbo/backend/.env scripts/backup.sh    # DB + AUTH_DIR + MEDIA_DIR + DLQ_DIR snapshot
+ENV_FILE=/srv/4xbo/backend/.env scripts/backup.sh    # DB + AUTH_DIR + DLQ_DIR + git bundle, + MEDIA_DIR unless BACKUP_INCLUDE_MEDIA=0. NOT `Meet Scheduler/data/` (back it up separately; useless without MEET_TOKEN_KEY)
 psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE='C' LC_CTYPE='C';"   # dev DB (UTF8 required)
 ```
 
@@ -105,7 +105,7 @@ psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 
 - **Processes** (§3, §18):
   - Backend `backend/server.js` (:4000) holds Express, Socket.IO, Baileys and the background jobs.
   - Frontend Next.js (:3000) proxies `/api`, `/media` and `/socket.io` to `BACKEND_URL` so cookies stay first-party. It also proxies `/meet/*` to `MEET_URL`.
-  - Meet Scheduler (:3100) is a separate Node ≥ 22.5 app with its own SQLite DB.
+  - Meet Scheduler (:3100) is a separate Node ≥ 22.13 app with its own SQLite DB.
   - Everything runs as PM2 fork, instances 1. Never use cluster mode: Baileys holds one socket per session.
 - **Persistent dirs** (§5):
   - server.js validates `AUTH_DIR` (Baileys creds; losing it forces a QR re-scan), `MEDIA_DIR` (media + avatars) and `UPLOAD_DIR` (multer temp + `outbox/` media buffers) as writable before listen.
@@ -113,7 +113,7 @@ psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 
   - Employee avatars go to `HR_AVATAR_DIR` (default `backend/uploads/avatars`).
   - Set all five explicitly on the VPS.
 - **Boot** (§5): Phase 1 auth+HR → Phase 2 schemas (order is load-bearing) → Phase 3 listen on `HOST=::` → Phase 4 auto-resume paired sessions plus background jobs.
-  - Phase 4 jobs: DLQ, outbox, media sweep, presence/activity prune, lock sweep, SLA, name repair, group LID backfill and news.
+  - Phase 4 jobs: DLQ, outbox, media sweep, presence/activity prune, lock sweep, SLA, name repair, group LID backfill, per-session unsupported-message purge, news scrape and the news session-broadcast tick.
   - Only Phases 1–2 are fatal. Phase 4 errors are logged and boot continues.
   - Without Phase 4 the phone shows "linked" but inbound is silently dropped.
 - **Persistence** (§6.3):
@@ -128,9 +128,9 @@ psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 
 - **Rooms** (§9):
   - `wa:<sessionId>`: all inbox/collab events, including `new_notification`.
   - `user:<id>`: mention alerts, delete-for-me, and `notification_settings` (sent after every settings save so each open tab/app applies a mute or quiet hours at once; the provider also re-fetches on reconnect).
-  - `role:admin`: QR, `wa_alert`, activity.
+  - `role:admin`: QR, `wa_alert`, `activity:update`.
   - `presence:update` goes to every socket.
-- **Auth** (§10): bcrypt + `AUTH_PEPPER`, httpOnly `portal_session` cookie, CSRF double-submit. Sessions effectively never expire on idle: TTL ~10 years, cookie 400 days.
+- **Auth** (§10): bcryptjs (`bcrypt` is in package.json but unused) + `AUTH_PEPPER`, httpOnly `portal_session` cookie, CSRF double-submit. Sessions effectively never expire on idle: TTL ~10 years, cookie 400 days.
 - **Frontend** (§12): `frontend/app` App Router pages, `components/` (ChatPanel is the big one), and `lib/` with providers `RealtimeProvider` / `CompanySessionProvider` / `NotificationProvider` / `ThemeProvider` plus `hooks/`. The chat-UI behaviours (linkify, formatting, action menu, paste/album, search/jump) are in §12.8.
 - **Feature modules:** WhatsApp routers §7, native shells §13, Issues §14, Forex News §15, Meetings §16, full log-key table §17, full env-var list §18.6.
 
@@ -138,14 +138,14 @@ psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 
 
 Full details are in ARCHITECTURE.md §16.
 
-- **`Meet Scheduler/` is a separate, so-far untracked app.** It handles Google Meet booking. Stack: Node ≥ 22.5 (`node:sqlite`), Express 5, SQLite at `data/scheduler.db`. Its own `.gitignore` covers `data/`, `.env`, `node_modules/` and `shots/`.
+- **`Meet Scheduler/` is a separate app, tracked in this repo since `268eab5`.** It handles Google Meet booking. Stack: Node ≥ 22.13 (`node:sqlite` without a flag), Express 5, SQLite at `data/scheduler.db`. Its own `.gitignore` keeps out `node_modules/`, `.env` and `data/*.db*` (the live DB holds bookings and sealed Google tokens).
   - Guide: `Meet Scheduler/CLAUDE.md`. Tests: `npm --prefix "Meet Scheduler" test`. It is not an npm workspace.
   - Process: `npm run dev:meet` (:3100), also started by `npm run dev`. PM2 app: `meet-scheduler`.
 - **Portal wiring.** The CRM backend is unchanged.
   - `next.config.js` rewrites `/meet(/:path*)` to `MEET_URL` (default `http://127.0.0.1:3100`; empty disables). It gives `/meet/:path*` `X-Frame-Options: SAMEORIGIN`; the global rule is `DENY`.
-  - `frontend/app/meetings/page.tsx`: a Forex-News-style header (icon, **Meetings**, subtitle, Google status from `/meet/api/admin/overview`, **Schedule meeting** and settings buttons that set the frame's hash `#schedule` / `#settings`), then a frame of `/meet/admin` after a health check of `/meet/api/public/config`. Framed, the panel hides its own top bar (`in-portal`). It forwards `?google=` / `?welcome=` into the frame once (ref-guarded) and syncs the theme (`ms-theme`). The Topbar shows the default "4XBO Support" here, as on Forex News.
+  - `frontend/app/meetings/page.tsx`: a Forex-News-style header (icon, **Meetings**, subtitle, Google status from `/meet/api/admin/overview`, and — only once Google is connected — **Instant meeting**, **Schedule meeting** and settings buttons that set the frame's hash `#instant` / `#schedule` / `#settings`; `#instant` opens a dialog that creates a Meet starting now and shows its link to copy or join), then a frame of `/meet/admin` after a health check of `/meet/api/public/config`. Framed, the panel hides its own top bar (`in-portal`). It forwards `?google=` / `?welcome=` into the frame once (ref-guarded) and syncs the theme (`ms-theme`). The Topbar shows the default "4XBO Support" here, as on Forex News.
   - The sidebar link is in `BOTTOM_NAV` (Meetings, not admin-only).
-- **Portal mode** (scheduler env `CRM_API_URL`):
+- **Portal sign-in** (always on; scheduler env `CRM_API_URL` = backend URL, default `http://127.0.0.1:4000`):
   - `Meet Scheduler/src/crm.js` binds the scheduler session to an HMAC of the forwarded `portal_session` cookie. It re-checks `GET /api/auth/me` server-to-server when the cookie changes, so a portal sign-out or a user switch ends the scheduler session.
   - There are no scheduler passwords (those routes return 404).
   - Each portal user connects their own Google account (`crm_users`).
@@ -155,7 +155,8 @@ Full details are in ARCHITECTURE.md §16.
   - Connect Google navigates the whole window (Google refuses framing) and returns to `/meetings?google=…`.
   - OAuth is blocked inside the Capacitor WebView.
   - `/auth/google/callback` is let through without the portal cookie, because a `SameSite=Strict` cookie isn't sent on Google's redirect.
-  - The VPS needs Node ≥ 22.5 for the scheduler.
+  - The VPS needs Node ≥ 22.13 for the scheduler: on 22.5–22.12 `node:sqlite` needs `--experimental-sqlite`, which PM2 does not pass. Production deploy runbook: `docs/deploy-meetings-release.md` (+ `docs/deploy-meetings-final-checks.md`).
+  - The `/meet` rewrite is resolved at `next build`; changing `MEET_URL` in prod needs a frontend rebuild.
 
 ## Conventions (load-bearing)
 
@@ -175,9 +176,9 @@ Full details are in ARCHITECTURE.md §16.
   - Media files are named `<sessionId>-<msgId>.<ext>` under `<yyyy-MM>/`.
   - `/media/*` requires auth and has its own traversal guard.
 - **Rate limits:**
-  - All limiters share one `rateLimit` middleware, so the 429 body and `Retry-After` are the same everywhere. Buckets are **per user** (`u:<id>`).
+  - All limiters share one `rateLimit` middleware, so the 429 body and `Retry-After` are the same everywhere. Buckets are **per user** (`u:<id>`; `ip:<ip>` if a limiter is ever mounted before auth).
   - `send`: 20 burst + 5/s per agent, not per number. N agents get N× that.
-  - `wa-maint`: 1 token / 120 s, one bucket shared by resync and recover.
+  - `wa-maint`: 1 token / `WA_MAINT_COOLDOWN_S` (default 900 s), one bucket shared by resync and recover; both are admin-only + CSRF.
   - `wa-name-repair`: 1 / 120 s. `wa-search`: 6, 1/s. `wa-chat-search`: 20, 4/s.
   - `news-refresh`: 3, 1/min.
   - Inventory: `docs/PROJECT_AND_RATE_LIMITING.md`.
@@ -210,7 +211,8 @@ Full details are in ARCHITECTURE.md §16.
   - Mentions are re-derived backend-side and attached as Baileys `mentions`, never as a top-level `contextInfo`.
   - Optimistic mention bubbles store the **wire** text (`@<digits>`) so the echo dedups.
 - **News module never imports Baileys or server.js.** Its only outbound path is `sessionManager.sendText`, and all of its routes are admin-only.
-- **Native shells load the live site.** A VPS deploy updates the APK and the desktop app. Only native-config changes need a rebuild. On native Android, Enter inserts a newline (an `isNativeApp()` branch); don't unify it with web.
+- **Native shells load the live site.** A VPS deploy updates the APK and the desktop app. Only native-config or native-code changes need a rebuild. On native Android, Enter inserts a newline (an `isNativeApp()` branch); don't unify it with web.
+  - The WebView ignores `<a download>`: `frontend/android/.../MainActivity.java` registers a `DownloadListener` that hands http(s) URLs to `DownloadManager` with the WebView cookie (so auth-gated `/media` works). `blob:`/`data:` downloads (e.g. the CSV export) only show a "save from a browser" toast.
 
 ## Gotchas
 
@@ -228,16 +230,17 @@ Full details are in ARCHITECTURE.md §16.
   - The cookie name can be overridden with `AUTH_COOKIE_NAME`.
 - **`AUTH_PEPPER` is required in every environment.** Boot refuses without it (or if it is under 32 chars), dev included.
   - Prod additionally needs `DATABASE_URL` and `FRONTEND_ORIGIN` and rejects `SKIP_DB=1`. It also length-checks `AUTH_RECOVERY_SECRET` (≥32) and `BOOTSTRAP_ADMIN_PASSWORD` (12–24) when set.
+  - In dev, an unset `DATABASE_URL` (like `SKIP_DB=1`) silently drops `backend/db.js` into a non-persistent in-memory store.
   - Missing VAPID keys are fatal in prod. Missing Firebase creds only make FCM a no-op.
 - **Repo-relative fallbacks still exist.**
   - `health-detector.js` falls back to `process.cwd()/auth`. If `AUTH_DIR` is unset outside `backend/`, it reports `credsless_connected`, and `/api/whatsapp/repair` would then **wipe** the session.
   - Set the env dirs explicitly.
 - **`/api/whatsapp/repair` is destructive** (admin + CSRF). For `credsless_connected` / `logged_out_pending_repair` it calls `sessionManager.destroy()`, which wipes creds, chats, messages and contacts, and forces a fresh QR.
-- **The auto-backfill fires 12 s after *every* successful connect**, including reconnects and boot resume: `runManualSync` (7-day cutoff, 200/chat) over all anchored chats.
+- **The auto-backfill fires 12 s after *every* successful connect**, including reconnects and boot resume: `runManualSync` (7-day cutoff, 200-message pages, up to 10 pages per chat) over all anchored chats.
 - **`logs/edit-debug.jsonl` is an opt-in Baileys event firehose** (`WA_EDIT_DEBUG=1`). It appends synchronously (`appendFileSync`) on the hot event path for every event, so enable it only while diagnosing edits, then turn it off.
-- **`releases/` holds tracked binaries:** `4XBO-Support-1.0.0-release.apk` and `4XBO-Support_1.0.0_x64-setup.exe`, committed in `c40449f`. Rebuild and replace them after a native-config change. Don't add more binaries casually.
+- **`releases/` holds tracked binaries:** `4XBO-Support-1.0.0-release.apk` and `4XBO-Support_1.0.0_x64-setup.exe`, committed in `c40449f`. The APK is stale: `frontend/android/app/build.gradle` is at 1.0.1 (versionCode 2, the download listener). Rebuild and replace after a native change. Don't add more binaries casually.
 - **`/media/*` requires auth.** `<img src="/media/…">` works only through the cookie-forwarding rewrite; hot-links get 401.
-- **The upload cap is `UPLOAD_MAX_BYTES` (200 MiB), and the whole file is buffered in RAM per send.** There is no file-type allow-list: anything sends, and non-media goes as a document.
+- **The upload cap is `UPLOAD_MAX_BYTES` (200 MiB), and the whole file is buffered in RAM per send.** The company send route has no file-type allow-list: anything sends, and non-media goes as a document. The legacy server.js `/send/media` route still returns 415 for non-image/non-allow-listed docs.
 - **`voice_transcode_failed` does not abort the send.** The raw WebM bytes go out labelled Ogg, which risks WhatsApp's corrupt-audio error.
 - **Albums group consecutive captionless media by `fromMe` + day + a gap under 60 s, not by sender.** In groups, images from different participants can merge.
 - **`markOnlineOnConnect: true`.** It is required for contact typing presence (`wa:typing`), and it means the number shows as online to contacts.
@@ -271,7 +274,7 @@ Full details are in ARCHITECTURE.md §16.
 
 **Backend notifications, auth, realtime**
 - `backend/src/notifications/{service,push,push-routes,fcm,db,routes}.js`: `fanOutWebPush` / `fanOutFcm` are private to `service.js`, and `fcm.js` holds the FCM sender and schema.
-- `backend/src/auth/config.js`: env validation and cookie defaults. `backend/src/middleware/*`: auth, CSRF, role, rateLimit. `requireSessionOwner` lives in `whatsapp/routes.js`.
+- `backend/src/auth/config.js`: env validation and cookie defaults. `backend/src/middleware/*`: auth, CSRF, role, rateLimit, securityHeaders. `requireSessionOwner` lives in `whatsapp/routes.js`.
 - `backend/src/realtime/presence-bridge.js`.
 
 **Backend scripts**
@@ -283,7 +286,7 @@ Full details are in ARCHITECTURE.md §16.
 - `frontend/app/*`: pages (§12.1). `frontend/app/meetings/page.tsx`: Meetings.
 - `frontend/components/ChatPanel.tsx`, `ContactInfoPanel.tsx`, `shell/{AppShell,Sidebar,Topbar}.tsx`, `news/ForexNewsConsole.tsx`, `issues/*`.
 - `frontend/lib/{api.ts,realtime.tsx,company-session.tsx,notification-context.tsx,push.ts,linkify.tsx,theme.tsx}`, `lib/hooks/*`, `lib/native/*`.
-- `frontend/next.config.js`: rewrites (`/api`, `/media`, `/socket.io` only when `BACKEND_URL` is set; `/meet` whenever `MEET_URL` is non-empty) and security headers. Keep `microphone=(self)`, or voice notes break.
+- `frontend/next.config.js`: rewrites (`/api`, `/media`, `/socket.io` only when `BACKEND_URL` is set; `/meet` unless `MEET_URL` is set empty — unset defaults to `http://127.0.0.1:3100`) and security headers. Keep `microphone=(self)`, or voice notes break.
 - `frontend/capacitor.config.ts` + `frontend/android/`; `desktop/src-tauri/`.
 
 **Ops and docs**

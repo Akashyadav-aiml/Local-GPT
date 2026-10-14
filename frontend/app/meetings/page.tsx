@@ -21,7 +21,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import clsx from "clsx";
-import { CalendarClock, CalendarPlus, RefreshCw, Settings2 } from "lucide-react";
+import { CalendarClock, CalendarPlus, RefreshCw, Settings2, Video } from "lucide-react";
 
 import { useTheme } from "@/lib/theme";
 import { isNativeApp } from "@/lib/native/capacitor";
@@ -34,6 +34,7 @@ type Status = "checking" | "ready" | "down";
 // The parts of the panel's GET /api/admin/overview this header shows.
 type Overview = {
   me: { email: string | null };
+  googleConnected: boolean;
   google: { required: boolean; account: string | null; authError: string | null };
 };
 
@@ -159,6 +160,17 @@ export default function MeetingsPage() {
                 />
                 <span className="truncate">{statusLabel}</span>
               </span>
+            )}
+            {usable && info?.googleConnected && !needsReconnect && (
+              <button
+                type="button"
+                onClick={() => openSection("instant")}
+                title="Start a Google Meet now and copy its link"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium border border-border-subtle text-text-primary hover:bg-bg-elevated transition-colors"
+              >
+                <Video size={15} />
+                Instant meeting
+              </button>
             )}
             {usable && (
               <button

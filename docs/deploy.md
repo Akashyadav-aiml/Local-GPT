@@ -10,7 +10,7 @@ Target: Ubuntu 22.04 / Debian 12. Steps require sudo. Backend listens on `:4000`
 sudo apt update
 sudo apt install -y curl ca-certificates build-essential git jq
 
-# Node.js 22 (Baileys requires >=20 <23; the Meet Scheduler needs >=22.5 for node:sqlite)
+# Node.js 22 (Baileys requires >=20 <23; the Meet Scheduler needs >=22.13: node:sqlite without a flag)
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt install -y nodejs
 
@@ -21,7 +21,7 @@ sudo apt install -y postgresql postgresql-contrib
 sudo npm install -g pm2
 
 # Verify
-node --version    # v22.x (22.5 or later)
+node --version    # v22.13 or later
 pm2 --version
 psql --version
 ```

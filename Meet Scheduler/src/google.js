@@ -279,7 +279,8 @@ async function createMeetEvent(userId, { title, description, startUtc, endUtc, a
     description,
     start: { dateTime: new Date(startUtc).toISOString() },
     end: { dateTime: new Date(endUtc).toISOString() },
-    attendees: [{ email: attendeeEmail, displayName: attendeeName }],
+    // An instant meeting has no client yet: the host shares the link instead.
+    ...(attendeeEmail ? { attendees: [{ email: attendeeEmail, displayName: attendeeName }] } : {}),
     reminders: { useDefault: true },
     conferenceData: { createRequest: { requestId: crypto.randomUUID(), conferenceSolutionKey: { type: 'hangoutsMeet' } } },
   });

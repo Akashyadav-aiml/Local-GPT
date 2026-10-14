@@ -401,6 +401,56 @@
     loadSlots();
   }
 
+  // ---------- Instant meeting ----------
+  // Opened by "#instant" (the portal header's Instant meeting button): makes a Google Meet that starts
+  // now and shows its link to join or copy. Each opening makes a new meeting.
+  function instantDialog() {
+    let d = document.getElementById('instant');
+    if (!d) {
+      d = document.createElement('dialog');
+      d.id = 'instant'; d.setAttribute('aria-labelledby', 'instant-title');
+      document.body.appendChild(d);
+      d.addEventListener('click', async e => {
+        const act = e.target.closest('[data-act]')?.dataset.act;
+        if (act === 'close') d.close();
+        if (act === 'retry') start();
+        if (act === 'copy') {
+          const input = d.querySelector('input[readonly]'), b = e.target.closest('button');
+          try {
+            await navigator.clipboard.writeText(input.value); toast('Meet link copied.');
+            b.textContent = 'Copied'; b.classList.add('is-done');
+            setTimeout(() => { b.textContent = 'Copy'; b.classList.remove('is-done'); }, 1600);
+          } catch { input.select(); toast('Press Ctrl+C to copy the selected link.'); }
+        }
+      });
+    }
+    async function start() {
+      d.innerHTML = `<h2 id="instant-title">Instant meeting</h2>
+        <p role="status">Creating a Google Meet…</p>`;
+      try {
+        const m = await api('POST', '/api/admin/instant-meeting');
+        d.innerHTML = `<h2 id="instant-title">Your meeting is ready</h2>
+          <p>Join it now and send the link to anyone you want in the meeting. It is on your Google Calendar from ${esc(fmtHost(m.start))} to ${esc(fmtHost(m.end))}.</p>
+          <div class="link-row"><label class="sr-only" for="instant-url">Meet link</label><input id="instant-url" type="text" readonly value="${esc(m.meetLink)}"><button type="button" class="btn btn-quiet btn-small" data-act="copy">Copy</button></div>
+          <div class="form-actions">
+            <a class="btn" href="${esc(m.meetLink)}" target="_blank" rel="noopener" data-act="close">Join now</a>
+            <button type="button" class="btn btn-quiet" data-act="close">Close</button>
+          </div>`;
+        d.querySelector('[data-act=copy]').focus();
+      } catch (e) {
+        if (e.status === 401) return toSignIn();
+        d.innerHTML = `<h2 id="instant-title">Instant meeting</h2>
+          <div class="notice notice-error gap-top" role="alert">${esc(e.message)}</div>
+          <div class="form-actions">
+            <button type="button" class="btn" data-act="retry">Try again</button>
+            <button type="button" class="btn btn-quiet" data-act="close">Close</button>
+          </div>`;
+      }
+    }
+    if (!d.open) d.showModal();
+    start();
+  }
+
   // ---------- Activity ----------
   async function activityView(main) {
     const rows = await api('GET', '/api/admin/activity');
@@ -1000,6 +1050,15 @@
   }
 
   // A new section takes the focus, except an address with a block ("#settings/google"), whose field has it.
-  window.addEventListener('hashchange', () => { if (overview && document.getElementById('main')?.classList.contains('panel')) route().then(() => { if (!location.hash.includes('/')) document.getElementById('main')?.focus({ preventScroll: true }); }); });
+  // "#instant" is an action, not a section: the address goes back to the section on screen (so the
+  // next click changes the hash again) and the dialog opens over it.
+  window.addEventListener('hashchange', e => {
+    if (location.hash === '#instant') {
+      history.replaceState(null, '', new URL(e.oldURL).hash || `${location.pathname}${location.search}`);
+      if (overview && document.getElementById('main')?.classList.contains('panel')) instantDialog();
+      return;
+    }
+    if (overview && document.getElementById('main')?.classList.contains('panel')) route().then(() => { if (!location.hash.includes('/')) document.getElementById('main')?.focus({ preventScroll: true }); });
+  });
   boot();
 })();
