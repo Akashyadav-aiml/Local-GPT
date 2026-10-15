@@ -16,7 +16,7 @@ Stack: Node 20 / Express 4 / Socket.IO / Baileys 7 + PostgreSQL on the backend; 
 - `project.md`: the product.
 - `docs/{deploy,backup-restore,runbook,notification-testing}.md`, `FCM_PUSH.md`, `ANDROID_CAPACITOR.md`, `desktop/README.md`.
 - `Meet Scheduler/CLAUDE.md`: the scheduler's own guide.
-- `News Bot Md Files/` (the four UPPERCASE files): the News module spec.
+- `News Bot Md Files/` (`00`–`03`): the News module spec.
 
 ## Package Manager
 Use **npm**. The portal runs on Node `>=20 <25`; Meet Scheduler needs Node ≥ 22.13 (`node:sqlite` without a flag). The monorepo is driven via `npm --prefix`. `desktop/` and `Meet Scheduler/` are separate packages, not workspaces.
@@ -24,7 +24,7 @@ Use **npm**. The portal runs on Node `>=20 <25`; Meet Scheduler needs Node ≥ 2
 npm run install:all   # root + backend + frontend + "Meet Scheduler"
 npm run dev           # concurrently: backend :4000 (node --watch) + frontend :3000 + Meet Scheduler :3100
 ```
-Use `npm run dev` locally rather than `start.bat`/PM2. Those run the prod profile and hit the cookie redirect loop.
+Use `npm run dev` locally rather than `start.bat`/PM2. Those run the prod profile (`NODE_ENV=production`: VAPID keys required, prod cookies unless `backend/.env` overrides them, `next start` needs a build).
 
 ## Verify Changes
 There is no backend test framework and no backend lint. Confirm behaviour by driving the actual flow.
@@ -55,7 +55,7 @@ Lead non-trivial changes with PLAN / ROOT CAUSE / RISKS / EDGE CASES / ROLLBACK.
   - All media downloads go through `downloadAndPersistMedia`.
   - Persistence errors go to the DLQ (`writeToDlq`) and are never swallowed.
 - **Notifications:** never gate the socket `new_notification` emit server-side. The OS-push gates (`evaluatePushPolicy`, active-chat suppression, the manual Online/Offline gate) live once in `service.js`. Don't duplicate them into `push.js`/`fcm.js`.
-- **Service modules import `src/realtime/presence-bridge.js`.** Never `require("../../server")`; the circular import crashes boot.
+- **Service modules import `src/realtime/presence-bridge.js`.** Never import `../../server.js`; that is a circular ESM import.
 - **Design tokens only:** no hex in components. Use `text-text-*` / `bg-bg-*`.
 - **Schema:** there is no migration tool. Tables are created via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema`. The DB must be UTF8; `safeText` now strips only NUL bytes and lone surrogates.
 - **News module:** never imports Baileys. Its only outbound path is `sessionManager.sendText`, and its routes are admin-only.

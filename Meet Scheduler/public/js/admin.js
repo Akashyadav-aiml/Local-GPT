@@ -23,6 +23,11 @@
     bookings: svg('<rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4M7.5 14h3M7.5 17h6"/>'),
     settings: svg('<path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/>'),
     clock: svg('<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>'),
+    copy: svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h2.5"/>'),
+    open: svg('<path d="M13.5 4.5h6v6M19.5 4.5 11 13M17 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4"/>'),
+    mail: svg('<rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="m4.5 7.5 7.5 5.5 7.5-5.5"/>'),
+    edit: svg('<path d="M14.5 5.5l4 4M4.5 19.5l1-4.5L15.8 4.7a1.4 1.4 0 0 1 2 0l1.5 1.5a1.4 1.4 0 0 1 0 2L9 18.5z"/>'),
+    trash: svg('<path d="M4.5 7h15M10 11v6M14 11v6M6.5 7l1 12a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5l1-12M9.5 7V4.5h5V7"/>'),
   };
   const navLink = ([id, label], cls = '') => `<a${cls ? ` class="${cls}"` : ''} href="#${id}" data-sec="${id}">${ICON[id]}<span>${label}</span></a>`;
   let overview = null;
@@ -764,19 +769,29 @@
     main.innerHTML = `<div id="links-view">
       <${h}>Booking links</${h}>
       <ul class="type-list block">${types.map(t => `
-        <li class="box" data-type="${t.id}">
-          <div class="row-main">
-            <p class="type-title">${esc(t.title)}${t.active ? '' : '<span class="tag">Off</span>'}</p>
-            <p class="row-meta">${t.durationMin} minutes${t.bufferMin ? `, ${t.bufferMin} minute gap before and after` : ''}${t.active ? `<span class="sep"><a href="${esc(t.url)}" target="_blank" rel="noopener">Open booking page</a></span>` : ''}</p>
-            <div class="link-row"><label class="sr-only" for="url-${t.id}">Booking link</label><input id="url-${t.id}" type="text" readonly value="${esc(t.url)}"><button type="button" class="btn btn-quiet btn-small" data-act="copy">Copy</button></div>
-            <div class="row-actions gap-top">
-              ${t.active ? '<button type="button" class="btn btn-small" data-act="send">Email this link</button>' : ''}
-              <button type="button" class="btn btn-quiet btn-small" data-act="edit">Edit</button>
-              <button type="button" class="btn btn-quiet btn-small" data-act="toggle">${t.active ? 'Turn off' : 'Turn on'}</button>
-              ${t.deletable ? '<button type="button" class="btn btn-danger btn-small" data-act="delete">Delete</button>' : ''}
+        <li class="box type-card${t.active ? '' : ' is-off'}" data-type="${t.id}">
+          <div class="type-head">
+            <span class="type-icon">${ICON.clock}</span>
+            <div class="type-head-text">
+              <p class="type-title">${esc(t.title)}</p>
+              <p class="type-meta">${t.durationMin} min${t.bufferMin ? `<span class="sep">${t.bufferMin} min gap</span>` : ''}${t.active ? '' : '<span class="tag">Off</span>'}</p>
             </div>
-            <div data-slot></div>
+            <button type="button" class="switch" role="switch" aria-checked="${t.active}" aria-label="Link on" title="${t.active ? 'Turn off' : 'Turn on'}" data-act="toggle"></button>
           </div>
+          <div class="link-field">
+            <label class="sr-only" for="url-${t.id}">Booking link</label>
+            <input id="url-${t.id}" type="text" readonly value="${esc(t.url.replace(/^https?:\/\//, ''))}">
+            <button type="button" class="icon-btn" data-act="copy" aria-label="Copy link" title="Copy link">${ICON.copy}</button>
+            ${t.active ? `<a class="icon-btn" href="${esc(t.url)}" target="_blank" rel="noopener" aria-label="Open booking page" title="Open booking page">${ICON.open}</a>` : ''}
+          </div>
+          <div class="type-actions">
+            ${t.active ? `<button type="button" class="btn btn-small" data-act="send">${ICON.mail}Email link</button>` : ''}
+            <span class="type-actions-end">
+              <button type="button" class="btn btn-quiet btn-small" data-act="edit">${ICON.edit}Edit</button>
+              ${t.deletable ? `<button type="button" class="icon-btn icon-btn-danger" data-act="delete" aria-label="Delete link" title="Delete link">${ICON.trash}</button>` : ''}
+            </span>
+          </div>
+          <div data-slot></div>
         </li>`).join('')}
         <li class="type-add"><button type="button" class="type-add-btn" id="new-type"><span aria-hidden="true">+</span>New meeting type</button></li></ul>
       <div id="new-slot"></div></div>`;
@@ -790,21 +805,22 @@
     }
 
     document.getElementById('links-view').addEventListener('click', async e => {
-      const act = e.target.dataset.act; if (!act) return;
-      const li = e.target.closest('li[data-type]');
-      if (act === 'close') { e.target.closest('form').remove(); return; }
+      const btn = e.target.closest('[data-act]'); if (!btn) return;
+      const act = btn.dataset.act;
+      const li = btn.closest('li[data-type]');
+      if (act === 'close') { btn.closest('form').remove(); return; }
       if (!li) return;
       const t = byId(li.dataset.type);
       if (!t) { route(); return; }
       if (act === 'copy') {
         const input = li.querySelector('input[readonly]');
         try {
-          await navigator.clipboard.writeText(input.value); toast('Link copied.');
-          // The button says "Copied" for a moment (.is-done in admin.css).
-          const b = e.target.closest('button'); b.textContent = 'Copied'; b.classList.add('is-done');
-          setTimeout(() => { b.textContent = 'Copy'; b.classList.remove('is-done'); }, 1600);
+          await navigator.clipboard.writeText(t.url); toast('Link copied.');
+          // The icon turns into a check for a moment (.is-done in admin.css).
+          btn.innerHTML = MS.check(); btn.classList.add('is-done');
+          setTimeout(() => { btn.innerHTML = ICON.copy; btn.classList.remove('is-done'); }, 1600);
         }
-        catch { input.select(); toast('Press Ctrl+C to copy the selected link.'); }
+        catch { input.value = t.url; input.select(); toast('Press Ctrl+C to copy the selected link.'); }
       }
       if (act === 'edit' || act === 'send') {
         const slot = li.querySelector('[data-slot]');
@@ -824,14 +840,15 @@
       }
       if (act === 'toggle') {
         if (t.active && !await confirmDialog({ title: `Turn off "${t.title}"?`, body: 'Clients who open this link see a not-active message and cannot book until you turn it on again.', yes: 'Turn off', no: 'Keep it on' })) return;
-        const done = busy(e.target.closest('button'), t.active ? 'Turning off…' : 'Turning on…');
+        btn.disabled = true; btn.setAttribute('aria-busy', 'true');
         try { await api('PUT', `/api/admin/types/${t.id}`, { ...t, active: !t.active }); toast(t.active ? 'Turned off. The link now shows a not-active message.' : 'Turned on.'); route(); }
-        catch (x) { done(); toast(x.message); }
+        catch (x) { btn.disabled = false; btn.removeAttribute('aria-busy'); toast(x.message); }
       }
       if (act === 'delete') {
         const ok = await confirmDialog({ title: `Delete "${t.title}"?`, body: 'The link stops working at once and leaves this list. Meetings already booked through it stay booked and keep their history.', yes: 'Delete link', no: 'Keep it' });
         if (!ok) return;
-        const done = busy(e.target.closest('button'), 'Deleting…');
+        btn.disabled = true; btn.setAttribute('aria-busy', 'true');
+        const done = () => { btn.disabled = false; btn.removeAttribute('aria-busy'); };
         try { await api('DELETE', `/api/admin/types/${t.id}`); toast('Booking link deleted.'); route(); }
         catch (x) { done(); toast(x.message); }
       }

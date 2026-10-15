@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 4XBO Portal is an internal ops portal built around a **shared company WhatsApp inbox** (Baileys). Around the inbox it adds a support-CRM layer (claim/status/tags), RBAC, realtime presence, Web Push + native Android (FCM), an Issues board, a Forex-news broadcaster and a Meetings page (the separate `Meet Scheduler/` app, framed). Capacitor-Android and Tauri-desktop apps are thin shells around the live prod site. Backend: Node 20 / Express 4 / Socket.IO / Baileys 7 + PostgreSQL. Frontend: Next.js 14 (App Router) / React 18 / Tailwind.
 
 - **First: check which host you're on** (see *Host context*). On the live VPS the dev instructions are wrong.
-- **Run it (dev box only):** `npm run install:all`, then `npm run dev`, which starts three processes: backend :4000, frontend :3000 and Meet Scheduler :3100. Use `npm run dev` locally rather than `start.bat`/PM2. With PM2 installed they launch the prod profile and hit the cookie redirect loop (see Gotchas); start.bat's no-PM2 fallback runs dev but skips Meet Scheduler.
+- **Run it (dev box only):** `npm run install:all`, then `npm run dev`, which starts three processes: backend :4000, frontend :3000 and Meet Scheduler :3100. Use `npm run dev` locally rather than `start.bat`/PM2. With PM2 installed they launch the prod profile (see Gotchas); start.bat's no-PM2 fallback runs dev but skips Meet Scheduler.
 - **Verify a change:**
   - Frontend: `npm --prefix frontend exec -- tsc -p frontend --noEmit`.
   - Backend: `node --check backend/path/to/file.js`. This checks syntax only; the backend has no test framework and no lint.
@@ -89,7 +89,7 @@ npm --prefix backend run dev     # node --watch-path=server.js --watch-path=db.j
 npm --prefix "Meet Scheduler" test   # node:test suite for the scheduler (not an npm workspace)
 npm --prefix frontend run cap:sync | cap:open | cap:icons | android:apk:debug | android:apk:release   # Capacitor Android; see ANDROID_CAPACITOR.md
 npm --prefix desktop run dev | build | icon   # Tauri desktop (own package.json; npm install inside desktop/ first)
-npm run media:cleanup            # sweeps $UPLOAD_DIR (fallback <repo-root>/uploads)/{images,videos,audio,documents} by age (UPLOADS_TTL_DAYS)
+npm run media:cleanup            # sweeps $UPLOAD_DIR (fallback <repo-root>/uploads, NOT server.js's backend/uploads)/{images,videos,audio,documents} by age (UPLOADS_TTL_DAYS); allow-listed extensions only. With UPLOAD_DIR unset it scans the wrong tree
 node --env-file=.env scripts/media-sweep.js [--dry]   # from backend/: manual run of the weekend large-media sweep
 ENV_FILE=/srv/4xbo/backend/.env scripts/backup.sh    # DB + AUTH_DIR + DLQ_DIR + git bundle, + MEDIA_DIR unless BACKUP_INCLUDE_MEDIA=0. NOT `Meet Scheduler/data/` (back it up separately; useless without MEET_TOKEN_KEY)
 psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE='C' LC_CTYPE='C';"   # dev DB (UTF8 required)
@@ -117,7 +117,7 @@ psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 
   - Only Phases 1–2 are fatal. Phase 4 errors are logged and boot continues.
   - Without Phase 4 the phone shows "linked" but inbound is silently dropped.
 - **Persistence** (§6.3):
-  - All inbound goes through `_persistIncomingMessage` (`sessionManager.js`). It is idempotent via the `messages` PK `(session_id, chat_id, id)` + `ON CONFLICT DO NOTHING`.
+  - All inbound goes through `_persistIncomingMessage` (`sessionManager.js`). `insertMessage` (`backend/db.js`) keys on the `messages` PK `(session_id, chat_id, id)` with `ON CONFLICT … DO UPDATE … WHERE text IS DISTINCT`: an exact duplicate is a no-op, but a same-id text row with different text is applied in place as an **edit** (`__edit` stamp, `message-update`, no notification). A pending/echo text mismatch therefore shows as a false "edited".
   - The post-insert `_persistInBackground` (scheduled via `setImmediate`) does eager media download and the notification emit.
   - Postgres is the truth; the socket is only a nudge. The frontend rehydrates from REST on mount, reconnect and `visibilitychange`.
 - **DLQ / outbox** (§6.7, §6.10):
@@ -143,13 +143,13 @@ Full details are in ARCHITECTURE.md §16.
   - Process: `npm run dev:meet` (:3100), also started by `npm run dev`. PM2 app: `meet-scheduler`.
 - **Portal wiring.** The CRM backend is unchanged.
   - `next.config.js` rewrites `/meet(/:path*)` to `MEET_URL` (default `http://127.0.0.1:3100`; empty disables). It gives `/meet/:path*` `X-Frame-Options: SAMEORIGIN`; the global rule is `DENY`.
-  - `frontend/app/meetings/page.tsx`: a Forex-News-style header (icon, **Meetings**, subtitle, Google status from `/meet/api/admin/overview`, and — only once Google is connected — **Instant meeting**, **Schedule meeting** and settings buttons that set the frame's hash `#instant` / `#schedule` / `#settings`; `#instant` opens a dialog that creates a Meet starting now and shows its link to copy or join), then a frame of `/meet/admin` after a health check of `/meet/api/public/config`. Framed, the panel hides its own top bar (`in-portal`). It forwards `?google=` / `?welcome=` into the frame once (ref-guarded) and syncs the theme (`ms-theme`). The Topbar shows the default "4XBO Support" here, as on Forex News.
+  - `frontend/app/meetings/page.tsx`: a Forex-News-style header (icon, **Meetings**, subtitle, Google status from `/meet/api/admin/overview`; **Schedule meeting** and settings once Google is no longer required (connected, or simulation mode with no OAuth client); **Instant meeting** only while Google is actually connected and needs no reconnect. The buttons set the frame's hash `#instant` / `#schedule` / `#settings`; `#instant` opens a dialog that creates a Meet starting now and shows its link to copy or join), then a frame of `/meet/admin` after a health check of `/meet/api/public/config`. Framed, the panel hides its own top bar (`in-portal`). It forwards `?google=` / `?welcome=` into the frame once (ref-guarded) and syncs the theme (`ms-theme`). The Topbar shows the default "4XBO Support" here, as on Forex News.
   - The sidebar link is in `BOTTOM_NAV` (Meetings, not admin-only).
 - **Portal sign-in** (always on; scheduler env `CRM_API_URL` = backend URL, default `http://127.0.0.1:4000`):
   - `Meet Scheduler/src/crm.js` binds the scheduler session to an HMAC of the forwarded `portal_session` cookie. It re-checks `GET /api/auth/me` server-to-server when the cookie changes, so a portal sign-out or a user switch ends the scheduler session.
   - There are no scheduler passwords (those routes return 404).
-  - Each portal user connects their own Google account (`crm_users`).
-- **Config: one env file.** The scheduler's settings are `MEET_`-prefixed keys in `backend/.env` (`MEET_PUBLIC_BASE_URL`, `MEET_CRM_API_URL`, `MEET_SESSION_SECRET`, `MEET_TOKEN_KEY`, `MEET_GOOGLE_CLIENT_ID`/`_SECRET`, `MEET_DB_PATH`, …; template in `backend/.env.example`). The backend ignores them; `Meet Scheduler/src/config.js` reads only those keys and drops the prefix (real env vars win; a stand-alone `Meet Scheduler/.env` is read after them; `PORTAL_ENV_FILE` points elsewhere). There is no `Meet Scheduler/.env` in this setup. `MEET_PUBLIC_BASE_URL` = portal origin + `/meet`; the Google OAuth client (type Web application) must list `<that>/auth/google/callback`. Changing `MEET_TOKEN_KEY` or the client means everyone reconnects Google.
+  - Each portal user connects their own Google account (`crm_users`). With no OAuth client (simulation mode) each user instead gets a placeholder dashboard automatically (`ensureSimulationDashboard`).
+- **Config: one env file.** The scheduler's settings are `MEET_`-prefixed keys in `backend/.env` (`MEET_PUBLIC_BASE_URL`, `MEET_CRM_API_URL`, `MEET_SESSION_SECRET`, `MEET_TOKEN_KEY`, `MEET_GOOGLE_CLIENT_ID`/`_SECRET`, `MEET_DB_PATH`, …; template in `backend/.env.example`). The backend ignores them; `Meet Scheduler/src/config.js` reads only those keys from the file and drops the prefix. An unprefixed real env var (`PORT`, `SESSION_SECRET`) beats the file's `MEET_` key, while a `MEET_*` set in the real environment is ignored; `Meet Scheduler/.env`, if present, loads after and never overrides; `PORTAL_ENV_FILE` (relative to `Meet Scheduler/`) replaces `../backend/.env`; `SKIP_DOTENV` skips both. There is no `Meet Scheduler/.env` in this setup. `MEET_PUBLIC_BASE_URL` = portal origin + `/meet`; the Google OAuth client (type Web application) must list `<that>/auth/google/callback`. Changing `MEET_TOKEN_KEY` or the client means everyone reconnects Google.
 - **Client links never show the portal's address.** Booking links are `<MEET_CLIENT_BASE_URL>/<12-hex link_key>`, and cancel links and client emails use the same address (`Meet Scheduler/src/links.js`). Production: `https://meeting.4xbo.com`, a host of its own (GoDaddy DNS `A` record, an nginx server block to `127.0.0.1:3100` keeping `Host $host`, certbot; steps in `docs/deploy.md` §6a). On that host only the client pages and `/api/public/*` answer; the panel stays at `/meet` behind the portal. Client pages opened at the portal's `/meet/...` redirect there. Blank: links use `MEET_PUBLIC_BASE_URL`.
 - **Gotchas:**
   - Connect Google navigates the whole window (Google refuses framing) and returns to `/meetings?google=…`.
@@ -157,6 +157,8 @@ Full details are in ARCHITECTURE.md §16.
   - `/auth/google/callback` is let through without the portal cookie, because a `SameSite=Strict` cookie isn't sent on Google's redirect.
   - The VPS needs Node ≥ 22.13 for the scheduler: on 22.5–22.12 `node:sqlite` needs `--experimental-sqlite`, which PM2 does not pass. Production deploy runbook: `docs/deploy-meetings-release.md` (+ `docs/deploy-meetings-final-checks.md`).
   - The `/meet` rewrite is resolved at `next build`; changing `MEET_URL` in prod needs a frontend rebuild.
+  - With an OAuth client configured, every `/meet/api/admin/*` call except `/overview` and `/google/*` returns 409 `google_required` until that user connects Google (`Meet Scheduler/src/server.js`). Expect it before any 404/422 when testing panel APIs.
+  - Booking link cards in the panel (`linksView` in `public/js/admin.js`): the click handler resolves `e.target.closest('[data-act]')` because buttons hold SVG icons; the on/off control is a `role="switch"` button. Look rules: `Meet Scheduler/docs/DESIGN.md`.
 
 ## Conventions (load-bearing)
 
@@ -195,12 +197,14 @@ Full details are in ARCHITECTURE.md §16.
 - **Notifications gate:**
   - The trigger rule (live, notify, !fromMe) lives once in `shouldNotify`.
   - OS-push mute, quiet hours and per-chat mute live once in `evaluatePushPolicy`, shared by Web Push and FCM. Quiet hours are read in the zone saved with them (`notification_settings.time_zone`, sent by the client with the hours), never the server's clock zone; rows without a zone fall back to the server's hour.
-  - Active-chat suppression and the manual Online/Offline gate (`canReceiveNotifications`) also apply only to the two OS-push channels.
+  - Server-side, active-chat suppression and the manual Online/Offline gate (`canReceiveNotifications`) apply only to the two OS-push channels. `NotificationProvider` mirrors the manual-offline gate (plus mute, quiet hours and reading-this-chat) for in-app sound and popups.
   - **Never gate the socket `new_notification` emit server-side.** The frontend `NotificationProvider` applies prefs for in-app sound and popups.
   - Don't duplicate gates into `push.js` / `fcm.js`.
-- **Presence bridge:** never `require("../../server")` from a service module. It creates a circular import that crashes boot.
+- **Presence bridge:** never import `../../server.js` from a service module (the backend is ESM); server.js already imports them, so it becomes a circular import. Read `io` / presence through `src/realtime/presence-bridge.js`.
 - **Tag colors are app-validated:** `TAG_COLORS` in `support-routes.js` (`gray|red|orange|yellow|green|blue|purple|pink`) returns 400 on create/patch. There is no DB CHECK. Extending the palette means updating `TAG_COLORS` and the frontend palette.
-- **Event names are frozen:** older docs used `message:new` / `chatlist:bump`, but the code emits `message` / `chats` / `chat:update`. Don't rename.
+- **Event names are frozen:** older docs used `message:new` / `chatlist:bump`, but the code emits `message` (plus a duplicate `new_message` in the same frame; listeners dedupe by id) / `message-update` (edits, reactions, status, revokes, delete-for-me) / `chats` / `chat:update`. Don't rename.
+- **Two send surfaces:** legacy `server.js` routes (`/api/wa/sessions/:sessionId/{chats,messages,media,read,send/text,send/media,history}`, behind `requireSessionOwner`) still exist next to `company-routes.js`. Both define a `send` limiter scope, so they share one per-user bucket; changing send limits or media rules means touching both.
+- **`DLQ_DIR` is also the outbox root** (`outbox.js`). It is not boot-validated, so an unwritable `DLQ_DIR` silently breaks inbound DLQ writes (`dlq_write_failed_critical`) and outbound queuing.
 - **Log keys are a contract** (§17). Don't rename them without updating `scripts/verify-24x7.ps1`.
 - **Chat UI** (§12.8):
   - Keep the render order: mention/team-name split → `formatWhatsAppText` → `linkify` on the leaves.
@@ -221,26 +225,27 @@ Full details are in ARCHITECTURE.md §16.
   - db.js has a NUL plus Latin-1 bytes in `NON_LATIN1_RE` / `safeText`.
   - grep tools **silently return nothing** for these files, and `git diff` treats them as binary. Use `read` (`:raw` for db.js) with line ranges. `grep -a` works in a shell.
 - **`start.bat` / `stop.bat` / PM2 run the PROD profile.**
-  - `ecosystem.config.cjs` hard-codes `NODE_ENV=production` and has no `env_development` block, so `--env development` selects nothing. You get prod cookies, and the frontend runs `next start`, which needs a prior `next build`.
-  - `start.bat` creates the Docker `wa-postgres` container with a hard-coded password. `stop.bat` stops it unless `--keep-db` is passed, and force-kills whatever listens on :3000/:4000.
+  - `ecosystem.config.cjs` hard-codes `NODE_ENV=production` and has no `env_development` block, so `--env development` selects nothing. The backend then exits at boot with `push_vapid_missing` unless `VAPID_*` are set, and uses `SameSite=None; Secure` cookies unless `backend/.env` sets `COOKIE_SAMESITE`/`COOKIE_SECURE`. The frontend runs `next start`, which needs a prior `next build`.
+  - `start.bat` seeds a missing `backend/.env` from `backend/.env.example`, which is a **VPS template**: `NODE_ENV=production`, `/srv/4xbo/*` dirs, `UPLOAD_MAX_BYTES` 25 MiB. On a dev box edit those after seeding.
+  - `start.bat` creates the Docker `wa-postgres` container with its own hard-coded password, which need not match `DATABASE_URL` in an existing `.env`. `stop.bat` stops it unless `--keep-db` is passed, and force-kills whatever listens on :3000/:4000.
 - **Cookie redirect loop:**
   - `src/auth/config.js`: `COOKIE_SAMESITE` defaults to `None` in prod (`Strict` otherwise), and `COOKIE_SECURE` tracks prod. Prod cookies are therefore `SameSite=None; Secure`, which plain-HTTP drops, giving an infinite `/login?next=` loop.
-  - Local fix: `npm run dev` (NODE_ENV unset).
+  - Local fix: `npm run dev` with `NODE_ENV=development` in `backend/.env` (dotenv supplies it when the process env has none), or set `COOKIE_SAMESITE=Lax` + `COOKIE_SECURE=false`, which override the NODE_ENV defaults. This dev box's `.env` has both.
   - Plain-HTTP prod host fix: `COOKIE_SAMESITE=Lax` + `COOKIE_SECURE=false`.
   - The cookie name can be overridden with `AUTH_COOKIE_NAME`.
 - **`AUTH_PEPPER` is required in every environment.** Boot refuses without it (or if it is under 32 chars), dev included.
   - Prod additionally needs `DATABASE_URL` and `FRONTEND_ORIGIN` and rejects `SKIP_DB=1`. It also length-checks `AUTH_RECOVERY_SECRET` (≥32) and `BOOTSTRAP_ADMIN_PASSWORD` (12–24) when set.
-  - In dev, an unset `DATABASE_URL` (like `SKIP_DB=1`) silently drops `backend/db.js` into a non-persistent in-memory store.
+  - Without `DATABASE_URL` (or with `SKIP_DB=1`) `backend/db.js` has no pool and boot exits in Phase 1 (`boot_auth_hr_failed`: "auth requires DATABASE_URL"). The in-memory store in db.js is unreachable through server.js.
   - Missing VAPID keys are fatal in prod. Missing Firebase creds only make FCM a no-op.
 - **Repo-relative fallbacks still exist.**
   - `health-detector.js` falls back to `process.cwd()/auth`. If `AUTH_DIR` is unset outside `backend/`, it reports `credsless_connected`, and `/api/whatsapp/repair` would then **wipe** the session.
   - Set the env dirs explicitly.
 - **`/api/whatsapp/repair` is destructive** (admin + CSRF). For `credsless_connected` / `logged_out_pending_repair` it calls `sessionManager.destroy()`, which wipes creds, chats, messages and contacts, and forces a fresh QR.
 - **The auto-backfill fires 12 s after *every* successful connect**, including reconnects and boot resume: `runManualSync` (7-day cutoff, 200-message pages, up to 10 pages per chat) over all anchored chats.
-- **`logs/edit-debug.jsonl` is an opt-in Baileys event firehose** (`WA_EDIT_DEBUG=1`). It appends synchronously (`appendFileSync`) on the hot event path for every event, so enable it only while diagnosing edits, then turn it off.
+- **`<cwd>/logs/edit-debug.jsonl` (`backend/logs/` under PM2 and `npm run dev`) is an opt-in Baileys event firehose** (`WA_EDIT_DEBUG=1`). It appends synchronously (`appendFileSync`) on the hot event path for every event, so enable it only while diagnosing edits, then turn it off.
 - **`releases/` holds tracked binaries:** `4XBO-Support-1.0.0-release.apk` and `4XBO-Support_1.0.0_x64-setup.exe`, committed in `c40449f`. The APK is stale: `frontend/android/app/build.gradle` is at 1.0.1 (versionCode 2, the download listener). Rebuild and replace after a native change. Don't add more binaries casually.
 - **`/media/*` requires auth.** `<img src="/media/…">` works only through the cookie-forwarding rewrite; hot-links get 401.
-- **The upload cap is `UPLOAD_MAX_BYTES` (200 MiB), and the whole file is buffered in RAM per send.** The company send route has no file-type allow-list: anything sends, and non-media goes as a document. The legacy server.js `/send/media` route still returns 415 for non-image/non-allow-listed docs.
+- **The upload cap is `UPLOAD_MAX_BYTES`, and the whole file is buffered in RAM per send.** The code default is 200 MiB, but `.env.example` pins 25 MiB (`26214400`), so a `.env` copied from it gets 25 MiB; check the real `.env`. The company send route has no file-type allow-list: anything sends, and non-media goes as a document. The legacy server.js `/send/media` route still returns 415 for non-image/non-allow-listed docs.
 - **`voice_transcode_failed` does not abort the send.** The raw WebM bytes go out labelled Ogg, which risks WhatsApp's corrupt-audio error.
 - **Albums group consecutive captionless media by `fromMe` + day + a gap under 60 s, not by sender.** In groups, images from different participants can merge.
 - **`markOnlineOnConnect: true`.** It is required for contact typing presence (`wa:typing`), and it means the number shows as online to contacts.
@@ -274,12 +279,13 @@ Full details are in ARCHITECTURE.md §16.
 
 **Backend notifications, auth, realtime**
 - `backend/src/notifications/{service,push,push-routes,fcm,db,routes}.js`: `fanOutWebPush` / `fanOutFcm` are private to `service.js`, and `fcm.js` holds the FCM sender and schema.
-- `backend/src/auth/config.js`: env validation and cookie defaults. `backend/src/middleware/*`: auth, CSRF, role, rateLimit, securityHeaders. `requireSessionOwner` lives in `whatsapp/routes.js`.
+- `backend/src/auth/*`: `config.js` (env validation and cookie defaults), sessions, CSRF, lockout, password, audit, bootstrap. `backend/src/middleware/*`: auth, CSRF, role, rateLimit, securityHeaders. `requireSessionOwner` lives in `whatsapp/routes.js`.
+- Phase 1 mount modules: `backend/src/routes/{auth,users}.js`, `backend/src/hr/*` (employees, departments, activity, photos), `backend/src/presence/*`.
 - `backend/src/realtime/presence-bridge.js`.
 
 **Backend scripts**
 - `backend/scripts/{media-cleanup.js,media-sweep.js,reset-admin-password.mjs}`.
-- `scripts/{verify-24x7.ps1,verify-push.ps1,dlq-recovery-test.mjs,verify-production.sh,backup.sh,purge-stale-push.sql,fix-postgres.ps1}`.
+- `scripts/{verify-24x7.ps1,verify-push.ps1,dlq-recovery-test.mjs,verify-production.sh,backup.sh,publish-app-file.sh,purge-stale-push.sql,fix-postgres.ps1}`.
 - `backup.sh` reads `.env` line by line and never `source`s it, because a Neon URL's `&` would break the shell.
 
 **Frontend**
@@ -292,4 +298,4 @@ Full details are in ARCHITECTURE.md §16.
 **Ops and docs**
 - `ecosystem.config.cjs`, `start.bat`, `stop.bat`, `releases/`.
 - `Meet Scheduler/` (own `CLAUDE.md`).
-- `IMPLEMENTATION_PLAN.md` (24×7 persistence north star), `News Bot Md Files/` (the four UPPERCASE files are the news spec), `specs/` (001/003 contracts, 004 full).
+- `IMPLEMENTATION_PLAN.md` (24×7 persistence north star), `News Bot Md Files/` (`00`–`03`: the news spec), `specs/` (001/003 contracts, 004 full).
