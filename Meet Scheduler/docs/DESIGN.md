@@ -61,7 +61,7 @@ The admin panel never shows the browser's own date or time inputs. `public/js/pi
 - Copy states what happens directly, in sentence case, without em dashes.
 - Every control is a real button, link or labelled input with a visible focus state (a 2 px black ring on buttons and links, a black border with a soft 4 px gold ring on text fields; gold in the dark theme). Errors say what to fix, next to the field.
 - A button that changes saved data at once asks first in the confirm dialog (`confirmDialog()` in `admin.js`): cancel a meeting, delete a booking link, turn a link off, remove a specific date. Remove buttons inside a form (hours rows, reminders) do not ask, because nothing changes until the form is saved.
-- Terms and Privacy are drafts with `[TO CONFIRM]` markers, not invented commitments.
+- Terms and Privacy are short and name only the company (4XBO): no postal address, no placeholders, no invented commitments.
 
 ## Changing the brand
 

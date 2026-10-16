@@ -44,7 +44,7 @@ module.exports = {
   listenHost: env.LISTEN_HOST || '127.0.0.1',
   publicBaseUrl,
   basePath,
-  // The address clients get links on (src/links.js), https://meeting.4xbo.com in production: a host of
+  // The address clients get links on (src/links.js), https://meetings.4xbo.com in production: a host of
   // its own, so booking and cancel links never show the portal's address. Blank: PUBLIC_BASE_URL.
   clientBaseUrl: (env.CLIENT_BASE_URL || '').trim().replace(/\/+$/, ''),
   sessionSecret,
@@ -52,6 +52,10 @@ module.exports = {
   tokenKey: (env.TOKEN_KEY || '').trim(),
   companyName: env.COMPANY_NAME || '4XBO',
   hostName: env.HOST_NAME || env.COMPANY_NAME || '4XBO',
+  // Email footer: the company name, plus a support line only when SUPPORT_EMAIL is set.
+  supportEmail: (env.SUPPORT_EMAIL || '').trim(),
+  // The logo at the top of every email. Blank: <CLIENT_BASE_URL>/img/logo.png (src/mailer.js).
+  emailLogoUrl: (env.EMAIL_LOGO_URL || '').trim(),
   dbPath: path.resolve(root, env.DB_PATH || './data/scheduler.db'),
   // The OAuth client the admin connects a Google account with. Whether Google is connected is decided
   // at each call by google.connected(), not here.

@@ -34,14 +34,18 @@
   const hostTz = () => overview.settings.timezone;
 
   // ---------- Small UI helpers ----------
-  // The snackbar slides up, stays 3.5 s (or ms), then slides away (.toast.leaving in admin.css).
+  // The snackbar slides up, stays 3.5 s (or ms), then slides away (.toast.leaving in admin.css). An error
+  // one is red-edged, stays longer and is announced at once (toastError takes any caught error).
   let toastTimer, toastHide;
-  function toast(msg, ms = 3500) {
+  function toast(msg, ms = 3500, error = false) {
     const t = document.getElementById('toast');
     clearTimeout(toastTimer); clearTimeout(toastHide);
-    t.classList.remove('leaving'); t.textContent = msg; t.hidden = false;
+    t.classList.remove('leaving'); t.classList.toggle('is-error', error);
+    t.setAttribute('role', error ? 'alert' : 'status'); t.setAttribute('aria-live', error ? 'assertive' : 'polite');
+    t.textContent = msg; t.hidden = false;
     toastTimer = setTimeout(() => { t.classList.add('leaving'); toastHide = setTimeout(() => { t.hidden = true; t.classList.remove('leaving'); }, 160); }, ms);
   }
+  const toastError = e => toast(MS.errorMessage(e), 6000, true);
 
   // danger: a red "yes" for destructive actions (cancelling a meeting); a plain filled button otherwise.
   function confirmDialog({ title, body, yes, no = 'Keep it', danger = true }) {
@@ -173,8 +177,8 @@
       if (e.status === 401) { toSignIn(); return false; }
       // Google was disconnected meanwhile (another tab): the reload shows the Connect Google step.
       if (e.code === 'google_required') { location.reload(); return false; }
-      main.innerHTML = `<div class="notice notice-error" role="alert">${esc(e.message)}</div><p class="gap-top"><button class="btn btn-quiet btn-small" id="retry">Try again</button></p>`;
-      document.getElementById('retry').onclick = route;
+      main.innerHTML = MS.errorState(e);
+      main.querySelector('[data-act=retry]')?.addEventListener('click', () => route());
     }
     finally { main.classList.remove('refreshing'); main.removeAttribute('aria-busy'); main.style.minHeight = ''; }
     return true;
@@ -218,9 +222,13 @@
     if (dateStr === addDays(today, 1)) return 'Tomorrow';
     return MS.fmtDateStr(dateStr);
   }
-  const joinButton = b => b.meetLink
-    ? `<a class="btn btn-small" href="${esc(b.meetLink)}" target="_blank" rel="noopener">${MS.videocam()}Join Meet</a>`
-    : `<span class="tag warn">${overview.googleConnected ? 'Meet link pending' : 'No Meet link in simulation mode'}</span>`;
+  const FORMAT_LABEL = { meet: 'Google Meet', in_person: 'In person', choice: 'Google Meet or in person' };
+  // An in-person meeting has no Meet link: a map button instead of Join Meet, and never "pending".
+  const joinButton = b => (b.format === 'in_person'
+    ? `<a class="btn btn-quiet btn-small" href="${esc(MS.mapsUrl(b.location))}" target="_blank" rel="noopener" title="${esc(b.location)}">${MS.pin()}In person</a>`
+    : b.meetLink
+      ? `<a class="btn btn-small" href="${esc(b.meetLink)}" target="_blank" rel="noopener">${MS.videocam()}Join Meet</a>`
+      : `<span class="tag warn">${overview.googleConnected ? 'Meet link pending' : 'No Meet link in simulation mode'}</span>`);
 
   function glance(upcoming) {
     const now = Date.now();
@@ -286,11 +294,13 @@
               <div class="row-time">${esc(fmtHost(b.start))}<span>to ${esc(fmtHost(b.end))}</span></div>
               <div class="row-main">
                 <p class="row-who"><strong>${esc(b.clientName)}</strong><span class="tag">${esc(b.title)}</span>${b.status === 'cancelled' ? `<span class="tag bad">Cancelled by ${b.cancelledBy === 'client' ? 'client' : 'admin'}</span>` : ''}</p>
-                <p class="row-meta"><a href="mailto:${esc(b.clientEmail)}">${esc(b.clientEmail)}</a>${b.clientTimezone !== hostTz() ? `<span class="sep">${esc(MS.fmtTime(b.start, b.clientTimezone))} for them (${esc(b.clientTimezone.replace(/_/g, ' '))})</span>` : ''}</p>
+                <p class="row-meta">${b.clientEmail ? `<a href="mailto:${esc(b.clientEmail)}">${esc(b.clientEmail)}</a>` : 'No email'}${b.clientTimezone !== hostTz() ? `<span class="sep">${esc(MS.fmtTime(b.start, b.clientTimezone))} for them (${esc(b.clientTimezone.replace(/_/g, ' '))})</span>` : ''}</p>
+                ${b.format === 'in_person' ? `<p class="row-meta">In person: ${esc(b.location)}</p>` : ''}
+                ${b.cohosts.length ? `<p class="row-meta">Co-hosts: ${b.cohosts.map(e => `<a href="mailto:${esc(e)}">${esc(e)}</a>`).join(', ')}</p>` : ''}
                 ${b.notes ? `<p class="row-reason"><span class="row-meta">Reason:</span> ${esc(b.notes)}</p>` : ''}
                 <p class="row-meta">${b.source === 'link' ? 'Booked from a link' : 'Scheduled by admin'} on ${esc(stamp(b.createdAt))}${b.rescheduledAt ? `. Moved from ${esc(stamp(b.previousStart))} on ${esc(stamp(b.rescheduledAt))}` : ''}${b.cancelledAt ? `. Cancelled on ${esc(stamp(b.cancelledAt))}` : ''}</p>
               </div>
-              <div class="row-actions">${open ? `${joinButton(b)}<button type="button" class="btn btn-quiet btn-small" data-move="${b.id}">Reschedule</button><button type="button" class="btn btn-quiet btn-small" data-cancel="${b.id}" data-name="${esc(b.clientName)}">Cancel</button>` : ''}</div>
+              <div class="row-actions">${open ? `${joinButton(b)}<button type="button" class="btn btn-quiet btn-small" data-move="${b.id}">Reschedule</button><button type="button" class="btn btn-quiet btn-small" data-cancel="${b.id}" data-name="${esc(b.clientName)}" data-emailed="${b.clientEmail ? '1' : ''}">Cancel</button>` : ''}</div>
             </li>`; }).join('')}
           </ul></section>`).join('') : `<div class="empty"><strong>${esc(emptyText[0])}</strong>${esc(emptyText[1])}</div>`}`;
     main.querySelector('.seg').addEventListener('click', e => {
@@ -305,11 +315,14 @@
       route();
     });
     main.querySelectorAll('[data-cancel]').forEach(btn => btn.addEventListener('click', async () => {
-      const ok = await confirmDialog({ title: `Cancel the meeting with ${btn.dataset.name}?`, body: 'The Google Calendar event is removed and the client gets a cancellation email with a link to book again.', yes: 'Cancel meeting' });
+      const emailed = Boolean(btn.dataset.emailed);
+      const ok = await confirmDialog({ title: `Cancel the meeting with ${btn.dataset.name}?`, body: emailed
+        ? 'The Google Calendar event is removed and the client gets a cancellation email with a link to book again.'
+        : 'The Google Calendar event is removed. This meeting has no client email, so nobody is emailed.', yes: 'Cancel meeting' });
       if (!ok) return;
       const done = busy(btn, 'Cancelling…');
-      try { await api('POST', `/api/admin/bookings/${btn.dataset.cancel}/cancel`); toast('Meeting cancelled. The client has been emailed.'); route(); }
-      catch (e) { done(); toast(e.message); }
+      try { await api('POST', `/api/admin/bookings/${btn.dataset.cancel}/cancel`); toast(emailed ? 'Meeting cancelled. The client has been emailed.' : 'Meeting cancelled.'); route(); }
+      catch (e) { done(); toastError(e); }
     }));
     main.querySelectorAll('[data-move]').forEach(btn => btn.addEventListener('click', () => {
       rescheduleDialog(list.find(b => b.id === +btn.dataset.move));
@@ -333,7 +346,7 @@
     const durationMin = Math.round((Date.parse(b.end) - Date.parse(b.start)) / 60000);
     d.innerHTML = `
       <h2 id="move-title">Reschedule the meeting with ${esc(b.clientName)}</h2>
-      <p>Now: <strong>${esc(stamp(b.start))}</strong> to ${esc(fmtHost(b.end))}, ${esc(b.title)}. Pick an earlier or later time; the Meet link stays the same and ${esc(b.clientName)} gets an email with the new time.</p>
+      <p>Now: <strong>${esc(stamp(b.start))}</strong> to ${esc(fmtHost(b.end))}, ${esc(b.title)}. Pick an earlier or later time; the ${b.format === 'in_person' ? 'place' : 'Meet link'} stays the same${b.clientEmail ? ` and ${esc(b.clientName)} gets an email with the new time` : ''}.</p>
       <form id="move-form" novalidate>
         <div class="field gap-top"><span class="label" id="mv-date-label">Day</span>
           ${Pickers.dateField({ id: 'mv-date', name: 'date', value: startDay, min: today, labelId: 'mv-date-label' })}</div>
@@ -366,7 +379,7 @@
              ${!other.length ? '' : `${open.length ? '<button type="button" class="linklike slot-more" id="mv-more">Show other free times (outside your hours)</button>' : ''}
                <div id="mv-other"${open.length ? ' hidden' : ''}><p class="slot-group" id="mv-other-label">Other free times (outside your hours)</p>${grid(other, 'mv-other-label')}</div>`}`;
         if (other.length && !open.length) fromMorning(box.querySelector('#mv-other'));
-      } catch (e) { box.innerHTML = `<p class="field-error">${esc(e.message)}</p>`; }
+      } catch (e) { box.innerHTML = `<p class="field-error">${esc(MS.errorMessage(e))}</p>`; }
     }
     // A whole day of times opens at 8 AM rather than midnight; earlier ones are a scroll up.
     const hostHour = iso => +new Intl.DateTimeFormat('en-GB', { timeZone: hostTz(), hour: '2-digit', hourCycle: 'h23' }).format(new Date(iso));
@@ -399,8 +412,8 @@
       const done = busy(yes, 'Moving…');
       try {
         await api('POST', `/api/admin/bookings/${b.id}/reschedule`, { start: chosen });
-        d.close(); toast(`Meeting moved to ${dayName(dateKeyHost(chosen))}, ${fmtHost(chosen)}. ${b.clientName} has been emailed.`); route();
-      } catch (x) { done(); d.querySelector('#mv-err').textContent = x.message; if (x.code === 'slot_taken') loadSlots(); }
+        d.close(); toast(`Meeting moved to ${dayName(dateKeyHost(chosen))}, ${fmtHost(chosen)}.${b.clientEmail ? ` ${b.clientName} has been emailed.` : ''}`); route();
+      } catch (x) { done(); d.querySelector('#mv-err').textContent = MS.errorMessage(x); if (x.code === 'slot_taken') loadSlots(); }
     });
     d.showModal();
     loadSlots();
@@ -445,7 +458,7 @@
       } catch (e) {
         if (e.status === 401) return toSignIn();
         d.innerHTML = `<h2 id="instant-title">Instant meeting</h2>
-          <div class="notice notice-error gap-top" role="alert">${esc(e.message)}</div>
+          <div class="notice notice-error gap-top" role="alert">${esc(MS.errorMessage(e))}</div>
           <div class="form-actions">
             <button type="button" class="btn" data-act="retry">Try again</button>
             <button type="button" class="btn btn-quiet" data-act="close">Close</button>
@@ -463,7 +476,7 @@
       ? (r.by === 'link' ? '<span class="tag good">Booked</span> from a booking link' : '<span class="tag">Scheduled</span> by the admin')
       : r.kind === 'cancelled'
         ? `<span class="tag bad">Cancelled</span> by ${r.by === 'client' ? 'the client' : 'the admin'}`
-        : r.kind === 'rescheduled' ? '<span class="tag">Rescheduled</span> by the admin'
+        : r.kind === 'rescheduled' ? `<span class="tag">Rescheduled</span> by ${r.by === 'client' ? 'the client' : 'the admin'}`
         : '<span class="tag">Link sent</span> by email';
     const meeting = r => r.start
       ? `${esc(MS.fmtDate(r.start, hostTz(), { weekday: 'short', month: 'short', year: 'numeric' }))}<br>${esc(fmtHost(r.start))} to ${esc(fmtHost(r.end))}`
@@ -487,6 +500,11 @@
 
   // ---------- Schedule ----------
   const STRIP_DAYS = 14;
+  // Mirrors MAX_COHOSTS in src/bookings.js.
+  const MAX_COHOSTS = 10;
+  const EMAIL_OK = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const X_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
+  const CHEVRON_DOWN = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6l4.5 4.5L12.5 6"/></svg>';
   async function scheduleView(main, { h = 'h1', types: preloaded } = {}) {
     const types = (preloaded || await api('GET', '/api/admin/types')).filter(t => t.active);
     if (!types.length) {
@@ -508,7 +526,7 @@
               ${Pickers.dateField({ id: 's-date', name: 'date', value: today, min: today, labelId: 's-date-label' })}</div>
             <span class="field-error" data-error-for="date"></span></div>
           <div class="field">
-            <span class="label" id="s-slots-label">Open times (${tzName})</span>
+            <span class="label" id="s-slots-label">Open times (<span id="s-tz-name">${tzName}</span>)</span>
             <div id="s-slots" aria-labelledby="s-slots-label"></div>
             <span class="field-error" data-error-for="start"></span>
           </div>
@@ -516,29 +534,211 @@
         <section class="sched-part" aria-labelledby="sc-title">
           <h2 class="step" id="sc-title"><span aria-hidden="true">2</span>Client</h2>
           <div class="field"><label for="s-name">Client name</label><input id="s-name" name="name" type="text" required maxlength="100" autocomplete="off"><span class="field-error" data-error-for="name"></span></div>
-          <div class="field"><label for="s-email">Client email</label><input id="s-email" name="email" type="email" required maxlength="200" autocomplete="off"><span class="field-error" data-error-for="email"></span></div>
+          <div class="field"><label for="s-email">Client email <span class="hint">(optional)</span></label><input id="s-email" name="email" type="email" maxlength="200" autocomplete="off"><span class="field-error" data-error-for="email"></span></div>
+          <div class="field"><span class="label" id="s-format-label">Meeting type</span>
+            <div class="radio-row" role="radiogroup" aria-labelledby="s-format-label">
+              <label><input type="radio" name="format" value="meet"> Google Meet</label>
+              <label><input type="radio" name="format" value="in_person"> In person</label></div>
+            <span class="field-error" data-error-for="format"></span></div>
+          <div class="field" id="s-location-field" hidden><label for="s-location">Address</label>
+            <input id="s-location" name="location" type="text" maxlength="300" autocomplete="off">
+            <span class="field-error" data-error-for="location"></span></div>
+          <div class="field"><label for="s-cohost">Co-hosts <span class="hint">(optional)</span></label>
+            <div class="cohost-combo" id="s-cohost-combo">
+              <div class="chips-input" id="s-cohosts"><ul class="chips" id="s-cohost-list" aria-label="Co-hosts added"></ul>
+                <input id="s-cohost" name="cohosts" type="email" maxlength="200" autocomplete="off" placeholder="Add co-host email" aria-describedby="s-cohost-hint"
+                  role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="s-cohost-options">
+                <button type="button" class="btn btn-quiet btn-small cohost-add" id="s-cohost-add" disabled>Add</button>
+                <button type="button" class="icon-btn cohost-toggle" id="s-cohost-toggle" aria-label="Show recent co-hosts" title="Recent co-hosts"
+                  aria-controls="s-cohost-options" aria-expanded="false" hidden>${CHEVRON_DOWN}</button></div>
+              <div class="picker-pop cohost-menu" id="s-cohost-menu" hidden>
+                <p class="cohost-menu-label" id="s-cohost-menu-label">Recent co-hosts</p>
+                <ul class="picker-list" role="listbox" id="s-cohost-options" aria-labelledby="s-cohost-menu-label"></ul></div>
+            </div>
+            <span class="hint" id="s-cohost-hint">Type an email and press Add. It is saved to the list on the right, so you can pick it again next time. ${overview.sendInvites
+              ? 'Google emails each one the invitation with the Meet link. In the call, make them co-host from the People list.'
+              : 'They are added to the Google Calendar event. Google invitations are off, so they are not emailed.'}</span>
+            <span class="field-error" data-error-for="cohosts"></span></div>
           <div class="field"><label for="s-tz">Client time zone</label><select id="s-tz" name="timezone">${MS.timeZoneOptions(hostTz())}</select></div>
           <div class="field"><label for="s-notes">Notes <span class="hint">(optional)</span></label><textarea id="s-notes" name="notes" maxlength="1000"></textarea></div>
           <div class="summary" id="s-summary" aria-live="polite"></div>
           <div class="notice notice-error gap-top" role="alert" id="s-err"></div>
-          <div class="form-actions"><button class="btn" type="submit">Schedule and email client</button></div>
+          <div class="form-actions"><button class="btn" type="submit" id="s-submit">Schedule meeting</button></div>
         </section>
       </form>
       <div id="s-result"></div>`;
     const f = document.getElementById('sched');
+    const notesCount = MS.charCount(f.notes);
+    // The client email is optional here: without one the meeting is made, and only the host is emailed.
+    const submitLabel = () => { document.getElementById('s-submit').textContent = f.email.value.trim() ? 'Schedule and email client' : 'Schedule meeting'; };
+    f.email.addEventListener('input', () => { submitLabel(); sync(); });
+    // Co-hosts as chips, like guests in Google Calendar. Add (or Enter, comma, space) adds the typed email,
+    // pasting a list adds each address in it, and Backspace in the empty field removes the last chip.
+    // Recent co-hosts (GET /api/admin/cohosts) open from the toggle right of Add, or by typing, which narrows
+    // them; focusing the field alone opens nothing. A combobox: arrows move (Down also opens), Enter picks,
+    // Escape closes.
+    const cohosts = [];
+    let recent = [], active = -1;
+    // Typing before the list arrives shows the matches as soon as it does; the toggle appears then.
+    api('GET', '/api/admin/cohosts').then(r => { recent = r; sync(); }).catch(e => console.warn('[cohosts] no suggestions:', e.message));
+    const coInput = f.cohosts, coList = document.getElementById('s-cohost-list');
+    const coMenu = document.getElementById('s-cohost-menu'), coOptions = document.getElementById('s-cohost-options');
+    const coAdd = document.getElementById('s-cohost-add'), coToggle = document.getElementById('s-cohost-toggle');
+    const coErr = f.querySelector('[data-error-for="cohosts"]');
+    const coError = (msg = '') => {
+      coErr.textContent = msg;
+      if (msg) coInput.setAttribute('aria-invalid', 'true'); else coInput.removeAttribute('aria-invalid');
+    };
+    const drawCohosts = () => {
+      coList.innerHTML = cohosts.map((e, i) => `<li class="chip"><span>${esc(e)}</span><button type="button" class="chip-x" data-remove="${i}" aria-label="Remove ${esc(e)}">${X_ICON}</button></li>`).join('');
+    };
+    // The recent co-hosts not added yet and not the client; suggestions() narrows them by what is typed.
+    const remaining = () => {
+      const client = f.email.value.trim().toLowerCase();
+      return cohosts.length >= MAX_COHOSTS ? [] : recent.filter(e => !cohosts.includes(e) && e !== client);
+    };
+    const suggestions = () => { const q = coInput.value.trim().toLowerCase(); return remaining().filter(e => e.includes(q)); };
+    function drawMenu(open = true) {
+      const list = open ? suggestions() : [];
+      active = Math.min(active, list.length - 1);
+      coMenu.hidden = !list.length;
+      coInput.setAttribute('aria-expanded', String(list.length > 0));
+      coToggle.setAttribute('aria-expanded', String(list.length > 0));
+      coOptions.innerHTML = list.map((e, i) => `<li role="option" id="s-cohost-opt-${i}" data-email="${esc(e)}" aria-selected="${i === active}"><span>${esc(e)}</span>`
+        + `<button type="button" class="cohost-forget" data-forget="${esc(e)}" tabindex="-1" aria-label="Remove ${esc(e)} from recent co-hosts" title="Remove from recent co-hosts">${X_ICON}</button></li>`).join('');
+      if (active < 0) { coInput.removeAttribute('aria-activedescendant'); return; }
+      coInput.setAttribute('aria-activedescendant', `s-cohost-opt-${active}`);
+      document.getElementById(`s-cohost-opt-${active}`).scrollIntoView({ block: 'nearest' });
+    }
+    const closeMenu = () => { active = -1; drawMenu(false); };
+    // After any change: Add needs something typed; the toggle shows once the list has anyone and is off
+    // when nobody is left to pick; an open list (or typed text) follows the field.
+    const sync = () => {
+      coAdd.disabled = !coInput.value.trim();
+      coToggle.hidden = !recent.length;
+      coToggle.disabled = !remaining().length;
+      if (document.activeElement === coInput && (coInput.value.trim() || !coMenu.hidden)) drawMenu();
+    };
+    // An email added by hand goes into Recent co-hosts at once (POST /api/admin/cohosts), so it can be
+    // picked again before any meeting has invited it. A failed save keeps the chip and says so.
+    function saveCohost(email) {
+      if (recent.includes(email)) return;
+      recent = [email, ...recent];
+      api('POST', '/api/admin/cohosts', { email })
+        .then(r => { recent = r; sync(); })
+        .catch(x => { recent = recent.filter(e => e !== email); sync(); toastError(x); });
+    }
+    // Adds every email in text. On the first bad one it stops, leaves it (and the rest) in the field to
+    // fix and returns false.
+    function addCohosts(text) {
+      const parts = String(text).split(/[\s,;]+/).map(x => x.toLowerCase()).filter(Boolean);
+      for (let i = 0; i < parts.length; i++) {
+        const e = parts[i];
+        const msg = !EMAIL_OK.test(e) ? `"${e}" is not an email address like name@company.com.`
+          : e === f.email.value.trim().toLowerCase() ? 'That is the client\'s email. The client is already invited.'
+          : !cohosts.includes(e) && cohosts.length >= MAX_COHOSTS ? `Add up to ${MAX_COHOSTS} co-hosts.` : '';
+        if (msg) { coInput.value = parts.slice(i).join(', '); coError(msg); drawCohosts(); sync(); return false; }
+        if (!cohosts.includes(e)) cohosts.push(e);
+        saveCohost(e);
+      }
+      coInput.value = ''; active = -1; coError(); drawCohosts(); sync();
+      return true;
+    }
+    coInput.addEventListener('keydown', e => {
+      const n = coOptions.children.length;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        // Down from the field opens the list on its first entry; Up from the first goes back to the field.
+        active = coMenu.hidden ? 0 : e.key === 'ArrowDown' ? Math.min(active + 1, n - 1) : Math.max(active - 1, -1);
+        drawMenu();
+      } else if (e.key === 'Enter') {
+        // Enter here adds; it never submits the form. A highlighted entry wins; a whole email adds as
+        // typed; a part of one ("ravi") takes the first entry it matches, as Google Calendar does.
+        e.preventDefault();
+        const typed = coInput.value.trim();
+        if (!coMenu.hidden && active >= 0) addCohosts(coOptions.children[active].dataset.email);
+        else if (typed && !EMAIL_OK.test(typed) && !coMenu.hidden) addCohosts(coOptions.children[0].dataset.email);
+        else if (typed) addCohosts(typed);
+      } else if (e.key === 'Escape' && !coMenu.hidden) { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+      else if (e.key === 'Tab') closeMenu();
+      // Delete on a highlighted entry removes it from the list, after asking, like its x button.
+      else if (e.key === 'Delete' && !coMenu.hidden && active >= 0) { e.preventDefault(); forgetCohost(coOptions.children[active].dataset.email); }
+      else if ([',', ';', ' '].includes(e.key)) { e.preventDefault(); if (coInput.value.trim()) addCohosts(coInput.value); }
+      else if (e.key === 'Backspace' && !coInput.value && cohosts.length) { cohosts.pop(); coError(); drawCohosts(); sync(); }
+    });
+    // The toggle opens or closes the list. It handles its own focus: the box's click handler below would
+    // otherwise redraw (and so reopen) a list the toggle just closed while text is typed.
+    coToggle.addEventListener('click', e => {
+      e.stopPropagation();
+      const open = coMenu.hidden;
+      coInput.focus();
+      if (open) { active = -1; drawMenu(); } else closeMenu();
+    });
+    coInput.addEventListener('input', () => { if (coErr.textContent) coError(); active = -1; sync(); });
+    // Leaving the field and its list closes the list; a typed email stays in the field until Add (or Schedule).
+    document.getElementById('s-cohost-combo').addEventListener('focusout', e => {
+      if (!e.currentTarget.contains(e.relatedTarget)) closeMenu();
+    });
+    // A pasted list ("Asha <asha@x.com>, ravi@y.com") adds each address; one plain address pastes as text.
+    coInput.addEventListener('paste', e => {
+      const text = e.clipboardData?.getData('text') || '';
+      const found = text.match(/[^\s<>,;"'()]+@[^\s<>,;"'()]+/g);
+      if (!found || (found.length === 1 && found[0] === text.trim())) return;
+      e.preventDefault();
+      addCohosts(found.join(' '));
+    });
+    coAdd.addEventListener('click', () => { if (coInput.value.trim()) addCohosts(coInput.value); });
+    document.getElementById('s-cohosts').addEventListener('click', e => {
+      const x = e.target.closest('[data-remove]');
+      if (x) { cohosts.splice(+x.dataset.remove, 1); coError(); drawCohosts(); }
+      coInput.focus();
+      sync();
+    });
+    // Pressing an entry must not take focus from the field (that would close the list before the click).
+    coMenu.addEventListener('mousedown', e => e.preventDefault());
+    coMenu.addEventListener('click', e => {
+      const x = e.target.closest('[data-forget]');
+      if (x) { forgetCohost(x.dataset.forget); return; }
+      const o = e.target.closest('[role=option]');
+      if (o) addCohosts(o.dataset.email);
+    });
+    // Remove an address from Recent co-hosts, after asking (DELETE /api/admin/cohosts/:email). Meetings it
+    // was invited to keep it, and inviting it to a new meeting suggests it again.
+    async function forgetCohost(email) {
+      const ok = await confirmDialog({ title: `Remove ${email} from recent co-hosts?`,
+        body: 'It is no longer suggested here. Meetings it was invited to are not changed, and adding it again or inviting it to a new meeting brings it back.', yes: 'Remove', no: 'Keep it' });
+      coInput.focus();
+      if (ok) {
+        try { recent = await api('DELETE', `/api/admin/cohosts/${encodeURIComponent(email)}`); toast(`${email} removed from recent co-hosts.`); }
+        catch (x) { toastError(x); }
+      }
+      active = -1;
+      drawMenu();
+      sync();
+    }
     let chosen = null;
     // Until the founder picks a day, the first day with open times is chosen for them (today is often
     // already over or closed). slotsReq drops answers for a day that is no longer the chosen one.
     let pickedDay = false, slotsReq = 0;
     const typeOf = () => types.find(t => t.id === +f.typeId.value);
+    // Days and times show in the Client time zone chosen below (your own zone until it is changed), so the
+    // time clicked is the time the client gets. The summary also gives your own time when it differs.
+    const viewTz = () => f.timezone.value || hostTz();
+    const todayView = () => MS.todayIn(viewTz());
+    const fmtView = iso => MS.fmtTime(iso, viewTz());
+    const dateKeyView = iso => new Intl.DateTimeFormat('en-CA', { timeZone: viewTz(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso));
+    const dayNameView = d => (d === todayView() ? 'Today' : d === addDays(todayView(), 1) ? 'Tomorrow' : MS.fmtDateStr(d));
+    const zone = tz => tz.replace(/_/g, ' ');
 
     function summary() {
       const box = document.getElementById('s-summary');
       const start = chosen;
       if (!start) { box.innerHTML = ''; return; }
       const end = new Date(Date.parse(start) + typeOf().durationMin * 60000).toISOString();
+      const d = dateKeyView(start), name = dayNameView(d), other = viewTz() !== hostTz();
       box.innerHTML = `<p class="kicker">You are booking</p><p><strong>${esc(typeOf().title)}</strong></p>
-        <p>${esc(dayName(dateKeyHost(start)))}${dayName(dateKeyHost(start)) === MS.fmtDateStr(dateKeyHost(start)) ? '' : `, ${esc(MS.fmtDateStr(dateKeyHost(start)))}`}, ${esc(fmtHost(start))} to ${esc(fmtHost(end))}</p>`;
+        <p>${esc(name)}${name === MS.fmtDateStr(d) ? '' : `, ${esc(MS.fmtDateStr(d))}`}, ${esc(fmtView(start))} to ${esc(fmtView(end))}${other ? ` (${esc(zone(viewTz()))})` : ''}</p>
+        ${other ? `<p class="hint">Your time: ${esc(MS.fmtDate(start, hostTz()))}, ${esc(fmtHost(start))} to ${esc(fmtHost(end))} (${esc(zone(hostTz()))})</p>` : ''}`;
     }
 
     // Two weeks of days with their number of open times, so the founder can see at a glance where there is room.
@@ -547,10 +747,11 @@
       // Day-shaped placeholders; .sk-soft keeps them invisible for a moment so quick loads do not flash.
       strip.innerHTML = `<div class="sk-soft day-skel" aria-hidden="true">${'<div class="sk sk-day-btn"></div>'.repeat(STRIP_DAYS)}</div>`;
       try {
-        const r = await api('GET', `/api/admin/availability?typeId=${f.typeId.value}&from=${today}&to=${addDays(today, STRIP_DAYS - 1)}&tz=${encodeURIComponent(hostTz())}`);
+        const first = todayView();
+        const r = await api('GET', `/api/admin/availability?typeId=${f.typeId.value}&from=${first}&to=${addDays(first, STRIP_DAYS - 1)}&tz=${encodeURIComponent(viewTz())}`);
         const now = Date.now();
         strip.innerHTML = Array.from({ length: STRIP_DAYS }, (_, i) => {
-          const d = addDays(today, i);
+          const d = addDays(first, i);
           const open = (r.days[d] || []).filter(s => Date.parse(s) > now).length;
           const dt = new Date(d + 'T12:00:00Z');
           return `<button type="button" class="day-btn${open ? '' : ' is-closed'}" data-date="${d}" aria-pressed="${d === f.date.value}">
@@ -562,11 +763,12 @@
           const first = strip.querySelector('.day-btn:not(.is-closed)');
           if (first) { f.date.value = first.dataset.date; Pickers.refresh(f.date); markDay(); loadSlots(); }
         }
-      } catch (e) { strip.innerHTML = `<p class="field-error">${esc(e.message)}</p>`; }
+      } catch (e) { strip.innerHTML = `<p class="field-error">${esc(MS.errorMessage(e))}</p>`; }
     }
     const markDay = () => document.querySelectorAll('#s-days .day-btn').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.date === f.date.value)));
 
-    async function loadSlots() {
+    // keep: a time already chosen, picked again when it is still open (after the time zone changes).
+    async function loadSlots(keep = null) {
       chosen = null; summary();
       const req = ++slotsReq;
       const box = document.getElementById('s-slots');
@@ -574,13 +776,14 @@
       if (!date) { box.innerHTML = '<p class="hint">Choose a date.</p>'; return; }
       box.innerHTML = `<div class="slot-pick sk-soft" aria-hidden="true">${'<div class="sk sk-time"></div>'.repeat(8)}</div>`;
       try {
-        const r = await api('GET', `/api/admin/availability?typeId=${f.typeId.value}&from=${date}&to=${date}&tz=${encodeURIComponent(hostTz())}`);
+        const r = await api('GET', `/api/admin/availability?typeId=${f.typeId.value}&from=${date}&to=${date}&tz=${encodeURIComponent(viewTz())}`);
         if (req !== slotsReq) return;
         const slots = (r.days[date] || []).filter(s => Date.parse(s) > Date.now());
         box.innerHTML = slots.length
-          ? `<div class="slot-pick" role="group">${slots.map(s => `<button type="button" class="time-btn" data-time="${s}" aria-pressed="false">${esc(fmtHost(s))}</button>`).join('')}</div>`
+          ? `<div class="slot-pick" role="group">${slots.map(s => `<button type="button" class="time-btn" data-time="${s}" aria-pressed="${s === keep}">${esc(fmtView(s))}</button>`).join('')}</div>`
           : '<p class="hint">No open times on this day.</p>';
-      } catch (e) { if (req === slotsReq) box.innerHTML = `<p class="field-error">${esc(e.message)}</p>`; }
+        if (keep && slots.includes(keep)) { chosen = keep; summary(); }
+      } catch (e) { if (req === slotsReq) box.innerHTML = `<p class="field-error">${esc(MS.errorMessage(e))}</p>`; }
     }
     document.getElementById('s-days').addEventListener('click', e => {
       const b = e.target.closest('.day-btn'); if (!b) return;
@@ -594,7 +797,31 @@
       summary();
     });
     f.date.addEventListener('change', () => { pickedDay = true; markDay(); loadSlots(); });
-    f.typeId.addEventListener('change', () => { loadDays(); loadSlots(); });
+    // Meeting type: the link's own to start with (Google Meet for a "Client chooses" link). In person shows
+    // the address, the link's to start with, editable for this one meeting.
+    const locField = document.getElementById('s-location-field');
+    const formatOf = () => f.querySelector('input[name=format]:checked')?.value || 'meet';
+    const showLocation = () => { locField.hidden = formatOf() !== 'in_person'; };
+    function applyTypeFormat() {
+      const t = typeOf();
+      f.querySelector(`input[name=format][value="${t.format === 'in_person' ? 'in_person' : 'meet'}"]`).checked = true;
+      f.location.value = t.address || '';
+      showLocation();
+    }
+    f.querySelectorAll('input[name=format]').forEach(r => r.addEventListener('change', () => { showLocation(); if (formatOf() === 'in_person' && !f.location.value) f.location.focus(); }));
+    applyTypeFormat();
+    f.typeId.addEventListener('change', () => { applyTypeFormat(); loadDays(); loadSlots(); });
+    // Another client time zone: days and times again in that zone. A time already picked stays picked,
+    // on the day it falls on there.
+    f.timezone.addEventListener('change', () => {
+      const keep = chosen;
+      document.getElementById('s-tz-name').textContent = zone(viewTz());
+      f.date.dataset.min = todayView();
+      if (keep) f.date.value = dateKeyView(keep);
+      else if (f.date.value < todayView()) f.date.value = todayView();
+      Pickers.refresh(f.date);
+      loadDays(); loadSlots(keep);
+    });
     loadDays(); loadSlots();
     f.addEventListener('submit', async e => {
       e.preventDefault();
@@ -604,23 +831,35 @@
       if (!f.date.value) errs.date = 'Choose a date.';
       if (!start) errs.start = 'Choose an open time.';
       if (!f.name.value.trim()) errs.name = 'Enter the client name.';
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f.email.value.trim())) errs.email = 'Enter a valid email address.';
+      if (f.email.value.trim() && !EMAIL_OK.test(f.email.value.trim())) errs.email = 'Enter a valid email address, or leave it blank.';
+      // An email still typed in Co-hosts counts, as Google Calendar does with a typed guest.
+      if (coInput.value.trim() && !addCohosts(coInput.value)) errs.cohosts = coErr.textContent;
+      if (formatOf() === 'in_person' && !f.location.value.trim()) errs.location = 'Enter the address.';
       if (Object.keys(errs).length) return MS.showFieldErrors(f, errs);
       MS.showFieldErrors(f, {});
       const done = busy(f.querySelector('button[type=submit]'), 'Scheduling…');
       try {
-        const b = await api('POST', '/api/admin/bookings', { typeId: +f.typeId.value, start, name: f.name.value, email: f.email.value, notes: f.notes.value, timezone: f.timezone.value });
+        const b = await api('POST', '/api/admin/bookings', { typeId: +f.typeId.value, start, name: f.name.value, email: f.email.value, notes: f.notes.value, timezone: f.timezone.value, cohosts,
+          format: formatOf(), location: formatOf() === 'in_person' ? f.location.value : undefined });
+        const coText = esc(b.cohosts.join(', '));
         done();
         document.getElementById('s-result').innerHTML = `<div class="notice notice-ok block reveal" role="status">
-          Scheduled ${esc(b.title)} with ${esc(b.clientName)} on ${esc(MS.fmtDate(b.start, hostTz()))} at ${esc(fmtHost(b.start))}.
-          ${b.meetLink ? `Meet link: <a href="${esc(b.meetLink)}" target="_blank" rel="noopener">${esc(b.meetLink)}</a>.` : 'Simulation mode: no Meet link was created.'}
-          The confirmation email is on its way to ${esc(b.clientEmail)}. <a href="#bookings">See it in Bookings</a>.</div>`;
-        f.name.value = ''; f.email.value = ''; f.notes.value = '';
+          Scheduled ${esc(b.title)} with ${esc(b.clientName)} on ${esc(MS.fmtDate(b.start, hostTz()))} at ${esc(fmtHost(b.start))}${b.clientTimezone !== hostTz() ? ` your time (${esc(MS.fmtTime(b.start, b.clientTimezone))} for the client, ${esc(zone(b.clientTimezone))})` : ''}.
+          ${b.format === 'in_person' ? `In person at ${esc(b.location)}.`
+            : b.meetLink ? `Meet link: <a href="${esc(b.meetLink)}" target="_blank" rel="noopener">${esc(b.meetLink)}</a>.` : 'Simulation mode: no Meet link was created.'}
+          ${b.clientEmail ? `The confirmation email is on its way to ${esc(b.clientEmail)}.` : 'No client email was given, so the client was not emailed.'}
+          ${!b.cohosts.length ? '' : !overview.googleConnected ? `Co-hosts saved (${coText}); simulation mode sends them no invitation.`
+            : overview.sendInvites ? `Google is sending the invitation to ${coText}.` : `Co-hosts added to the Calendar event, not emailed: ${coText}.`}
+          <a href="#bookings">See it in Bookings</a>.</div>`;
+        f.name.value = ''; f.email.value = ''; f.notes.value = ''; notesCount(); submitLabel();
+        // The co-hosts just invited head the suggestions, as GET /api/admin/cohosts would now list them.
+        recent = [...new Set([...b.cohosts, ...recent])];
+        cohosts.length = 0; coInput.value = ''; drawCohosts(); sync(); applyTypeFormat();
         loadDays(); loadSlots();
       } catch (err) {
         done();
         if (err.fields) return MS.showFieldErrors(f, err.fields);
-        document.getElementById('s-err').textContent = err.message;
+        document.getElementById('s-err').textContent = MS.errorMessage(err);
         if (err.status === 409) { loadDays(); loadSlots(); }
       }
     });
@@ -639,11 +878,15 @@
         <form class="box week-box" id="week" novalidate>
           <ul class="week">${DAYS.map(([n, name]) => {
             const r = hours.filter(h => h.weekday === n);
+            const cap = (overview.settings.daily_limits || {})[n];
             return `<li data-day="${n}">
               <label class="check"><input type="checkbox" ${r.length ? 'checked' : ''} data-act="toggle-day"> ${name}</label>
               <div><div class="ranges">${r.length ? r.map(x => rangeRow(x.start, x.end)).join('') : '<p class="closed">Unavailable</p>'}</div>
                 <button type="button" class="linklike gap-top" data-act="add-range" ${r.length ? '' : 'hidden'}>Add hours</button></div>
+              <div class="day-limit" ${r.length ? '' : 'hidden'}><label for="lim-${n}">Meetings per day</label>
+                <input id="lim-${n}" type="number" inputmode="numeric" min="1" max="100" step="1" placeholder="No limit" value="${cap ?? ''}" data-k="limit" aria-describedby="lim-hint"></div>
             </li>`; }).join('')}</ul>
+          <p class="week-hint" id="lim-hint">Meetings per day: once a day has that many bookings, clients see no more times on it. Blank means no limit.</p>
           <p class="gap-top"><button type="button" class="linklike" data-act="copy-monday">Copy Monday's hours to Tuesday to Friday</button></p>
           <div class="notice notice-error gap-top" role="alert" id="wk-err"></div>
           <div class="form-actions"><button class="btn" type="submit">Save weekly hours</button></div>
@@ -678,11 +921,14 @@
     week.addEventListener('click', e => {
       if (e.target.dataset.act === 'copy-monday') {
         const mon = readRanges(week.querySelector('li[data-day="1"]'));
+        const monCap = week.querySelector('#lim-1').value;
         for (const n of [2, 3, 4, 5]) {
           const li = week.querySelector(`li[data-day="${n}"]`);
           li.querySelector('[data-act=toggle-day]').checked = mon.length > 0;
           li.querySelector('.ranges').innerHTML = mon.length ? mon.map(r => rangeRow(r.start, r.end)).join('') : '<p class="closed">Unavailable</p>';
           li.querySelector('[data-act=add-range]').hidden = !mon.length;
+          li.querySelector('.day-limit').hidden = !mon.length;
+          li.querySelector('[data-k=limit]').value = monCap;
         }
         toast('Copied. Save weekly hours to keep it.');
         return;
@@ -692,7 +938,7 @@
       if (e.target.dataset.act === 'rm-range') {
         const ranges = li.querySelector('.ranges');
         e.target.closest('.range').remove();
-        if (!ranges.querySelector('.range')) { ranges.innerHTML = '<p class="closed">Unavailable</p>'; li.querySelector('[data-act=toggle-day]').checked = false; li.querySelector('[data-act=add-range]').hidden = true; }
+        if (!ranges.querySelector('.range')) { ranges.innerHTML = '<p class="closed">Unavailable</p>'; li.querySelector('[data-act=toggle-day]').checked = false; li.querySelector('[data-act=add-range]').hidden = true; li.querySelector('.day-limit').hidden = true; }
       }
     });
     week.addEventListener('change', e => {
@@ -700,15 +946,26 @@
       const li = e.target.closest('li');
       li.querySelector('.ranges').innerHTML = e.target.checked ? rangeRow() : '<p class="closed">Unavailable</p>';
       li.querySelector('[data-act=add-range]').hidden = !e.target.checked;
+      li.querySelector('.day-limit').hidden = !e.target.checked;
     });
     week.addEventListener('submit', async e => {
       e.preventDefault();
-      const hoursOut = [];
-      for (const li of week.querySelectorAll('li[data-day]')) for (const r of readRanges(li)) hoursOut.push({ weekday: +li.dataset.day, ...r });
+      const hoursOut = [], limits = {};
       const err = document.getElementById('wk-err'); err.textContent = '';
+      for (const li of week.querySelectorAll('li[data-day]')) {
+        const ranges = readRanges(li), input = li.querySelector('[data-k=limit]'), v = input.value.trim();
+        for (const r of ranges) hoursOut.push({ weekday: +li.dataset.day, ...r });
+        const bad = ranges.length > 0 && v !== '' && !(Number.isInteger(+v) && +v >= 1 && +v <= 100);
+        input.setAttribute('aria-invalid', String(bad));
+        if (bad) { err.textContent = 'Meetings per day must be a whole number from 1 to 100, or left blank for no limit.'; input.focus(); return; }
+        limits[li.dataset.day] = ranges.length && v !== '' ? +v : null;
+      }
       const done = busy(week.querySelector('button[type=submit]'), 'Saving…');
-      try { await api('PUT', '/api/admin/weekly-hours', { hours: hoursOut }); done(); toast('Weekly hours saved.'); }
-      catch (x) { done(); err.textContent = x.message; }
+      try {
+        const r = await api('PUT', '/api/admin/weekly-hours', { hours: hoursOut, limits });
+        overview.settings.daily_limits = r.limits;
+        done(); toast('Weekly hours saved.');
+      } catch (x) { done(); err.textContent = MS.errorMessage(x); }
     });
 
     const ov = document.getElementById('ov');
@@ -725,26 +982,62 @@
       const blocked = ov.mode.value === 'blocked';
       const done = busy(ov.querySelector('button[type=submit]'), 'Saving…');
       try { await api('PUT', `/api/admin/overrides/${ov.date.value}`, blocked ? { blocked: true } : { ranges: readRanges(ov) }); toast('Date saved.'); route(); }
-      catch (x) { done(); err.textContent = x.message; }
+      catch (x) { done(); err.textContent = MS.errorMessage(x); }
     });
     main.querySelectorAll('[data-rm-date]').forEach(b => b.addEventListener('click', async () => {
       const ok = await confirmDialog({ title: `Remove ${MS.fmtDateStr(b.dataset.rmDate, { year: 'numeric' })}?`, body: 'The special hours for this date are removed and your weekly hours apply to it again.', yes: 'Remove date', no: 'Keep it' });
       if (!ok) return;
       const done = busy(b, 'Removing…');
       try { await api('DELETE', `/api/admin/overrides/${b.dataset.rmDate}`); toast('Date removed. Weekly hours apply again.'); route(); }
-      catch (x) { done(); toast(x.message); }
+      catch (x) { done(); toastError(x); }
     }));
   }
 
   // ---------- Meeting links ----------
+  // Mirrors slugify in src/server.js: what the server makes of the Link ending (or of the Name when it is blank).
+  const slugify = s => String(s).toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/, '');
+  // Under Link ending: the link clients will get, following the Name and Link ending fields as they are typed.
+  // An existing link keeps its private code; a new one gets its code when it is saved.
+  function wireLinkPreview(form, t) {
+    const out = form.querySelector('[data-link-preview]');
+    const key = t?.slug?.split('-').pop();
+    const base = overview.clientBaseUrl.replace(/^https?:\/\//, '');
+    const draw = () => {
+      const ending = slugify(form.slug.value || form.title.value);
+      out.textContent = !ending ? 'Use letters and numbers.'
+        : key ? `Clients get ${base}/${ending}-${key}. Links you sent before keep working.`
+        : `Clients get ${base}/${ending}- and a private code, added when you save.`;
+    };
+    form.title.addEventListener('input', draw);
+    form.slug.addEventListener('input', draw);
+    draw();
+  }
+  // The link form: its link preview, and the Address field shown while the meeting type is not Google Meet.
+  function wireTypeForm(form, t) {
+    wireLinkPreview(form, t);
+    const addr = form.querySelector('[data-address-field]');
+    form.format.addEventListener('change', () => {
+      addr.hidden = form.format.value === 'meet';
+      if (!addr.hidden && !form.address.value) form.address.focus();
+    });
+  }
   function typeForm(t = {}) {
     const id = t.id || 'new';
     return `<form class="inline-form" data-type-form="${id}" novalidate>
       <div class="grid-2">
         <div class="field"><label for="tf-title-${id}">Name</label><input id="tf-title-${id}" name="title" type="text" maxlength="80" value="${esc(t.title || '')}" required><span class="field-error" data-error-for="title"></span></div>
-        <div class="field"><label for="tf-slug-${id}">Link ending</label><input id="tf-slug-${id}" name="slug" type="text" maxlength="60" value="${esc(t.linkName || '')}" placeholder="made from the name"><span class="field-error" data-error-for="slug"></span></div>
+        <div class="field"><label for="tf-slug-${id}">Link ending</label><input id="tf-slug-${id}" name="slug" type="text" maxlength="60" value="${esc(t.linkName || '')}" placeholder="made from the name" aria-describedby="tf-slug-hint-${id}"><span class="hint" id="tf-slug-hint-${id}" data-link-preview aria-live="polite"></span><span class="field-error" data-error-for="slug"></span></div>
         <div class="field"><label for="tf-dur-${id}">Length (minutes)</label><input id="tf-dur-${id}" name="durationMin" type="number" min="5" max="480" step="5" value="${t.durationMin || 30}" required><span class="field-error" data-error-for="durationMin"></span></div>
         <div class="field"><label for="tf-buf-${id}">Gap before and after (minutes)</label><input id="tf-buf-${id}" name="bufferMin" type="number" min="0" max="240" step="5" value="${t.bufferMin ?? 10}"><span class="field-error" data-error-for="bufferMin"></span></div>
+      </div>
+      <div class="grid-2">
+        <div class="field"><label for="tf-format-${id}">Meeting type</label>
+          <select id="tf-format-${id}" name="format">${Object.entries({ meet: 'Google Meet', in_person: 'In person', choice: 'Client chooses' })
+            .map(([v, l]) => `<option value="${v}"${(t.format || 'meet') === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
+          <span class="field-error" data-error-for="format"></span></div>
+        <div class="field" data-address-field${(t.format || 'meet') === 'meet' ? ' hidden' : ''}><label for="tf-addr-${id}">Address</label>
+          <input id="tf-addr-${id}" name="address" type="text" maxlength="300" value="${esc(t.address || '')}" placeholder="Where in-person meetings take place">
+          <span class="field-error" data-error-for="address"></span></div>
       </div>
       <div class="field"><label for="tf-desc-${id}">Description shown to clients</label><textarea id="tf-desc-${id}" name="description" maxlength="500">${esc(t.description || '')}</textarea></div>
       <div class="notice notice-error gap-top" role="alert" data-err></div>
@@ -774,7 +1067,7 @@
             <span class="type-icon">${ICON.clock}</span>
             <div class="type-head-text">
               <p class="type-title">${esc(t.title)}</p>
-              <p class="type-meta">${t.durationMin} min${t.bufferMin ? `<span class="sep">${t.bufferMin} min gap</span>` : ''}${t.active ? '' : '<span class="tag">Off</span>'}</p>
+              <p class="type-meta">${t.durationMin} min${t.bufferMin ? `<span class="sep">${t.bufferMin} min gap</span>` : ''}<span class="sep">${FORMAT_LABEL[t.format] || FORMAT_LABEL.meet}</span>${t.active ? '' : '<span class="tag">Off</span>'}</p>
             </div>
             <button type="button" class="switch" role="switch" aria-checked="${t.active}" aria-label="Link on" title="${t.active ? 'Turn off' : 'Turn on'}" data-act="toggle"></button>
           </div>
@@ -798,7 +1091,8 @@
 
     const byId = id => types.find(t => t.id === +id);
     async function saveType(form, t) {
-      const body = { title: form.title.value, slug: form.slug.value, durationMin: +form.durationMin.value, bufferMin: +form.bufferMin.value, description: form.description.value, active: t ? t.active : true };
+      const body = { title: form.title.value, slug: form.slug.value, durationMin: +form.durationMin.value, bufferMin: +form.bufferMin.value, description: form.description.value,
+        format: form.format.value, address: form.address.value, active: t ? t.active : true };
       const done = busy(form.querySelector('button[type=submit]'), 'Saving…');
       try { await api(t ? 'PUT' : 'POST', t ? `/api/admin/types/${t.id}` : '/api/admin/types', body); toast(t ? 'Meeting type saved.' : 'Meeting type created.'); route(); }
       catch (e) { done(); if (e.fields) MS.showFieldErrors(form, e.fields); form.querySelector('[data-err]').textContent = e.fields ? '' : e.message; }
@@ -826,6 +1120,7 @@
         const slot = li.querySelector('[data-slot]');
         slot.innerHTML = act === 'edit' ? typeForm(t) : sendForm(t);
         const form = slot.querySelector('form'); form.querySelector('input').focus();
+        if (act === 'edit') wireTypeForm(form, t);
         form.addEventListener('submit', async ev => {
           ev.preventDefault();
           if (act === 'edit') return saveType(form, t);
@@ -835,14 +1130,14 @@
             const r = await api('POST', `/api/admin/types/${t.id}/send-link`, { email: form.email.value, name: form.name.value, message: form.message.value });
             if (r.status === 'sent') { toast(r.simulated ? 'Simulation mode: email logged, not sent.' : `Link sent to ${form.email.value}.`); form.remove(); }
             else { done(); form.querySelector('[data-err]').textContent = `Gmail did not accept the email: ${r.error || 'unknown error'}. It will retry automatically; see Email activity.`; }
-          } catch (x) { done(); form.querySelector('[data-err]').textContent = x.message; }
+          } catch (x) { done(); form.querySelector('[data-err]').textContent = MS.errorMessage(x); }
         });
       }
       if (act === 'toggle') {
         if (t.active && !await confirmDialog({ title: `Turn off "${t.title}"?`, body: 'Clients who open this link see a not-active message and cannot book until you turn it on again.', yes: 'Turn off', no: 'Keep it on' })) return;
         btn.disabled = true; btn.setAttribute('aria-busy', 'true');
         try { await api('PUT', `/api/admin/types/${t.id}`, { ...t, active: !t.active }); toast(t.active ? 'Turned off. The link now shows a not-active message.' : 'Turned on.'); route(); }
-        catch (x) { btn.disabled = false; btn.removeAttribute('aria-busy'); toast(x.message); }
+        catch (x) { btn.disabled = false; btn.removeAttribute('aria-busy'); toastError(x); }
       }
       if (act === 'delete') {
         const ok = await confirmDialog({ title: `Delete "${t.title}"?`, body: 'The link stops working at once and leaves this list. Meetings already booked through it stay booked and keep their history.', yes: 'Delete link', no: 'Keep it' });
@@ -850,13 +1145,14 @@
         btn.disabled = true; btn.setAttribute('aria-busy', 'true');
         const done = () => { btn.disabled = false; btn.removeAttribute('aria-busy'); };
         try { await api('DELETE', `/api/admin/types/${t.id}`); toast('Booking link deleted.'); route(); }
-        catch (x) { done(); toast(x.message); }
+        catch (x) { done(); toastError(x); }
       }
     });
     document.getElementById('new-type').addEventListener('click', () => {
       const slot = document.getElementById('new-slot');
       slot.innerHTML = typeForm();
       const form = slot.querySelector('form'); form.querySelector('input').focus();
+      wireTypeForm(form, null);
       form.addEventListener('submit', ev => { ev.preventDefault(); saveType(form, null); });
     });
   }
@@ -934,7 +1230,7 @@
         min_notice_min: Math.round(+f.min_notice_min.value * 60), window_days: +f.window_days.value, slot_interval_min: +f.slot_interval_min.value };
       const done = busy(f.querySelector('button[type=submit]'), 'Saving…');
       try { await api('PUT', '/api/admin/settings', body); done(); toast('Settings saved. New reminder times apply to new bookings.'); overview = await api('GET', '/api/admin/overview'); }
-      catch (x) { done(); if (x.fields) MS.showFieldErrors(f, x.fields); document.getElementById('st-err').textContent = x.message; }
+      catch (x) { done(); if (x.fields) MS.showFieldErrors(f, x.fields); document.getElementById('st-err').textContent = MS.errorMessage(x); }
     });
   }
 
@@ -1038,13 +1334,13 @@
       if (act === 'g-check') {
         const done = busy(b, 'Checking…');
         try { const r = await api('POST', '/api/admin/google/check'); toast(r.ok ? 'Google works: the calendar can be read.' : 'The check failed. See the message above.'); route(); }
-        catch (x) { done(); toast(x.message); }
+        catch (x) { done(); toastError(x); }
       }
       if (act === 'g-disconnect') {
         if (!await confirmDialog({ title: 'Disconnect Google?', body: `Meetings and emails stop using ${g.account}. You will need to connect a Google account again before using the panel. Meetings already in Google Calendar stay there.`, yes: 'Disconnect', no: 'Stay connected' })) return;
         const done = busy(b, 'Disconnecting…');
         try { await api('POST', '/api/admin/google/disconnect'); location.reload(); }
-        catch (x) { done(); toast(x.message); }
+        catch (x) { done(); toastError(x); }
       }
     });
   }
@@ -1055,7 +1351,8 @@
     try { overview = await api('GET', '/api/admin/overview'); }
     catch (e) {
       if (e.status === 401) return toSignIn();
-      app.innerHTML = `<main id="main" class="signin-wrap"><div class="notice notice-error" role="alert">${esc(e.message)}</div></main>`;
+      app.innerHTML = `<main id="main" class="signin-wrap">${MS.errorState(e, { title: e.retryable ? "Couldn't open Meetings" : undefined })}</main>`;
+      app.querySelector('[data-act=retry]')?.addEventListener('click', () => location.reload());
       return;
     }
     if (overview.google.required) return renderConnectStep();
@@ -1077,5 +1374,22 @@
     }
     if (overview && document.getElementById('main')?.classList.contains('panel')) route().then(() => { if (!location.hash.includes('/')) document.getElementById('main')?.focus({ preventScroll: true }); });
   });
+  // Offline: a bar at the top says so while it lasts (nothing can be saved meanwhile). Back online, the
+  // section on screen is read again (or the panel starts, if it could not), and a snackbar says so.
+  const netBar = document.createElement('div');
+  netBar.className = 'net-banner'; netBar.setAttribute('role', 'status'); netBar.hidden = navigator.onLine !== false;
+  netBar.textContent = "You're offline. Changes can't be saved until you're back online.";
+  document.body.prepend(netBar);
+  window.addEventListener('offline', () => { netBar.hidden = false; });
+  window.addEventListener('online', () => {
+    netBar.hidden = true;
+    toast("You're back online.");
+    if (!overview) boot();
+    else if (document.getElementById('main')?.classList.contains('panel')) route();
+  });
+  // The last net: a failure nothing above caught still tells the person once, in plain words (the
+  // details go to the console), instead of a button that silently does nothing.
+  window.addEventListener('unhandledrejection', e => toastError(e.reason));
+  window.addEventListener('error', e => { if (e.error) toastError(e.error); });
   boot();
 })();

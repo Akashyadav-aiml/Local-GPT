@@ -21,7 +21,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import clsx from "clsx";
-import { CalendarClock, CalendarPlus, RefreshCw, Settings2, Video } from "lucide-react";
+import { CalendarClock, CalendarPlus, Loader2, RefreshCw, Settings2, Video, WifiOff } from "lucide-react";
 
 import { useTheme } from "@/lib/theme";
 import { isNativeApp } from "@/lib/native/capacitor";
@@ -45,6 +45,7 @@ export default function MeetingsPage() {
   const [status, setStatus] = useState<Status>("checking");
   const [native, setNative] = useState(false);
   const [info, setInfo] = useState<Overview | null>(null);
+  const [offline, setOffline] = useState(false);
   // Strict Mode runs effects twice in dev; the second run would read the
   // address this one already cleaned and drop the result.
   const handedOver = useRef(false);
@@ -63,19 +64,32 @@ export default function MeetingsPage() {
     setNative(isNativeApp());
   }, []);
 
-  // A stopped scheduler would otherwise show the proxy's error page in the frame.
+  // A stopped scheduler would otherwise show the proxy's error page in the frame. The check gives up
+  // after 15 s (a phone on a weak signal), and runs again by itself when the connection comes back.
   const check = useCallback(async () => {
     setStatus("checking");
+    setOffline(typeof navigator !== "undefined" && navigator.onLine === false);
     try {
-      const r = await fetch("/meet/api/public/config", { cache: "no-store" });
+      const r = await fetch("/meet/api/public/config", { cache: "no-store", signal: AbortSignal.timeout(15000) });
       setStatus(r.ok ? "ready" : "down");
     } catch {
+      setOffline(typeof navigator !== "undefined" && navigator.onLine === false);
       setStatus("down");
     }
   }, []);
   useEffect(() => {
     check();
   }, [check]);
+  useEffect(() => {
+    const back = () => { if (status === "down") check(); };
+    const gone = () => setOffline(true);
+    window.addEventListener("online", back);
+    window.addEventListener("offline", gone);
+    return () => {
+      window.removeEventListener("online", back);
+      window.removeEventListener("offline", gone);
+    };
+  }, [check, status]);
 
   // Google status for the header. Read again on every frame load, because
   // connecting, reconnecting and disconnecting all reload the panel.
@@ -140,15 +154,17 @@ export default function MeetingsPage() {
             </div>
             <div className="min-w-0">
               <h1 className="text-lg font-semibold text-text-primary tracking-tight">Meetings</h1>
-              <p className="text-xs text-text-tertiary truncate">
+              <p className="hidden sm:block text-xs text-text-tertiary truncate">
                 Google Meet · booking links · scheduling · reminders
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2 min-w-0">
+          {/* On phones the shortcuts shrink to icons (Instant) and a short label (Schedule), with
+              finger-sized tap areas; from sm up they read in full. */}
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             {statusLabel && (
               <span
-                className="inline-flex items-center gap-1.5 min-w-0 max-w-[260px] text-xs text-text-secondary"
+                className="inline-flex items-center gap-1.5 min-w-0 max-w-[120px] sm:max-w-[260px] text-xs text-text-secondary"
                 title={statusLabel}
               >
                 <span
@@ -166,10 +182,11 @@ export default function MeetingsPage() {
                 type="button"
                 onClick={() => openSection("instant")}
                 title="Start a Google Meet now and copy its link"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium border border-border-subtle text-text-primary hover:bg-bg-elevated transition-colors"
+                aria-label="Instant meeting"
+                className="inline-flex items-center justify-center gap-1.5 min-h-10 min-w-10 sm:min-h-0 sm:min-w-0 px-2.5 sm:px-3 py-1.5 rounded-lg text-sm font-medium border border-border-subtle text-text-primary hover:bg-bg-elevated transition-colors"
               >
                 <Video size={15} />
-                Instant meeting
+                <span className="hidden sm:inline">Instant meeting</span>
               </button>
             )}
             {usable && (
@@ -177,10 +194,11 @@ export default function MeetingsPage() {
                 type="button"
                 onClick={() => openSection("schedule")}
                 title="Schedule a meeting"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium bg-text-accent text-bg-base hover:opacity-90 transition-opacity"
+                className="inline-flex items-center justify-center gap-1.5 min-h-10 sm:min-h-0 px-3 py-1.5 rounded-lg text-sm font-medium bg-text-accent text-bg-base hover:opacity-90 transition-opacity"
               >
                 <CalendarPlus size={15} />
-                Schedule meeting
+                <span className="sm:hidden">Schedule</span>
+                <span className="hidden sm:inline">Schedule meeting</span>
               </button>
             )}
             {usable && (
@@ -189,7 +207,7 @@ export default function MeetingsPage() {
                 onClick={() => openSection("settings")}
                 title="Meeting settings"
                 aria-label="Meeting settings"
-                className="p-2 rounded-lg text-text-tertiary hover:bg-bg-elevated hover:text-text-primary transition-colors"
+                className="inline-flex items-center justify-center min-h-10 min-w-10 sm:min-h-0 sm:min-w-0 p-2 rounded-lg text-text-tertiary hover:bg-bg-elevated hover:text-text-primary transition-colors"
               >
                 <Settings2 size={16} />
               </button>
@@ -208,28 +226,26 @@ export default function MeetingsPage() {
       {/* Body */}
       {status === "down" ? (
         <div className="flex-1 overflow-y-auto bg-bg-base">
-          <div className="max-w-2xl mx-auto p-4 md:p-6">
-            <section className="rounded-lg border border-border-subtle bg-bg-surface p-4">
-              <div className="flex items-start gap-3">
-                <span className="mt-0.5 shrink-0 text-text-tertiary">
-                  <CalendarClock size={18} />
-                </span>
-                <div className="min-w-0 flex-1">
-                  <h2 className="text-sm font-semibold text-text-primary">
-                    The meeting scheduler is not running
-                  </h2>
-                  <p className="mt-1 text-[13px] text-text-tertiary leading-relaxed">
-                    Ask an admin to start it, then try again.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={check}
-                  className="shrink-0 h-9 px-4 rounded-full border border-border-subtle bg-bg-elevated text-text-secondary hover:text-text-primary hover:bg-bg-base transition-colors text-sm font-medium inline-flex items-center gap-2"
-                >
-                  <RefreshCw size={14} /> Try again
-                </button>
-              </div>
+          <div className="max-w-md mx-auto p-4 md:p-6">
+            <section className="mt-6 rounded-lg border border-border-subtle bg-bg-surface p-6 text-center" role="alert">
+              <span className="mx-auto w-12 h-12 rounded-full bg-bg-elevated flex items-center justify-center text-text-tertiary">
+                {offline ? <WifiOff size={22} /> : <CalendarClock size={22} />}
+              </span>
+              <h2 className="mt-4 text-base font-semibold text-text-primary">
+                {offline ? "You're offline" : "Meetings is not available right now"}
+              </h2>
+              <p className="mt-1 text-[13px] text-text-tertiary leading-relaxed">
+                {offline
+                  ? "Check your internet connection. Meetings opens again by itself when you're back online."
+                  : "Please try again in a minute. If it keeps happening, tell your admin."}
+              </p>
+              <button
+                type="button"
+                onClick={check}
+                className="mt-5 h-10 px-5 rounded-full border border-border-subtle bg-bg-elevated text-text-secondary hover:text-text-primary hover:bg-bg-base transition-colors text-sm font-medium inline-flex items-center gap-2"
+              >
+                <RefreshCw size={14} /> Try again
+              </button>
             </section>
           </div>
         </div>
@@ -242,7 +258,8 @@ export default function MeetingsPage() {
           className="flex-1 w-full min-h-0 border-0 bg-bg-base"
         />
       ) : (
-        <div className="flex-1 p-6 text-sm text-text-tertiary bg-bg-base" role="status">
+        <div className="flex-1 flex items-center justify-center gap-2 p-6 text-sm text-text-tertiary bg-bg-base" role="status">
+          <Loader2 size={16} className="animate-spin" aria-hidden />
           Loading meetings…
         </div>
       )}

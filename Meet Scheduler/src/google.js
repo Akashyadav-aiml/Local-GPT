@@ -46,6 +46,8 @@ function resetCaches(userId) {
 }
 function useDb(db) { store = db; states.clear(); keys = { list: null, until: 0 }; }
 const connection = userId => (userId == null ? null : store?.prepare('SELECT * FROM google_connections WHERE user_id = ?').get(userId) || null);
+// The connected Google account's address and display name (from its ID token), for emails. No token.
+const account = userId => { const r = connection(userId); return r ? { email: r.email, name: r.name || '' } : null; };
 // Which dashboard a Google account is connected to, if any.
 const userOfAccount = email => store?.prepare('SELECT user_id FROM google_connections WHERE email = ?').get(String(email || '').toLowerCase())?.user_id ?? null;
 
@@ -271,20 +273,23 @@ async function freeBusy(userId, fromUtc, toUtc) {
 }
 function clearBusyCache(userId) { state(userId).busy = { key: '', at: 0, data: [] }; }
 
-async function createMeetEvent(userId, { title, description, startUtc, endUtc, attendeeEmail, attendeeName }) {
+// meet: false (an in-person meeting) makes a plain event at location, with no Meet link.
+async function createMeetEvent(userId, { title, description, startUtc, endUtc, attendees = [], meet = true, location = '' }) {
   if (!connected(userId)) return { simulated: true, eventId: null, meetLink: null };
   const send = config.google.sendInvites ? 'all' : 'none';
-  let ev = await api(userId, 'POST', `${cal()}/events?conferenceDataVersion=1&sendUpdates=${send}`, {
+  let ev = await api(userId, 'POST', `${cal()}/events?${meet ? 'conferenceDataVersion=1&' : ''}sendUpdates=${send}`, {
     summary: title,
     description,
     start: { dateTime: new Date(startUtc).toISOString() },
     end: { dateTime: new Date(endUtc).toISOString() },
-    // An instant meeting has no client yet: the host shares the link instead.
-    ...(attendeeEmail ? { attendees: [{ email: attendeeEmail, displayName: attendeeName }] } : {}),
+    ...(location ? { location } : {}),
+    // An instant meeting has no guests: the host shares the link instead.
+    ...(attendees.length ? { attendees } : {}),
     reminders: { useDefault: true },
-    conferenceData: { createRequest: { requestId: crypto.randomUUID(), conferenceSolutionKey: { type: 'hangoutsMeet' } } },
+    ...(meet ? { conferenceData: { createRequest: { requestId: crypto.randomUUID(), conferenceSolutionKey: { type: 'hangoutsMeet' } } } } : {}),
   });
   clearBusyCache(userId);
+  if (!meet) return { simulated: false, eventId: ev.id, meetLink: null };
   // Meet creation is occasionally asynchronous; poll briefly for the link. The event (and Google's
   // invitation) already exists, so a failed poll keeps the booking; the mail worker fetches the
   // link later (fetchMeetLink) instead of the client being told nothing was booked.
@@ -326,16 +331,15 @@ async function moveEvent(userId, eventId, startUtc, endUtc) {
 
 function encodeHeader(s) { return /^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`; }
 
-// No From header: Gmail sends as the authenticated account, using its display name.
-function buildMime({ to, subject, text, html }) {
+// No From header: Gmail sends as the authenticated account, using its display name. replyTo: where the
+// recipient's reply goes (one address; anything with a line break is dropped, so it cannot add headers).
+// attachments: [{ filename, contentType, content }], e.g. invite.ics; with any, the text and HTML parts
+// go inside a multipart/mixed message.
+function buildMime({ to, subject, text, html, replyTo, attachments = [] }) {
   const boundary = `b_${crypto.randomBytes(12).toString('hex')}`;
   const b64 = s => Buffer.from(s, 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
-  return [
-    `To: ${to}`,
-    `Subject: ${encodeHeader(subject)}`,
-    'MIME-Version: 1.0',
-    `Content-Type: multipart/alternative; boundary="${boundary}"`,
-    '',
+  const reply = replyTo && !/[\r\n]/.test(replyTo) ? [`Reply-To: ${replyTo}`] : [];
+  const body = [
     `--${boundary}`,
     'Content-Type: text/plain; charset="UTF-8"',
     'Content-Transfer-Encoding: base64',
@@ -347,6 +351,28 @@ function buildMime({ to, subject, text, html }) {
     '',
     b64(html),
     `--${boundary}--`,
+  ];
+  const head = [`To: ${to}`, ...reply, `Subject: ${encodeHeader(subject)}`, 'MIME-Version: 1.0'];
+  if (!attachments.length) return [...head, `Content-Type: multipart/alternative; boundary="${boundary}"`, '', ...body, ''].join('\r\n');
+  const mixed = `m_${crypto.randomBytes(12).toString('hex')}`;
+  const safeName = s => String(s).replace(/[^\w.-]/g, '_');
+  return [
+    ...head,
+    `Content-Type: multipart/mixed; boundary="${mixed}"`,
+    '',
+    `--${mixed}`,
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    '',
+    ...body,
+    ...attachments.flatMap(a => [
+      `--${mixed}`,
+      `Content-Type: ${a.contentType}; name="${safeName(a.filename)}"`,
+      `Content-Disposition: attachment; filename="${safeName(a.filename)}"`,
+      'Content-Transfer-Encoding: base64',
+      '',
+      b64(a.content),
+    ]),
+    `--${mixed}--`,
     '',
   ].join('\r\n');
 }
@@ -363,6 +389,6 @@ async function sendEmail(userId, msg) {
 
 module.exports = {
   freeBusy, createMeetEvent, fetchMeetLink, cancelEvent, moveEvent, sendEmail, buildMime, GoogleError, IdTokenError,
-  SCOPES, useDb, connected, anyConnected, hasClient, required, status, saveConnection, forgetToken, setSetupError, userOfAccount,
+  SCOPES, useDb, connected, anyConnected, hasClient, required, status, account, saveConnection, forgetToken, setSetupError, userOfAccount,
   authUrl, exchangeCode, verifyIdToken, revokeToken, checkConnection,
 };

@@ -27,10 +27,11 @@ Each requirement maps to your original request. Status reflects what was verifie
 ### Client side
 | ID | Requirement | Status |
 |---|---|---|
-| C1 | A booking link shows only the dates and times that are open. Availability is visible only through a link: each link carries a private random key, so it cannot be guessed. | Done, tested |
+| C1 | A booking link shows only the dates and times that are open. Availability is visible only through a link: each link shows the Link ending the team chose (`meetings.4xbo.com/akash-…`) followed by a private random key, so it cannot be guessed. | Done, tested |
 | C2 | Times are shown in the visitor's time zone, which they can change. | Done, tested |
 | C3 | Booking asks for name, email (Gmail or any address) and the reason for the meeting (required); errors are shown on the field. | Done, tested |
-| C4 | After booking, the client sees the time, the Meet link and where the confirmation went. | Done, tested |
+| C4 | After booking, the client sees the time, the Meet link (or, for an in-person meeting, the address with directions) and where the confirmation went. | Done, tested |
+| C7 | A booking link is Google Meet, In person (at the link's address) or Client chooses; on a Client chooses link the client picks Google Meet or In person before booking. | Done, tested |
 | C5 | The client can cancel from a link in the email until the meeting starts. | Done, tested |
 | C6 | An inactive or wrong link shows a clear message, not a broken page. | Done, tested |
 
@@ -41,10 +42,11 @@ Each requirement maps to your original request. Status reflects what was verifie
 | A1b | Multiple users, one dashboard each. Each portal user's first Connect Google opens that Google account's dashboard (links, hours, settings, bookings, activity, email log, calendar and Gmail), made then if new, and the top bar shows their Google email. Nobody sees another user's dashboard. There are no passwords in this app; signing out happens in the portal. | Done, tested with the portal and Google stubbed; not yet tried against a real Google account |
 | A11 | The connected Google account holds the meetings (its calendar, Meet links) and sends every email (its Gmail). Change account and Disconnect in Settings. No refresh token in `.env`, no `npm run google:auth`. | Done, tested with Google stubbed (2026-10-08) |
 | A2 | Weekly hours per weekday, several ranges per day (for breaks). | Done, tested |
+| A2b | Meetings per day for each weekday (blank = no limit): a day that holds that many confirmed bookings offers clients no more times. | Done, tested |
 | A3 | Specific dates: open a normally closed day with its own hours, or block a date. | Done, tested |
 | A4 | Meeting types with their own length, buffer, description and link. Turn on and off. | Done, tested |
 | A5 | Copy a booking link, or email it to a client from the panel. | Done, tested (simulated email) |
-| A6 | Schedule a meeting for a client directly; it may sit outside published hours but never on top of another meeting. | Done, tested |
+| A6 | Schedule a meeting for a client directly; it may sit outside published hours but never on top of another meeting. It can be Google Meet or In person (at the link's address or one typed for that meeting). Co-hosts can be added by email; Google invites them to the event (the host makes them Meet co-hosts in the call). | Done, tested |
 | A7 | List upcoming, past, cancelled and all meetings with who booked, the meeting date and time, the reason, when it was booked and when it was cancelled; search; download as CSV; cancel with confirmation. | Done, tested |
 | A10 | Activity feed: every booking, cancellation and emailed link, newest first, with who, when, which meeting and the reason. | Done, tested |
 | A8 | Settings: time zone, reminder times, minimum notice, booking window, slot spacing, alert email. | Done, tested |
@@ -95,7 +97,7 @@ Each requirement maps to your original request. Status reflects what was verifie
 
 1. Which Google account should hold the meetings (each portal user connects their own), and is the Cloud project in the 4xbo.com organization (consent screen Internal) or not (External, set to In production)? See `GOOGLE-SETUP.md`.
 2. Public address the clients will use (`PUBLIC_BASE_URL`, the portal's address followed by `/meet`).
-3. Company legal name, address, contact email and data retention period for the Terms and Privacy pages.
+3. Settled 2026-10-16: Terms and Privacy name only 4XBO, with no address or legal-entity details.
 4. Should the founder also get a reminder, or is Google Calendar's own notification enough?
 5. Named logins: settled; each 4XBO Portal user signs in with the portal and has one dashboard after Connect Google.
 

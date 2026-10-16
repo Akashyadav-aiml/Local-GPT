@@ -7,7 +7,7 @@ Follow these steps on the production server, in order. Every step says what you 
 | Repository | `github.com/techakashyadavv-stack/4xbo-chat` (private) |
 | Branch to deploy | `feat/main` (GitHub's default branch), at `198fa45` (PR #4) or later. It contains the server's own work (up to `16b13c7`) plus this release (`bf3c520`, PR #3), so on the server it is a fast-forward |
 | Portal | `https://chat.4xbo.com` (nginx → frontend `:3000` → backend `:4000`) |
-| New client address | `https://meeting.4xbo.com` (nginx → Meet Scheduler `:3100`) |
+| New client address | `https://meetings.4xbo.com` (nginx → Meet Scheduler `:3100`) |
 | Server IP | `151.243.101.134` (the same as `chat.4xbo.com`). DNS for 4xbo.com is at GoDaddy |
 
 ## What this release contains
@@ -15,7 +15,7 @@ Follow these steps on the production server, in order. Every step says what you 
 - **Meetings.** A Google Meet scheduler (`Meet Scheduler/`) runs as a third process on `127.0.0.1:3100`. PM2 runs it as `meet-scheduler`.
   - Staff open it from **Meetings** at the bottom of the portal sidebar (`/meetings`). The frontend proxies `/meet/*` to it.
   - The portal sign-in is the only sign-in. Each staff member connects their own Google account to create Calendar events with Meet links and send Gmail confirmations and reminders.
-- **Client booking links on their own address.** Links sent to clients look like `https://meeting.4xbo.com/<random key>`. They never show `chat.4xbo.com`. That address serves only the client booking and cancel pages.
+- **Client booking links on their own address.** Links sent to clients look like `https://meetings.4xbo.com/<random key>`. They never show `chat.4xbo.com`. That address serves only the client booking and cancel pages.
 - **Notification fixes.** No action is needed for these beyond the restart:
   - Quiet hours are now checked in each user's own time zone. The backend adds the column `notification_settings.time_zone` by itself when it starts.
   - Mute and quiet-hours changes reach every open device.
@@ -94,7 +94,7 @@ The backend ignores these lines. Only the scheduler reads the `MEET_` keys. Appe
 # ---- Meetings (Meet Scheduler) ----
 MEET_PORT=3100
 MEET_PUBLIC_BASE_URL=https://chat.4xbo.com/meet
-MEET_CLIENT_BASE_URL=https://meeting.4xbo.com
+MEET_CLIENT_BASE_URL=https://meetings.4xbo.com
 MEET_CRM_API_URL=http://127.0.0.1:4000
 MEET_SESSION_SECRET=<generate: see below>
 MEET_TOKEN_KEY=<generate: see below>
@@ -155,7 +155,7 @@ You should see:
 
 - `[config] settings from …/backend/.env (MEET_ keys)`
 - `Meet scheduler running at http://localhost:3100`
-- `Client links: https://meeting.4xbo.com/<link key> (a host of their own; the panel is not reachable there)`
+- `Client links: https://meetings.4xbo.com/<link key> (a host of their own; the panel is not reachable there)`
 - `Google: 0 of 0 dashboards connected …` (correct: nobody has connected yet)
 
 ```bash
@@ -164,22 +164,22 @@ curl -s http://127.0.0.1:4000/readyz       # {"ready":true,...}
 
 The WhatsApp session reconnects by itself after the backend restart.
 
-## 6. DNS and nginx for `meeting.4xbo.com`
+## 6. DNS and nginx for `meetings.4xbo.com`
 
 This can be done before or after the steps above.
 
-1. **GoDaddy** → My Products → DNS for `4xbo.com` → **Add record**: type `A`, name `meeting`, value `151.243.101.134`, default TTL. Check that it resolves (it can take a few minutes):
+1. **GoDaddy** → My Products → DNS for `4xbo.com` → **Add record**: type `A`, name `meetings`, value `151.243.101.134`, default TTL. Check that it resolves (it can take a few minutes):
 
    ```bash
-   dig +short meeting.4xbo.com      # 151.243.101.134
+   dig +short meetings.4xbo.com      # 151.243.101.134
    ```
 
-2. **nginx.** Create `/etc/nginx/sites-available/meeting.4xbo.com`:
+2. **nginx.** Create `/etc/nginx/sites-available/meetings.4xbo.com`:
 
    ```nginx
    server {
        listen 80;
-       server_name meeting.4xbo.com;
+       server_name meetings.4xbo.com;
 
        location / {
            proxy_pass http://127.0.0.1:3100;
@@ -197,9 +197,9 @@ This can be done before or after the steps above.
 3. Enable the site and add HTTPS:
 
    ```bash
-   sudo ln -s /etc/nginx/sites-available/meeting.4xbo.com /etc/nginx/sites-enabled/
+   sudo ln -s /etc/nginx/sites-available/meetings.4xbo.com /etc/nginx/sites-enabled/
    sudo nginx -t && sudo systemctl reload nginx
-   sudo certbot --nginx -d meeting.4xbo.com
+   sudo certbot --nginx -d meetings.4xbo.com
    ```
 
    certbot adds the HTTPS block and the http → https redirect. If certbot is not installed: `sudo apt install -y certbot python3-certbot-nginx`.
@@ -211,17 +211,17 @@ Do not change the `chat.4xbo.com` site. `/meet` reaches the scheduler through th
 ```bash
 curl -s https://chat.4xbo.com/meet/api/public/config                              # {"companyName":"4XBO","googleConnected":false}
 curl -s -o /dev/null -w "%{http_code}\n" https://chat.4xbo.com/meet/js/admin.js   # 200
-curl -s https://meeting.4xbo.com/api/public/config                                # same JSON as above
-curl -s -o /dev/null -w "%{http_code}\n" https://meeting.4xbo.com/admin           # 404 (correct: the panel is not on the client address)
-curl -s -o /dev/null -w "%{http_code}\n" https://meeting.4xbo.com/                # 404 (correct)
+curl -s https://meetings.4xbo.com/api/public/config                                # same JSON as above
+curl -s -o /dev/null -w "%{http_code}\n" https://meetings.4xbo.com/admin           # 404 (correct: the panel is not on the client address)
+curl -s -o /dev/null -w "%{http_code}\n" https://meetings.4xbo.com/                # 404 (correct)
 ```
 
 Then in a **desktop or phone browser** (not the Android app, because Google blocks its sign-in inside apps):
 
 1. Sign in to `https://chat.4xbo.com`. **Meetings** is at the bottom of the left sidebar. Open it.
 2. Click **Google**, choose your Google account and **allow every permission**. You return to Meetings, and the header shows your Google email with a green dot.
-3. Under **Booking links**, the link reads `https://meeting.4xbo.com/<12 characters>`.
-4. Open that link in a private window. It shows the booking page on `meeting.4xbo.com` with no `chat.4xbo.com` anywhere.
+3. Under **Booking links**, the link reads `https://meetings.4xbo.com/<12 characters>`.
+4. Open that link in a private window. It shows the booking page on `meetings.4xbo.com` with no `chat.4xbo.com` anywhere.
 5. Optional live test: book a time with your own email. A Google Calendar event with a Meet link and a confirmation email arrive. Then cancel it with the link in the email.
 
 Each staff member connects their own Google account once (step 2). Production starts with no Meetings data.
@@ -260,11 +260,11 @@ pm2 save
 | `https://chat.4xbo.com/meet/...` returns the portal's 404 page | The frontend was not rebuilt after the pull, or `MEET_URL` is empty in the frontend env. Fix `MEET_URL`, then redo step 4 and restart `portal-frontend`. |
 | The Meetings page says the scheduler is not running | `meet-scheduler` is down. Run `pm2 logs meet-scheduler --lines 50 --nostream`. Usually a missing or misspelled `MEET_` value, or a wrong Node version. |
 | Booking links still show `chat.4xbo.com/meet/...` | `MEET_CLIENT_BASE_URL` is missing or misspelled. Fix it in `backend/.env`, then `pm2 restart meet-scheduler`. |
-| `meeting.4xbo.com` shows the nginx welcome page, 502, or a certificate error | DNS not resolving yet, the nginx site not enabled, the scheduler not running, or certbot not run. Redo step 6. |
+| `meetings.4xbo.com` shows the nginx welcome page, 502, or a certificate error | DNS not resolving yet, the nginx site not enabled, the scheduler not running, or certbot not run. Redo step 6. |
 | Google shows `redirect_uri_mismatch` | Add `https://chat.4xbo.com/meet/auth/google/callback` to the OAuth client (step 8). |
 | Google connections stop working after about 7 days | The OAuth consent screen is in Testing (step 8). |
 | WhatsApp logged out, or `EADDRINUSE` on port 4000 or 3000 after the deploy | Two backends or frontends are running. `pm2 list`, delete the duplicates (keep the original names), `pm2 save`. If WhatsApp was logged out, scan the QR on `/admin/whatsapp-status`, then Sync & Recovery → Recover. |
 | Meetings shows "Could not reach 4XBO Portal to check your sign-in" | `MEET_CRM_API_URL` does not reach the backend (wrong port, or the backend is down). Check the backend port in `backend/.env` and `pm2 list`, then `pm2 restart meet-scheduler`. |
 | Meetings shows "Sign in to 4XBO Portal" although you are signed in | The portal's login cookie has another name (`AUTH_COOKIE_NAME` in `backend/.env`). Add `MEET_CRM_SESSION_COOKIE=<that name>` (step 3), then `pm2 restart meet-scheduler`. |
 
-Further reading: `docs/deploy.md` (full server runbook, §6a covers `meeting.4xbo.com`), `Meet Scheduler/docs/GOOGLE-SETUP.md`, and the root `CLAUDE.md` (Meetings section).
+Further reading: `docs/deploy.md` (full server runbook, §6a covers `meetings.4xbo.com`), `Meet Scheduler/docs/GOOGLE-SETUP.md`, and the root `CLAUDE.md` (Meetings section).

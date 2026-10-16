@@ -75,6 +75,9 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { border-color
 [aria-invalid=true] { border-color: var(--danger) !important; }
 [aria-invalid=true]:focus-visible { box-shadow: 0 0 0 4px color-mix(in srgb, var(--danger) 25%, transparent); }
 .field-error { color: var(--danger); font-size: var(--fs-tiny); }
+/* "120 / 1000" under a notes field (MS.charCount); darker near the limit. */
+.char-count { justify-self: end; font-size: var(--fs-tiny); color: var(--ink-3); }
+.char-count.is-near { color: var(--ink); font-weight: 500; }
 .field-error:empty { display: none; }
 
 .notice { padding: var(--s3) var(--s4); border-radius: var(--r-chip); font-size: var(--fs-small); border: 1px solid; }
@@ -82,6 +85,15 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { border-color
 .notice-error { background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger); }
 .notice-ok { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok); }
 .notice:empty { display: none; }
+/* The full-size error of a page or section (MS.errorState): icon, title, what happened, Try again. */
+.state-card { max-width: 420px; margin: var(--s6) auto; padding: var(--s6) var(--s5); text-align: center; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); box-shadow: var(--shadow-1); }
+.state-icon { display: inline-grid; place-items: center; width: 52px; height: 52px; border-radius: 50%; background: var(--danger-soft); color: var(--danger); }
+.state-icon svg { width: 26px; height: 26px; }
+.state-title { margin-top: var(--s4); font-size: 1.25rem; }
+.state-text { margin: var(--s2) auto 0; max-width: 34ch; color: var(--ink-2); font-size: var(--fs-small); }
+.state-card .btn { margin-top: var(--s5); min-width: 9rem; }
+/* Touch screens: text-style buttons ("Add reminder", "Change time") get a finger-sized hit area. */
+@media (pointer: coarse) { button.linklike { min-height: 40px; padding-block: var(--s2); } }
 
 .stage { padding-bottom: var(--s8); }
 
@@ -103,10 +115,18 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { border-color
 .booker-facts svg { width: 16px; height: 16px; flex: none; }
 .booker-meta { font: inherit; }
 .booker-desc { color: var(--hero-ink-2); font-size: var(--fs-small); margin-top: var(--s4); max-width: 52ch; }
-.booker-steps { list-style: none; margin: auto 0 0; padding: var(--s5) 0 0; border-top: 1px solid var(--hero-line); display: grid; gap: var(--s3); color: var(--hero-ink-2); font-size: var(--fs-small); font-weight: 500; }
-.booker-steps li { display: flex; align-items: center; gap: var(--s3); }
-.booker-steps svg { width: 22px; height: 22px; flex: none; padding: 4px; border-radius: 50%; background: var(--hero-line); color: var(--hero-ink); }
-@media (max-width: 999px) { .booker-steps { display: none; } }
+/* Front panel of a "Client chooses" link: Google Meet or In person as two buttons; the picked one is gold
+   (booker.js renderHead). The facts chip it replaces sets display, which would beat [hidden]. */
+.booker-facts li[hidden], .booker-formats[hidden] { display: none; }
+.booker-formats { margin-top: var(--s4); }
+.booker-formats-label { color: var(--hero-ink-2); font-size: var(--fs-small); font-weight: 600; margin-bottom: var(--s2); }
+.booker-formats-row { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.booker-formats-row button { font: inherit; font-size: var(--fs-small); font-weight: 600; display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 var(--s4); border-radius: var(--r-control); border: 1px solid var(--hero-line); background: transparent; color: var(--hero-ink); cursor: pointer; transition: background-color .15s var(--ease), border-color .15s var(--ease), color .15s var(--ease); }
+.booker-formats-row button:hover { border-color: var(--hero-ink-2); }
+.booker-formats-row button:focus-visible { outline: 2px solid var(--hero-gold); outline-offset: 2px; }
+.booker-formats-row button[aria-pressed=true] { border-color: var(--hero-gold); background: var(--hero-gold); color: var(--hero); }
+.booker-formats-row svg { width: 16px; height: 16px; flex: none; }
+.booker-formats-addr { color: var(--hero-ink-2); font-size: var(--fs-small); margin-top: var(--s2); max-width: 52ch; }
 .booker-head .sk { background: var(--hero-line); }
 .booker-head .sk::after { opacity: .3; }
 .pick-title { font-size: 1.125rem; font-weight: 700; padding: var(--s5) var(--s5) 0; }
@@ -160,6 +180,18 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { border-color
 .chosen strong { font-size: 1.125rem; font-weight: 700; }
 .form-actions { margin-top: var(--s5); display: flex; flex-wrap: wrap; gap: var(--s3); align-items: center; }
 .fine { font-size: var(--fs-tiny); color: var(--ink-2); }
+/* Booking form of a "Client chooses" link: Google Meet or In person, as two cards; the picked one is gold. */
+.format-pick { border: 0; margin: 0 0 var(--s4); padding: 0; display: grid; gap: var(--s2); }
+.format-pick legend { padding: 0; margin-bottom: var(--s1); font-size: var(--fs-small); font-weight: 500; color: var(--ink); }
+.format-opt { display: flex; align-items: flex-start; gap: var(--s3); padding: var(--s3); border: 1px solid var(--line-strong); border-radius: var(--r-control); cursor: pointer; transition: background-color .15s var(--ease), border-color .15s var(--ease); }
+.format-opt:hover { border-color: var(--ink); }
+.format-opt:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.format-opt:has(input:focus-visible) { box-shadow: var(--focus); }
+.format-opt input { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); }
+.format-opt strong { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.format-opt strong svg { width: 16px; height: 16px; flex: none; }
+.format-opt .fine { display: block; margin-top: 2px; }
+.format-pick:has([aria-invalid=true]) .format-opt { border-color: var(--danger); }
 
 .done { padding: var(--s6) var(--s5); }
 .done h3 { font-size: 1.5rem; display: flex; align-items: center; gap: var(--s3); }
@@ -198,7 +230,6 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { border-color
 .page p, .page ul { margin-top: var(--s3); color: var(--ink); }
 .page ul { padding-left: 1.2em; }
 .page li + li { margin-top: var(--s2); }
-.draft-banner { margin-top: var(--s5); }
 .book-page { padding: var(--s5) 0 0; }
 .book-intro { max-width: var(--measure); }
 .book-intro p { color: var(--ink-2); margin-top: var(--s2); }

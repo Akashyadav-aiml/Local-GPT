@@ -11,7 +11,7 @@ const auth = require('./auth');
 const crm = require('./crm');
 const vault = require('./vault');
 const links = require('./links');
-const { createBooking, cancelBooking, rescheduleBooking, publicView, BookingError } = require('./bookings');
+const { createBooking, cancelBooking, rescheduleBooking, movingType, publicView, BookingError, validateCohosts, TYPE_FORMATS, MAX_ADDRESS } = require('./bookings');
 
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -36,7 +36,6 @@ function page(name, status = 200, kind = 'panel') {
       html = fs.readFileSync(pub(name), 'utf8')
         .replaceAll('{{COMPANY}}', escHtml(config.companyName))
         .replaceAll('{{HOST}}', escHtml(config.hostName))
-        .replaceAll('{{YEAR}}', String(new Date().getFullYear()))
         .replace(/\b(href|src)="\/(?!\/)/g, `$1="${base}/`)
         // After the base path: the portal's sign-in is on the portal, not under it.
         .replaceAll('{{PORTAL_LOGIN}}', escHtml(config.crm.loginPath))
@@ -47,9 +46,9 @@ function page(name, status = 200, kind = 'panel') {
   };
 }
 
-// The client pages: a booking link (<link_key> on its own, or the older /book/<slug>), a cancel link,
-// and the legal pages they link to.
-const isClientPage = p => /^\/(book|cancel)\/[^/]+$/.test(p) || p === '/terms' || p === '/privacy' || links.KEY_RE.test(p.slice(1));
+// The client pages: a booking link (<ending>-<link_key>, the key alone, or the older /book/<slug>), a
+// cancel link, a reschedule link, and the legal pages they link to.
+const isClientPage = p => /^\/(book|cancel|reschedule)\/[^/]+$/.test(p) || p === '/terms' || p === '/privacy' || Boolean(links.linkKeyOf(p.slice(1)));
 
 function rateLimit({ max, windowMs }) {
   const hits = new Map();
@@ -71,15 +70,17 @@ const intIn = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
 const readablePart = t => (t.link_key && t.slug.endsWith(`-${t.link_key}`) ? t.slug.slice(0, -(t.link_key.length + 1)) : t.slug);
 
 function typeView(t) {
-  return { id: t.id, slug: t.slug, linkName: readablePart(t), title: t.title, description: t.description, durationMin: t.duration_min, bufferMin: t.buffer_min, active: Boolean(t.active), url: links.bookingUrl(t) };
+  return { id: t.id, slug: t.slug, linkName: readablePart(t), title: t.title, description: t.description, durationMin: t.duration_min, bufferMin: t.buffer_min, active: Boolean(t.active), format: t.format, address: t.address, url: links.bookingUrl(t) };
 }
+
+const cohostsOf = b => JSON.parse(b.cohosts || '[]');
 
 function adminBookingView(b, settings) {
   return {
     id: b.id, title: b.title, slug: b.slug, status: b.status, source: b.source,
     start: new Date(b.start_utc).toISOString(), end: new Date(b.end_utc).toISOString(),
-    clientName: b.client_name, clientEmail: b.client_email, clientTimezone: b.client_timezone, notes: b.notes,
-    meetLink: b.meet_link, cancelledBy: b.cancelled_by, createdAt: new Date(b.created_at).toISOString(),
+    clientName: b.client_name, clientEmail: b.client_email, clientTimezone: b.client_timezone, notes: b.notes, cohosts: cohostsOf(b),
+    meetLink: b.meet_link, format: b.format, location: b.location, cancelledBy: b.cancelled_by, createdAt: new Date(b.created_at).toISOString(),
     cancelledAt: b.cancelled_at ? new Date(b.cancelled_at).toISOString() : null,
     rescheduledAt: b.rescheduled_at ? new Date(b.rescheduled_at).toISOString() : null,
     previousStart: b.previous_start_utc ? new Date(b.previous_start_utc).toISOString() : null,
@@ -141,17 +142,18 @@ function createApp(db) {
   });
 
   // A booking link's meeting type, by its private key (the link) or its older full slug, with what the
-  // booking page shows of its user: who clients meet, and whether that user's Google is connected
-  // (otherwise the page says Simulation mode).
+  // booking page shows of its user: who clients meet (mailer.hostIdentity, as in the emails), and whether
+  // that user's Google is connected (otherwise the page says Simulation mode).
   app.get('/api/public/types/:slug', (req, res) => {
-    const t = db.prepare('SELECT * FROM meeting_types WHERE (slug = ? OR link_key = ?) AND active = 1').get(req.params.slug, req.params.slug);
+    const t = db.prepare('SELECT * FROM meeting_types WHERE link_key = ? AND active = 1').get(links.linkKeyOf(req.params.slug));
     if (!t) return res.status(404).json({ error: 'This booking link is not active. Ask the person who sent it for a new one.' });
     const s = dbm.getSettings(db, t.user_id);
-    res.json({ ...typeView(t), hostName: s.host_name || config.hostName, timezone: s.timezone, googleConnected: google.connected(t.user_id) });
+    res.json({ ...typeView(t), hostName: mailer.hostIdentity(t.user_id, s).name, timezone: s.timezone, googleConnected: google.connected(t.user_id) });
   });
 
   // moving: a booking being rescheduled. Its own time (in the app and in Google) does not block it.
-  async function availability(req, res, { typeRow, ignoreNotice, moving = null }) {
+  // outside: also list the free half hours outside published hours (an admin move; never a client's).
+  async function availability(req, res, { typeRow, ignoreNotice, moving = null, outside = Boolean(moving) }) {
     const { from, to } = req.query;
     const tz = T.isValidTimeZone(req.query.tz) ? req.query.tz : null;
     if (!T.isDateStr(from) || !T.isDateStr(to) || to < from || T.addDays(from, 42) < to || !tz)
@@ -170,7 +172,7 @@ function createApp(db) {
     const days = slots.computeSlots(args);
     const out = { timezone: tz, hostTimezone: settings.timezone, lastBookableDate: T.dateInTz(Date.now() + eff.window_days * 1440 * MIN, tz), days };
     // A move by the admin can go to any free time: `outside` is every other free half hour of each day.
-    if (moving) {
+    if (moving && outside) {
       out.outside = {};
       for (const [d, list] of Object.entries(slots.computeSlots({ ...args, allDay: true }))) {
         const rest = list.filter(s => !(days[d] || []).includes(s));
@@ -183,14 +185,14 @@ function createApp(db) {
   // Each new date range can mean a Google freeBusy call, so this is limited too (well above what a
   // client paging through months needs).
   app.get('/api/public/availability', rateLimit({ max: 120, windowMs: 10 * MIN }), (req, res) => {
-    const t = db.prepare('SELECT * FROM meeting_types WHERE slug = ? AND active = 1').get(String(req.query.type || ''));
+    const t = db.prepare('SELECT * FROM meeting_types WHERE link_key = ? AND active = 1').get(links.linkKeyOf(req.query.type));
     if (!t) return res.status(404).json({ error: 'This booking link is not active.' });
     return availability(req, res, { typeRow: t, ignoreNotice: false });
   });
 
   app.post('/api/public/bookings', rateLimit({ max: 20, windowMs: 10 * MIN }), async (req, res) => {
-    const { type, start, name, email, notes, timezone } = req.body || {};
-    const b = await createBooking(db, { typeSlug: String(type || ''), start, client: { name, email, notes, timezone }, source: 'link' });
+    const { type, start, name, email, notes, timezone, format } = req.body || {};
+    const b = await createBooking(db, { typeSlug: String(type || ''), start, client: { name, email, notes, timezone }, meeting: { format }, source: 'link' });
     res.status(201).json(publicView(b, dbm.getSettings(db, b.user_id)));
   });
 
@@ -207,6 +209,26 @@ function createApp(db) {
     if (!b) return res.status(404).json({ error: 'We could not find this booking.' });
     if (b.start_utc < Date.now()) return res.status(409).json({ error: 'This meeting has already started, so it can no longer be cancelled here.' });
     const out = await cancelBooking(db, b, 'client');
+    res.json(publicView(out, dbm.getSettings(db, out.user_id)));
+  });
+
+  // Reschedule link: the times this booking can move to, on the same rules as its booking link
+  // (published hours, minimum notice, booking window; its own time does not block it). Only by the
+  // booking's token, and only before the meeting starts.
+  const movable = (req, res) => {
+    const b = byToken(req.params.token);
+    if (!b) { res.status(404).json({ error: 'We could not find this booking. Check the link in your confirmation email.' }); return null; }
+    if (b.status !== 'confirmed') { res.status(409).json({ error: 'This meeting is cancelled, so it cannot be moved.', code: 'not_confirmed' }); return null; }
+    if (b.start_utc <= Date.now()) { res.status(409).json({ error: 'This meeting has already started, so it can no longer be moved here.', code: 'started' }); return null; }
+    return b;
+  };
+  app.get('/api/public/bookings/:token/availability', rateLimit({ max: 120, windowMs: 10 * MIN }), (req, res) => {
+    const b = movable(req, res); if (!b) return;
+    return availability(req, res, { typeRow: movingType(db, b), ignoreNotice: false, moving: b, outside: false });
+  });
+  app.post('/api/public/bookings/:token/reschedule', rateLimit({ max: 20, windowMs: 10 * MIN }), async (req, res) => {
+    const b = movable(req, res); if (!b) return;
+    const out = await rescheduleBooking(db, b, req.body?.start, Date.now(), { by: 'client' });
     res.json(publicView(out, dbm.getSettings(db, out.user_id)));
   });
 
@@ -294,16 +316,33 @@ function createApp(db) {
     return out;
   }
 
+  // Meetings-per-day limits: { weekday: n } with weekday 0 (Sunday) to 6 and n from 1 to 100; a day
+  // left out (or null) has no limit. Returns null when the shape is wrong.
+  function parseLimits(limits) {
+    if (!limits || typeof limits !== 'object' || Array.isArray(limits)) return null;
+    const out = {};
+    for (const [k, v] of Object.entries(limits)) {
+      if (!/^[0-6]$/.test(k)) return null;
+      if (v === null) continue;
+      if (!intIn(v, 1, 100)) return null;
+      out[k] = v;
+    }
+    return out;
+  }
+
   app.put('/api/admin/weekly-hours', (req, res) => {
     const ranges = parseRanges(req.body?.hours);
     if (!ranges || ranges.some(r => !intIn(r.weekday, 0, 6))) return res.status(422).json({ error: 'Each range needs a start before its end, and ranges on the same day cannot overlap.' });
+    const limits = req.body?.limits === undefined ? undefined : parseLimits(req.body.limits);
+    if (limits === null) return res.status(422).json({ error: 'Meetings per day must be a whole number from 1 to 100, or left blank for no limit.', code: 'bad_limits' });
     const uid = req.admin.userId;
     dbm.tx(db, () => {
       db.prepare('DELETE FROM weekly_hours WHERE user_id = ?').run(uid);
       const ins = db.prepare('INSERT INTO weekly_hours (user_id, weekday, start_min, end_min) VALUES (?, ?, ?, ?)');
       for (const r of ranges) ins.run(uid, r.weekday, r.start, r.end);
+      if (limits) dbm.saveSettings(db, uid, { daily_limits: limits });
     });
-    res.json({ ok: true });
+    res.json({ ok: true, limits: dbm.getSettings(db, uid).daily_limits });
   });
 
   app.get('/api/admin/overrides', (req, res) => {
@@ -364,14 +403,21 @@ function createApp(db) {
     if (!intIn(b.durationMin, 5, 480)) fields.durationMin = 'Use 5 to 480 minutes.';
     if (!intIn(b.bufferMin ?? 0, 0, 240)) fields.bufferMin = 'Use 0 to 240 minutes.';
     const description = String(b.description ?? '').trim().slice(0, 500);
-    return { fields, value: { title, slug, key, description, duration: b.durationMin, buffer: b.bufferMin ?? 0, active: b.active === undefined ? 1 : (b.active ? 1 : 0) } };
+    // Where its meetings happen (src/bookings.js resolveFormat). The address is kept when the link goes
+    // back to Google Meet, so switching back and forth does not lose it.
+    const format = b.format ?? 'meet';
+    const address = String(b.address ?? '').trim();
+    if (!TYPE_FORMATS.includes(format)) fields.format = 'Choose Google Meet, In person or Client chooses.';
+    else if (format !== 'meet' && !address) fields.address = 'Enter the address for in-person meetings.';
+    if (address.length > MAX_ADDRESS) fields.address = `Use ${MAX_ADDRESS} characters or fewer.`;
+    return { fields, value: { title, slug, key, description, duration: b.durationMin, buffer: b.bufferMin ?? 0, active: b.active === undefined ? 1 : (b.active ? 1 : 0), format, address } };
   }
 
   app.post('/api/admin/types', (req, res) => {
     const { fields, value: v } = validateType(req.body || {});
     if (Object.keys(fields).length) return res.status(422).json({ error: 'Check the highlighted fields.', fields });
-    const r = db.prepare('INSERT INTO meeting_types (user_id, slug, link_key, title, description, duration_min, buffer_min, active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(req.admin.userId, v.slug, v.key, v.title, v.description, v.duration, v.buffer, v.active, Date.now());
+    const r = db.prepare('INSERT INTO meeting_types (user_id, slug, link_key, title, description, duration_min, buffer_min, active, format, address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(req.admin.userId, v.slug, v.key, v.title, v.description, v.duration, v.buffer, v.active, v.format, v.address, Date.now());
     res.status(201).json(typeView(db.prepare('SELECT * FROM meeting_types WHERE id = ?').get(r.lastInsertRowid)));
   });
 
@@ -380,8 +426,8 @@ function createApp(db) {
     if (!ownType(req, id)) return res.status(404).json({ error: 'Meeting type not found.' });
     const { fields, value: v } = validateType(req.body || {}, id);
     if (Object.keys(fields).length) return res.status(422).json({ error: 'Check the highlighted fields.', fields });
-    db.prepare('UPDATE meeting_types SET slug = ?, title = ?, description = ?, duration_min = ?, buffer_min = ?, active = ? WHERE id = ?')
-      .run(v.slug, v.title, v.description, v.duration, v.buffer, v.active, id);
+    db.prepare('UPDATE meeting_types SET slug = ?, title = ?, description = ?, duration_min = ?, buffer_min = ?, active = ?, format = ?, address = ? WHERE id = ?')
+      .run(v.slug, v.title, v.description, v.duration, v.buffer, v.active, v.format, v.address, id);
     res.json(typeView(db.prepare('SELECT * FROM meeting_types WHERE id = ?').get(id)));
   });
 
@@ -401,7 +447,7 @@ function createApp(db) {
     const email = String(req.body?.email ?? '').trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(422).json({ error: 'Enter a valid email address.', fields: { email: 'Enter a valid email address.' } });
     const id = mailer.enqueue(db, { userId: req.admin.userId, kind: 'invite_link', to: email, payload: {
-      title: t.title, duration: t.duration_min, url: links.bookingUrl(t),
+      title: t.title, duration: t.duration_min, url: links.bookingUrl(t), format: t.format, address: t.address,
       name: String(req.body?.name ?? '').trim().slice(0, 100), message: String(req.body?.message ?? '').trim().slice(0, 1000),
     } });
     await mailer.processDue(db);
@@ -415,7 +461,7 @@ function createApp(db) {
     return availability(req, res, { typeRow: t, ignoreNotice: true });
   });
 
-  // One user's bookings for the panel. `q` searches client name, email and reason.
+  // One user's bookings for the panel. `q` searches client name, email, reason and co-host emails.
   function findBookings({ userId, view, q, limit }) {
     const now = Date.now();
     const where = { upcoming: `b.status = 'confirmed' AND b.end_utc >= ${now}`,
@@ -425,9 +471,9 @@ function createApp(db) {
     const order = { upcoming: 'b.start_utc ASC', past: 'b.start_utc DESC', cancelled: 'b.cancelled_at DESC', all: 'b.start_utc DESC' }[view];
     const term = String(q ?? '').trim().toLowerCase().slice(0, 100);
     const like = `%${term.replace(/[\\%_]/g, c => '\\' + c)}%`;
-    const search = term ? ` AND (lower(b.client_name) LIKE ? ESCAPE '\\' OR lower(b.client_email) LIKE ? ESCAPE '\\' OR lower(b.notes) LIKE ? ESCAPE '\\')` : '';
+    const search = term ? ` AND (lower(b.client_name) LIKE ? ESCAPE '\\' OR lower(b.client_email) LIKE ? ESCAPE '\\' OR lower(b.notes) LIKE ? ESCAPE '\\' OR lower(b.cohosts) LIKE ? ESCAPE '\\')` : '';
     return db.prepare(`SELECT b.*, t.title, t.slug FROM bookings b JOIN meeting_types t ON t.id = b.meeting_type_id
-                       WHERE b.user_id = ? AND ${where}${search} ORDER BY ${order} LIMIT ${limit}`).all(userId, ...(term ? [like, like, like] : []));
+                       WHERE b.user_id = ? AND ${where}${search} ORDER BY ${order} LIMIT ${limit}`).all(userId, ...(term ? [like, like, like, like] : []));
   }
   const bookingViewParam = v => (['upcoming', 'past', 'cancelled', 'all'].includes(v) ? v : 'upcoming');
 
@@ -437,6 +483,43 @@ function createApp(db) {
     res.json(rows.map(b => adminBookingView(b, s)));
   });
 
+  // The suggestions under the Co-hosts field in Schedule a meeting: the co-hosts of this dashboard's
+  // meetings, plus the ones added there by hand (cohost_saved), most recently used or added first.
+  app.get('/api/admin/cohosts', (req, res) => res.json(recentCohosts(req.admin.userId)));
+  function recentCohosts(uid) {
+    // An invited address removed from the suggestions stays out until a newer booking invites it again.
+    // Newest use or hand-added first; two bookings in the same millisecond keep booking order.
+    return db.prepare(`WITH used AS (
+                         SELECT j.value AS email, MAX(b.id) AS last_booking, MAX(b.created_at) AS at FROM bookings b, json_each(b.cohosts) j
+                         WHERE b.user_id = ? GROUP BY j.value
+                         HAVING last_booking > COALESCE((SELECT h.upto_booking_id FROM cohost_hidden h WHERE h.user_id = ? AND h.email = j.value), 0))
+                       SELECT email, MAX(at) AS at, MAX(last_booking) AS last_booking
+                       FROM (SELECT email, at, last_booking FROM used UNION ALL SELECT email, saved_at, 0 FROM cohost_saved WHERE user_id = ?)
+                       GROUP BY email ORDER BY at DESC, last_booking DESC, email LIMIT 50`).all(uid, uid, uid).map(r => r.email);
+  }
+  // Keep an address typed into Co-hosts as a suggestion now, before any meeting invites it. Adding one
+  // removed earlier brings it back.
+  app.post('/api/admin/cohosts', (req, res) => {
+    const uid = req.admin.userId;
+    const [email] = validateCohosts([req.body?.email]);
+    if (!email) throw new BookingError(422, 'invalid', 'Check the highlighted fields.');
+    db.prepare(`INSERT INTO cohost_saved (user_id, email, saved_at) VALUES (?, ?, ?)
+                ON CONFLICT (user_id, email) DO UPDATE SET saved_at = excluded.saved_at`).run(uid, email, Date.now());
+    db.prepare('DELETE FROM cohost_hidden WHERE user_id = ? AND email = ?').run(uid, email);
+    res.status(201).json(recentCohosts(uid));
+  });
+  // Remove one address from this dashboard's suggestions. Meetings it was invited to are not changed.
+  app.delete('/api/admin/cohosts/:email', (req, res) => {
+    const uid = req.admin.userId;
+    const email = String(req.params.email).trim().toLowerCase();
+    const upto = db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM bookings WHERE user_id = ?').get(uid).id;
+    db.prepare(`INSERT INTO cohost_hidden (user_id, email, upto_booking_id, hidden_at) VALUES (?, ?, ?, ?)
+                ON CONFLICT (user_id, email) DO UPDATE SET upto_booking_id = excluded.upto_booking_id, hidden_at = excluded.hidden_at`)
+      .run(uid, email, upto, Date.now());
+    db.prepare('DELETE FROM cohost_saved WHERE user_id = ? AND email = ?').run(uid, email);
+    res.json(recentCohosts(uid));
+  });
+
   // Every booking with every field, for a spreadsheet. Times are in the host time zone.
   app.get('/api/admin/bookings.csv', (req, res) => {
     const s = dbm.getSettings(db, req.admin.userId);
@@ -444,11 +527,12 @@ function createApp(db) {
     const when = ms => (ms ? `${T.dateInTz(ms, tz)} ${T.toHHMM(T.minutesInTz(ms, tz))}` : '');
     // Quote every cell; a leading = + - @ is prefixed so spreadsheets do not run it as a formula.
     const cell = v => { let x = String(v ?? ''); if (/^[=+\-@\t\r]/.test(x)) x = `'${x}`; return `"${x.replace(/"/g, '""')}"`; };
-    const head = ['Meeting date', 'Start', 'End', 'Meeting type', 'Client name', 'Client email', 'Client time zone', 'Reason', 'Status', 'Booked via', 'Booked at', 'Cancelled by', 'Cancelled at', 'Meet link'];
+    const head = ['Meeting date', 'Start', 'End', 'Meeting type', 'Client name', 'Client email', 'Client time zone', 'Reason', 'Status', 'Booked via', 'Booked at', 'Cancelled by', 'Cancelled at', 'Meet link', 'Co-hosts', 'Format', 'Address'];
     const lines = findBookings({ userId: req.admin.userId, view: bookingViewParam(req.query.view || 'all'), q: req.query.q, limit: 100000 }).map(b => [
       T.dateInTz(b.start_utc, tz), T.toHHMM(T.minutesInTz(b.start_utc, tz)), T.toHHMM(T.minutesInTz(b.end_utc, tz)),
       b.title, b.client_name, b.client_email, b.client_timezone, b.notes, b.status,
-      b.source === 'link' ? 'Booking link' : 'Admin panel', when(b.created_at), b.cancelled_by || '', when(b.cancelled_at), b.meet_link || '',
+      b.source === 'link' ? 'Booking link' : 'Admin panel', when(b.created_at), b.cancelled_by || '', when(b.cancelled_at), b.meet_link || '', cohostsOf(b).join(', '),
+      b.format === 'in_person' ? 'In person' : 'Google Meet', b.location,
     ].map(cell).join(','));
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="bookings-${T.dateInTz(Date.now(), tz)}.csv"`);
@@ -469,7 +553,7 @@ function createApp(db) {
       SELECT 'cancelled', b.cancelled_at, b.id, b.client_name, b.client_email, b.cancelled_by, b.start_utc, b.end_utc, t.title, b.notes, b.status
         FROM bookings b JOIN meeting_types t ON t.id = b.meeting_type_id WHERE b.user_id = ? AND b.cancelled_at IS NOT NULL
       UNION ALL
-      SELECT 'rescheduled', b.rescheduled_at, b.id, b.client_name, b.client_email, 'admin', b.start_utc, b.end_utc, t.title, b.notes, b.status
+      SELECT 'rescheduled', b.rescheduled_at, b.id, b.client_name, b.client_email, COALESCE(b.rescheduled_by, 'admin'), b.start_utc, b.end_utc, t.title, b.notes, b.status
         FROM bookings b JOIN meeting_types t ON t.id = b.meeting_type_id WHERE b.user_id = ? AND b.rescheduled_at IS NOT NULL
       UNION ALL
       SELECT 'link_sent', n.send_at, NULL, json_extract(n.payload, '$.name'), n.to_email, 'admin', NULL, NULL, json_extract(n.payload, '$.title'), NULL, n.status
@@ -483,8 +567,8 @@ function createApp(db) {
   });
 
   app.post('/api/admin/bookings', async (req, res) => {
-    const { typeId, start, name, email, notes, timezone } = req.body || {};
-    const b = await createBooking(db, { typeId: Number(typeId), userId: req.admin.userId, start, client: { name, email, notes, timezone }, source: 'admin' });
+    const { typeId, start, name, email, notes, timezone, cohosts, format, location } = req.body || {};
+    const b = await createBooking(db, { typeId: Number(typeId), userId: req.admin.userId, start, client: { name, email, notes, timezone }, cohosts, meeting: { format, location }, source: 'admin' });
     res.status(201).json(adminBookingView(b, dbm.getSettings(db, req.admin.userId)));
   });
 
@@ -552,12 +636,13 @@ function createApp(db) {
   app.use('/js', express.static(pub('js'), { index: false }));
   app.use('/img', express.static(pub('img'), { index: false }));
   // No public home page: the site root opens the admin panel (on the clients' host it is a 404). Clients
-  // only use booking links (<link_key>, or the older /book/<slug>) and /cancel/<token> links. 302 (not
+  // only use booking links (<ending>-<link_key>, or the older /book/<slug>) and /cancel/<token> links. 302 (not
   // 301) so browsers do not cache the redirect for good.
   app.get('/', (req, res) => res.redirect(302, `${BASE}/admin`));
   const bookPage = page('book.html', 200, 'client');
   app.get('/book/:slug', bookPage);
   app.get('/cancel/:token', page('cancel.html', 200, 'client'));
+  app.get('/reschedule/:token', page('reschedule.html', 200, 'client'));
   // The panel only with a session; otherwise (signed out of the portal) a page that points to the
   // portal's sign-in, at the same address. no-store, so Back after signing out does not show the panel
   // from the browser cache.
@@ -660,7 +745,7 @@ function createApp(db) {
   });
   app.get('/terms', page('terms.html', 200, 'client'));
   app.get('/privacy', page('privacy.html', 200, 'client'));
-  app.get('/:key', (req, res, next) => (links.KEY_RE.test(req.params.key) ? bookPage(req, res) : next()));
+  app.get('/:key', (req, res, next) => (links.linkKeyOf(req.params.key) ? bookPage(req, res) : next()));
   app.use(notFoundPage);
 
   app.use((err, req, res, next) => {
@@ -679,7 +764,7 @@ if (require.main === module) {
   createApp(db).listen(config.port, config.listenHost, () => {
     console.log(`Meet scheduler running at http://localhost:${config.port}`);
     console.log(`  Admin panel: ${config.publicBaseUrl}/admin, inside 4XBO Portal at ${config.crm.returnPath}; sign-in checked with ${config.crm.apiUrl}`);
-    console.log(`  Client links: ${links.clientBase()}/<link key>${links.separate() ? ' (a host of their own; the panel is not reachable there)' : ' (set CLIENT_BASE_URL to give clients an address without the portal\'s)'}`);
+    console.log(`  Client links: ${links.clientBase()}/<link ending>-<key>${links.separate() ? ' (a host of their own; the panel is not reachable there)' : ' (set CLIENT_BASE_URL to give clients an address without the portal\'s)'}`);
     console.log(`  Listening on ${config.listenHost}${config.listenHost === '127.0.0.1' ? ' (this computer only; set LISTEN_HOST to open it to the network)' : ''}`);
     const users = db.prepare('SELECT id FROM users').all();
     const live = users.filter(u => google.connected(u.id)).length;

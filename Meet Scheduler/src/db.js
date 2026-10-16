@@ -13,10 +13,11 @@ const DEFAULT_SETTINGS = {
   slot_interval_min: 30,          // distance between candidate start times
   notify_email: '',               // where new-booking alerts go
   host_name: '',                  // who clients meet, in emails and on the booking page
+  daily_limits: {},               // { weekday (0 = Sunday): most confirmed bookings that day }; saved with the weekly hours
 };
 
 // The tables that belong to one user's dashboard (user_id).
-const USER_TABLES = ['meeting_types', 'weekly_hours', 'date_overrides', 'bookings', 'notifications'];
+const USER_TABLES = ['meeting_types', 'weekly_hours', 'date_overrides', 'bookings', 'notifications', 'cohost_hidden', 'cohost_saved'];
 
 function open(dbPath) {
   if (dbPath !== ':memory:') fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -151,6 +152,26 @@ function open(dbPath) {
       linked_at INTEGER NOT NULL
     );
 
+    -- Recent co-hosts a dashboard removed from its suggestions (GET /api/admin/cohosts). Bookings keep
+    -- their co-hosts; upto_booking_id is the dashboard's newest booking at removal, so inviting the
+    -- person to a later meeting suggests them again.
+    CREATE TABLE IF NOT EXISTS cohost_hidden (
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      email TEXT NOT NULL,
+      upto_booking_id INTEGER NOT NULL,
+      hidden_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, email)
+    );
+
+    -- Co-hosts added by hand in Schedule a meeting (Add, Enter, a pasted list), kept as suggestions
+    -- before any meeting invites them (POST /api/admin/cohosts). Removing one deletes its row.
+    CREATE TABLE IF NOT EXISTS cohost_saved (
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      email TEXT NOT NULL,
+      saved_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, email)
+    );
+
     -- Left by an unreleased build that saved the client secret and refresh token unencrypted from
     -- Settings. Both now come from .env and google_connections.
     DROP TABLE IF EXISTS google_account;
@@ -168,9 +189,20 @@ function addColumn(db, table, column, def) {
 function migrate(db) {
   ensureLinkKeys(db);
   addColumn(db, 'meeting_types', 'deleted_at', 'INTEGER');
-  // When the admin last moved the meeting to another time (rescheduleBooking), and from when.
+  // When the meeting was last moved to another time (rescheduleBooking), from when, and by whom
+  // ('admin' or 'client'; NULL on rows moved before clients could, which were all the admin's).
   addColumn(db, 'bookings', 'rescheduled_at', 'INTEGER');
   addColumn(db, 'bookings', 'previous_start_utc', 'INTEGER');
+  addColumn(db, 'bookings', 'rescheduled_by', 'TEXT');
+  // Co-host emails of a meeting scheduled from the panel, as a JSON array (src/bookings.js validateCohosts).
+  addColumn(db, 'bookings', 'cohosts', "TEXT NOT NULL DEFAULT '[]'");
+  // Where meetings happen (src/bookings.js resolveFormat). A link's format: 'meet', 'in_person' (at its
+  // address) or 'choice'; a booking's: 'meet' or 'in_person', with location the address it is at. Rows
+  // from before are Google Meet.
+  addColumn(db, 'meeting_types', 'format', "TEXT NOT NULL DEFAULT 'meet'");
+  addColumn(db, 'meeting_types', 'address', "TEXT NOT NULL DEFAULT ''");
+  addColumn(db, 'bookings', 'format', "TEXT NOT NULL DEFAULT 'meet'");
+  addColumn(db, 'bookings', 'location', "TEXT NOT NULL DEFAULT ''");
   for (const t of USER_TABLES) addColumn(db, t, 'user_id', 'INTEGER REFERENCES users(id)');
   addColumn(db, 'sessions', 'user_id', 'INTEGER');
   // The portal user a session belongs to, and an HMAC of the portal session cookie it was made for.

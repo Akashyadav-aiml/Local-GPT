@@ -175,20 +175,20 @@ After enabling HTTPS the backend will set cookies as `SameSite=None; Secure` (NO
 
 ---
 
-## 6a. Meetings: the clients' address (meeting.4xbo.com)
+## 6a. Meetings: the clients' address (meetings.4xbo.com)
 
 The Meet Scheduler (PM2 app `meet-scheduler`, `127.0.0.1:3100`) is reached two ways:
 
 - **The panel:** `https://chat.4xbo.com/meet`, through the frontend's `/meet` rewrite. Nothing to add to the proxy.
-- **Clients:** booking links `https://meeting.4xbo.com/<key>`, cancel links and every link in client emails. It is a host of its own, so clients never see `chat.4xbo.com`. Only the client pages answer there; `/admin` and the panel's API are 404.
+- **Clients:** booking links `https://meetings.4xbo.com/<link ending>-<key>` (for example `https://meetings.4xbo.com/akash-a6a7f34f15ba`), cancel links and every link in client emails. It is a host of its own, so clients never see `chat.4xbo.com`. Only the client pages answer there; `/admin` and the panel's API are 404.
 
-1. **DNS** (4xbo.com's DNS is at GoDaddy): add an `A` record, name `meeting`, value = the server's IP (the one `chat.4xbo.com` points to).
-2. **nginx** (`/etc/nginx/sites-available/meeting.4xbo.com`):
+1. **DNS** (4xbo.com's DNS is at GoDaddy): add an `A` record, name `meetings`, value = the server's IP (the one `chat.4xbo.com` points to).
+2. **nginx** (`/etc/nginx/sites-available/meetings.4xbo.com`):
 
    ```nginx
    server {
        listen 80;
-       server_name meeting.4xbo.com;
+       server_name meetings.4xbo.com;
 
        location / {
            proxy_pass http://127.0.0.1:3100;
@@ -202,28 +202,28 @@ The Meet Scheduler (PM2 app `meet-scheduler`, `127.0.0.1:3100`) is reached two w
    ```
 
    ```bash
-   sudo ln -s /etc/nginx/sites-available/meeting.4xbo.com /etc/nginx/sites-enabled/
+   sudo ln -s /etc/nginx/sites-available/meetings.4xbo.com /etc/nginx/sites-enabled/
    sudo nginx -t && sudo systemctl reload nginx
-   sudo certbot --nginx -d meeting.4xbo.com   # HTTPS, and http -> https
+   sudo certbot --nginx -d meetings.4xbo.com   # HTTPS, and http -> https
    ```
 
-   Keep `Host $host`: the scheduler tells the clients' host from the portal by it. `X-Forwarded-For` keeps the booking rate limits per client. (Caddy: `meeting.4xbo.com { reverse_proxy localhost:3100 }`.)
+   Keep `Host $host`: the scheduler tells the clients' host from the portal by it. `X-Forwarded-For` keeps the booking rate limits per client. (Caddy: `meetings.4xbo.com { reverse_proxy localhost:3100 }`.)
 3. **`backend/.env`**, then `sudo -u 4xbo pm2 restart meet-scheduler`:
 
    ```
    MEET_PUBLIC_BASE_URL=https://chat.4xbo.com/meet
-   MEET_CLIENT_BASE_URL=https://meeting.4xbo.com
+   MEET_CLIENT_BASE_URL=https://meetings.4xbo.com
    ```
 
-   The startup log then shows `Client links: https://meeting.4xbo.com/<link key> (a host of their own; ...)`.
+   The startup log then shows `Client links: https://meetings.4xbo.com/<link ending>-<key> (a host of their own; ...)`.
 4. **Check:**
 
    ```bash
-   curl -s https://meeting.4xbo.com/api/public/config                        # JSON
-   curl -s -o /dev/null -w "%{http_code}\n" https://meeting.4xbo.com/admin   # 404
+   curl -s https://meetings.4xbo.com/api/public/config                        # JSON
+   curl -s -o /dev/null -w "%{http_code}\n" https://meetings.4xbo.com/admin   # 404
    ```
 
-   Booking links in Meetings now read `https://meeting.4xbo.com/<key>`. Links sent earlier (`chat.4xbo.com/meet/book/...`) redirect there. Google Cloud needs no change: Connect Google stays on `https://chat.4xbo.com/meet/auth/google/callback`.
+   Booking links in Meetings now read `https://meetings.4xbo.com/<link ending>-<key>`. Links sent earlier (`chat.4xbo.com/meet/book/...`, or `meetings.4xbo.com/<key>`) keep working. Google Cloud needs no change: Connect Google stays on `https://chat.4xbo.com/meet/auth/google/callback`.
 
 ---
 

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/img/favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="/img/apple-touch-icon.png">
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/site.css">
+  <title>Change your meeting time | {{COMPANY}}</title>
+  <meta name="robots" content="noindex">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <span class="brand"><img class="brand-logo" src="/img/logo.png" alt="" width="32" height="28">{{COMPANY}} <span>Meetings</span></span>
+    </div>
+  </header>
+  <main id="main" class="book-page">
+    <div class="wrap">
+      <div class="book-intro">
+        <h1 class="sr-only">Choose a new time for your meeting</h1>
+      </div>
+      <div id="booker" class="gap-top">
+        <!-- Skeleton in the shape of the booking widget, replaced by booker.js once the link loads. -->
+        <div class="booker" aria-busy="true">
+          <div class="booker-head" aria-hidden="true"><div class="sk-stack"><div class="sk sk-line sk-title-line"></div><div class="sk sk-line sk-short gap-top"></div><div class="sk sk-line gap-top"></div></div></div>
+          <div data-el="main" aria-hidden="true"><div class="booker-body">
+            <div class="booker-cal"><div class="sk sk-line sk-short sk-gap"></div><div class="cal-grid"><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div><div class="sk sk-day"></div></div></div>
+            <div class="booker-times"><div class="sk sk-line sk-short sk-gap"></div><div class="times-list"><div class="sk sk-time"></div><div class="sk sk-time"></div><div class="sk sk-time"></div><div class="sk sk-time"></div><div class="sk sk-time"></div><div class="sk sk-time"></div><div class="sk sk-time"></div><div class="sk sk-time"></div></div></div>
+          </div></div>
+          <p class="sr-only">Loading the times you can move to</p>
+        </div>
+      </div>
+    </div>
+  </main>
+  <script src="/js/common.js"></script>
+  <script src="/js/booker.js"></script>
+  <script src="/js/reschedule.js"></script>
+</body>
+</html>

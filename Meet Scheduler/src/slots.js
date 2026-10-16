@@ -40,6 +40,14 @@ function withoutOwnTime(busy, start, end) {
     : [b.start < start && { start: b.start, end: start }, b.end > end && { start: end, end: b.end }].filter(Boolean)));
 }
 
+// How many of the intervals start on each date in tz. Counts a user's bookings against their
+// meetings-per-day limit (settings.daily_limits, by weekday).
+function startsPerDay(intervals, tz) {
+  const n = {};
+  for (const iv of intervals) { const d = T.dateInTz(iv.start, tz); n[d] = (n[d] || 0) + 1; }
+  return n;
+}
+
 // Step of the whole-day grid an admin move can use outside published hours.
 const ALL_DAY_STEP = 30;
 
@@ -48,6 +56,8 @@ const ALL_DAY_STEP = 30;
  * Returns { [viewerDate]: [isoStart, ...] } for viewer dates in [fromDate, toDate].
  * excludeBookingId: a booking being moved, which does not block its own new time.
  * allDay: ignore published hours and offer every free start of the whole day, every half hour.
+ *   It also ignores the meetings-per-day limit (an admin move may go outside the published rules).
+ * A host date already holding settings.daily_limits[weekday] confirmed bookings offers nothing.
  */
 function computeSlots({ db, type, settings, fromDate, toDate, viewerTz, now = Date.now(), externalBusy = [], excludeBookingId = null, allDay = false }) {
   const userId = type.user_id;
@@ -62,10 +72,15 @@ function computeSlots({ db, type, settings, fromDate, toDate, viewerTz, now = Da
   const hostTo = T.addDays(toDate, 1);
   const rangeStart = T.zonedToUtc(hostFrom, 0, hostTz);
   const rangeEnd = T.zonedToUtc(T.addDays(hostTo, 1), 0, hostTz);
-  const taken = bookedIntervals(db, userId, rangeStart, rangeEnd, excludeBookingId).concat(externalBusy.map(b => ({ start: b.start, end: b.end, buffer: 0 })));
+  const booked = bookedIntervals(db, userId, rangeStart, rangeEnd, excludeBookingId);
+  const perDay = startsPerDay(booked, hostTz);
+  const limits = allDay ? {} : settings.daily_limits || {};
+  const taken = booked.concat(externalBusy.map(b => ({ start: b.start, end: b.end, buffer: 0 })));
 
   const out = {};
   for (let d = hostFrom; d <= hostTo; d = T.addDays(d, 1)) {
+    const cap = limits[T.weekday(d)];
+    if (cap && (perDay[d] || 0) >= cap) continue;
     for (const w of allDay ? [{ start: 0, end: 1440 }] : windowsForDate(db, userId, d)) {
       // Window end as a real instant: on a DST-change day the clock arithmetic below is off by an hour.
       const windowEnd = T.zonedToUtc(d, w.end, hostTz);
@@ -87,9 +102,10 @@ function computeSlots({ db, type, settings, fromDate, toDate, viewerTz, now = Da
 }
 
 // Re-check a single requested start time using exactly the same rules the calendar shows.
-function isBookable({ db, type, settings, startUtc, now = Date.now(), externalBusy = [] }) {
+// excludeBookingId: a booking the client is moving, which does not block its own new time.
+function isBookable({ db, type, settings, startUtc, now = Date.now(), externalBusy = [], excludeBookingId = null }) {
   const hostDate = T.dateInTz(startUtc, settings.timezone);
-  const slots = computeSlots({ db, type, settings, fromDate: hostDate, toDate: hostDate, viewerTz: settings.timezone, now, externalBusy });
+  const slots = computeSlots({ db, type, settings, fromDate: hostDate, toDate: hostDate, viewerTz: settings.timezone, now, externalBusy, excludeBookingId });
   return (slots[hostDate] || []).includes(new Date(startUtc).toISOString());
 }
 

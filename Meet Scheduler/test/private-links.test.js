@@ -74,6 +74,11 @@ test('editing a link keeps its key; new meeting types get their own key', async 
     assert.equal(renamed.status, 200, JSON.stringify(renamed.body));
     assert.equal(renamed.body.slug, `sales-${key}`);
     assert.equal(renamed.body.linkName, 'sales');
+    assert.equal(renamed.body.url, `http://test.local/sales-${key}`, 'the new ending shows in the link');
+    // The link sent before the rename still opens the same meeting type, and books it.
+    assert.equal((await s.call('GET', `/api/public/types/${s.slug}`)).body.id, intro.id);
+    const at = Object.values((await s.call('GET', `/api/public/availability?type=${s.slug}&${range()}`)).body.days)[0][0];
+    assert.equal((await s.call('POST', '/api/public/bookings', { type: s.slug, start: at, name: 'Asha', email: 'asha@example.com', notes: 'Hi', timezone: 'Asia/Kolkata' })).status, 201);
     // Sending the full slug back (as an older panel would) does not add the key twice.
     const again = await s.call('PUT', `/api/admin/types/${intro.id}`, { title: 'Intro', slug: `sales-${key}`, durationMin: 30, bufferMin: 10, description: '', active: true });
     assert.equal(again.body.slug, `sales-${key}`);

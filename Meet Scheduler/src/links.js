@@ -1,8 +1,9 @@
 'use strict';
 // Addresses clients get. The panel lives inside 4XBO Portal (PUBLIC_BASE_URL, e.g. chat.4xbo.com/meet),
 // but what is sent to clients (booking links, cancel links, the links in their emails) uses
-// CLIENT_BASE_URL, an address of its own (https://meeting.4xbo.com in production), so a client never sees the
-// portal's address. A booking link is just the type's private key there: <CLIENT_BASE_URL>/<link_key>.
+// CLIENT_BASE_URL, an address of its own (https://meetings.4xbo.com in production), so a client never sees the
+// portal's address. A booking link is the type's slug there, the ending the team chose and then the
+// type's private key: <CLIENT_BASE_URL>/<ending>-<link_key> (meetings.4xbo.com/akash-a6a7f34f15ba).
 // Without CLIENT_BASE_URL everything stays on PUBLIC_BASE_URL, as before.
 const config = require('./config');
 
@@ -18,8 +19,15 @@ const separate = () => clientUrl().host !== new URL(config.publicBaseUrl).host;
 // portal's own host, so a request through the portal never counts as the clients' host.
 const isClientRequest = req => separate() && req.host === clientUrl().host;
 
-const KEY_RE = /^[0-9a-f]{12}$/;
-const bookingUrl = t => `${clientBase()}/${t.link_key}`;
+// The last part of a booking link: the ending and the key ("akash-a6a7f34f15ba"), or the key on its own
+// (links sent before the ending was shown). Only the key finds the meeting type, so a link keeps
+// working after its ending is changed, and the ending alone (guessable) finds nothing.
+const LINK_RE = /^(?:[a-z0-9]+(?:-[a-z0-9]+)*-)?([0-9a-f]{12})$/i;
+const linkKeyOf = s => LINK_RE.exec(String(s ?? ''))?.[1].toLowerCase() || null;
+const bookingUrl = t => `${clientBase()}/${t.slug}`;
+// Cancel and reschedule share the booking's cancel_token (192 random bits, never the booking id). Both
+// stop working once the meeting has started.
 const cancelUrl = token => `${clientBase()}/cancel/${token}`;
+const rescheduleUrl = token => `${clientBase()}/reschedule/${token}`;
 
-module.exports = { clientBase, clientBasePath, separate, isClientRequest, bookingUrl, cancelUrl, KEY_RE };
+module.exports = { clientBase, clientBasePath, separate, isClientRequest, bookingUrl, cancelUrl, rescheduleUrl, linkKeyOf };

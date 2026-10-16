@@ -13,7 +13,7 @@ You need:
 
 - [ ] `node -v` shows **v22.13 or newer**.
 - [ ] `pm2 list` shows `whatsapp-backend`, `portal-frontend` and `meet-scheduler`, all **online**. Run it again a minute later: the restart count (↺) has not gone up.
-- [ ] `pm2 logs meet-scheduler --lines 20 --nostream` shows `Client links: https://meeting.4xbo.com/<link key> (a host of their own; …)` and no errors.
+- [ ] `pm2 logs meet-scheduler --lines 20 --nostream` shows `Client links: https://meetings.4xbo.com/<link key> (a host of their own; …)` and no errors.
 - [ ] `curl -s http://127.0.0.1:4000/readyz` shows `{"ready":true,…}`.
 - [ ] `grep -c '^MEET_' backend/.env` shows **13**, or 14 if you added `MEET_CRM_SESSION_COOKIE`.
 - [ ] Only **one** backend and **one** frontend process exist in `pm2 list`. No duplicates under other names.
@@ -21,10 +21,10 @@ You need:
 ## B. Addresses (about 2 minutes, from any computer)
 
 - [ ] `https://chat.4xbo.com/meet/api/public/config` shows JSON with `"companyName":"4XBO"`.
-- [ ] `https://meeting.4xbo.com/api/public/config` shows the same JSON, with a valid padlock (HTTPS).
-- [ ] `http://meeting.4xbo.com/api/public/config` redirects to `https://`.
-- [ ] `https://meeting.4xbo.com/admin` shows **Page not found**. That is correct: the panel is not on the client address.
-- [ ] `https://meeting.4xbo.com/` shows **Page not found**. That is correct too.
+- [ ] `https://meetings.4xbo.com/api/public/config` shows the same JSON, with a valid padlock (HTTPS).
+- [ ] `http://meetings.4xbo.com/api/public/config` redirects to `https://`.
+- [ ] `https://meetings.4xbo.com/admin` shows **Page not found**. That is correct: the panel is not on the client address.
+- [ ] `https://meetings.4xbo.com/` shows **Page not found**. That is correct too.
 
 ## C. Portal and WhatsApp
 
@@ -36,20 +36,20 @@ You need:
 
 - [ ] **Meetings** opens and shows the Meetings header.
 - [ ] Click **Google**, choose your Google account and allow **every** permission. You return to Meetings, and the header shows your Google email with a **green** dot.
-- [ ] Dashboard → **Booking links**: the link reads `https://meeting.4xbo.com/` followed by 12 characters (digits and the letters a–f).
-- [ ] **Copy** works. **Email this link** to your second email address: the email arrives from your Gmail, and its link is the `meeting.4xbo.com` one.
+- [ ] Dashboard → **Booking links**: the link reads `https://meetings.4xbo.com/` followed by 12 characters (digits and the letters a–f).
+- [ ] **Copy** works. **Email this link** to your second email address: the email arrives from your Gmail, and its link is the `meetings.4xbo.com` one.
 - [ ] The **Schedule meeting** button in the header opens the schedule form, and the settings icon opens Settings.
 - [ ] Every staff member who will send links connects their own Google account once, from a **browser**. Google blocks its sign-in inside the phone app.
 
 ## E. Client side (use your second email address)
 
-- [ ] Open the booking link in a **private window**. The booking page is on `meeting.4xbo.com`; `chat.4xbo.com`, "Signed in" and "Dashboard" appear nowhere.
+- [ ] Open the booking link in a **private window**. The booking page is on `meetings.4xbo.com`; `chat.4xbo.com`, "Signed in" and "Dashboard" appear nowhere.
 - [ ] Book a time. The page says **You are booked**, the staff Google Calendar has the event with a Meet link, and the second address gets a confirmation email with the Meet link.
-- [ ] In that email, the **Cancel this booking** link points to `https://meeting.4xbo.com/cancel/…`.
+- [ ] In that email, the **Cancel this booking** link points to `https://meetings.4xbo.com/cancel/…`.
 - [ ] Cancel through it. The page says **This meeting is cancelled**, a cancellation email arrives, and the Calendar event is gone.
-- [ ] **Book a new time** on the cancelled page goes back to the same `meeting.4xbo.com` link.
+- [ ] **Book a new time** on the cancelled page goes back to the same `meetings.4xbo.com` link.
 - [ ] Meetings → **Bookings** → Cancelled (or All) lists that booking.
-- [ ] An old-style link `https://chat.4xbo.com/meet/<the 12 characters>` ends on `https://meeting.4xbo.com/<the 12 characters>`.
+- [ ] An old-style link `https://chat.4xbo.com/meet/<the 12 characters>` ends on `https://meetings.4xbo.com/<the 12 characters>`.
 
 ## F. Notifications (the fixes in this release)
 

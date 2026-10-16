@@ -1,13 +1,19 @@
 'use strict';
-// The booking calendar on a booking link. Availability is only reachable through such a link.
+// The booking calendar on a booking link. Availability is only reachable through such a link, or through
+// a booking's own reschedule link (reschedule.js extends this class: availabilityUrl, renderForm).
 window.Booker = class Booker {
-  constructor(root, { types, slug, googleConnected, hostName = '' }) {
+  constructor(root, opts) {
+    const { types, slug, googleConnected, hostName = '', company = '', tz } = opts;
+    this.opts = opts;
     this.root = root;
     this.types = types;
     this.type = types.find(t => t.slug === slug) || types[0];
     this.googleConnected = googleConnected;
     this.hostName = hostName;
-    this.tz = MS.browserTz();
+    this.company = company;
+    // A "Client chooses" link: 'meet' or 'in_person' once the client picks on the front panel or the form.
+    this.format = null;
+    this.tz = tz || MS.browserTz();
     const t = MS.todayIn(this.tz);
     this.month = { y: +t.slice(0, 4), m: +t.slice(5, 7) };
     this.days = {};
@@ -29,39 +35,74 @@ window.Booker = class Booker {
           `<button type="button" data-slug="${esc(t.slug)}" aria-pressed="${t.slug === this.type.slug}">${esc(t.title)}, ${t.durationMin} min</button>`).join('')}</div>` : ''}
         <div class="booker-head">
           <div class="booker-intro">
-            ${this.hostName ? `<p class="booker-kicker">Meeting with ${esc(this.hostName)}</p>` : ''}
+            ${this.hostName ? `<p class="booker-kicker">Meeting with ${esc(this.hostName)}${this.company && this.company.toLowerCase() !== this.hostName.toLowerCase() ? `, ${esc(this.company)}` : ''}</p>` : ''}
             <h2 class="booker-title" data-el="title"></h2>
             <ul class="booker-facts">
               <li>${MS.clock()}<span class="booker-meta" data-el="meta"></span></li>
-              <li>${MS.videocam()}<span>Google Meet</span></li>
+              <li data-el="where"></li>
             </ul>
+            <div class="booker-formats" data-el="formats" hidden></div>
             <p class="booker-desc" data-el="desc"></p>
           </div>
-          <ul class="booker-steps" aria-label="How it works">
-            <li>${MS.check()}Pick a day and a time</li>
-            <li>${MS.check()}Get a confirmation email with the Meet link</li>
-            <li>${MS.check()}Cancel from that email if plans change</li>
-          </ul>
         </div>
         <div data-el="main"></div>
         <p class="sr-only" aria-live="polite" data-el="live"></p>
       </div>`;
     this.$ = name => this.root.querySelector(`[data-el="${name}"]`);
+    // The front panel's Google Meet / In person buttons; the form's Meeting type follows the pick.
+    this.$('formats').addEventListener('click', e => {
+      const b = e.target.closest('button[data-format]'); if (!b) return;
+      this.pickFormat(b.dataset.format);
+    });
     if (multi) this.root.querySelector('.type-picker').addEventListener('click', e => {
       const b = e.target.closest('button[data-slug]'); if (!b) return;
       this.type = this.types.find(t => t.slug === b.dataset.slug);
       this.root.querySelectorAll('.type-picker button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
-      this.selectedDate = null; this.selectedTime = null;
+      this.selectedDate = null; this.selectedTime = null; this.format = null;
       this.load();
     });
     this.renderPicker();
   }
 
+  availabilityUrl(from, to) {
+    return `/api/public/availability?type=${encodeURIComponent(this.type.slug)}&from=${from}&to=${to}&tz=${encodeURIComponent(this.tz)}`;
+  }
+
   renderHead() {
-    this.$('title').textContent = this.type.title;
-    this.$('meta').textContent = `${this.type.durationMin} minutes`;
-    this.$('desc').textContent = this.type.description || '';
-    this.$('desc').hidden = !this.type.description;
+    const t = this.type, { esc } = MS;
+    this.$('title').textContent = t.title;
+    this.$('meta').textContent = `${t.durationMin} minutes`;
+    this.$('desc').textContent = t.description || '';
+    this.$('desc').hidden = !t.description;
+    // Where it happens: the link's format (src/bookings.js resolveFormat). A 'choice' link lets the client
+    // pick on the front panel (and again in the form, where the pick is required).
+    const choice = t.format === 'choice';
+    this.$('where').hidden = choice;
+    this.$('where').innerHTML = t.format === 'in_person' ? `${MS.pin()}<span>In person, ${esc(t.address)}</span>`
+      : choice ? '' : `${MS.videocam()}<span>Google Meet</span>`;
+    const box = this.$('formats');
+    box.hidden = !choice;
+    box.innerHTML = !choice ? '' : `
+      <p class="booker-formats-label" id="fmt-label-${t.id}">Meeting type</p>
+      <div class="booker-formats-row" role="group" aria-labelledby="fmt-label-${t.id}">
+        <button type="button" data-format="meet" aria-pressed="${this.format === 'meet'}">${MS.videocam()}<span>Google Meet</span></button>
+        <button type="button" data-format="in_person" aria-pressed="${this.format === 'in_person'}">${MS.pin()}<span>In person</span></button>
+      </div>
+      ${this.format === 'in_person' ? `<p class="booker-formats-addr">${esc(t.address)}</p>` : ''}`;
+  }
+
+  // The client's pick on a 'choice' link, kept in step between the front panel and the form.
+  pickFormat(f) {
+    if (f !== 'meet' && f !== 'in_person') return;
+    this.format = f;
+    this.renderHead();
+    const form = this.$('form');
+    if (!form) return;
+    const radio = form.querySelector(`input[name=format][value="${f}"]`);
+    if (radio) radio.checked = true;
+    form.querySelectorAll('input[name=format]').forEach(x => x.removeAttribute('aria-invalid'));
+    const err = form.querySelector('[data-error-for=format]');
+    if (err) err.textContent = '';
   }
 
   renderPicker() {
@@ -119,13 +160,13 @@ window.Booker = class Booker {
     const last = new Date(Date.UTC(this.month.y, this.month.m, 0)).getUTCDate();
     const from = `${this.monthKey()}-01`, to = `${this.monthKey()}-${String(last).padStart(2, '0')}`;
     try {
-      const r = await MS.api('GET', `/api/public/availability?type=${encodeURIComponent(this.type.slug)}&from=${from}&to=${to}&tz=${encodeURIComponent(this.tz)}`);
+      const r = await MS.api('GET', this.availabilityUrl(from, to));
       if (id !== this.req) return;
       this.days = r.days; this.lastBookable = r.lastBookableDate;
       if (!this.selectedDate || !this.days[this.selectedDate]) this.selectedDate = Object.keys(this.days).sort()[0] || null;
     } catch (e) {
       if (id !== this.req) return;
-      this.days = {}; this.error = e.message;
+      this.days = {}; this.error = MS.errorMessage(e);
     }
     this.loading = false;
     this.renderCalendar(); this.renderTimes();
@@ -197,23 +238,33 @@ window.Booker = class Booker {
             <p class="fine">${this.type.durationMin} minutes, ${esc(this.tz.replace(/_/g, ' '))} time</p></div>
           <button type="button" class="linklike" data-act="back">Change time</button>
         </div>
-        <div class="field"><label for="bk-name">Your name</label>
+        ${this.type.format === 'choice' ? `<fieldset class="format-pick">
+          <legend>Meeting type</legend>
+          <label class="format-opt"><input type="radio" name="format" value="meet"${this.format === 'meet' ? ' checked' : ''}>
+            <span><strong>${MS.videocam()}Google Meet</strong><span class="fine">A video call. The link comes with your confirmation.</span></span></label>
+          <label class="format-opt"><input type="radio" name="format" value="in_person"${this.format === 'in_person' ? ' checked' : ''}>
+            <span><strong>${MS.pin()}In person</strong><span class="fine">${esc(this.type.address)}</span></span></label>
+          <span class="field-error" data-error-for="format"></span></fieldset>` : ''}
+        <div class="field"><label for="bk-name">Name</label>
           <input id="bk-name" name="name" type="text" autocomplete="name" required maxlength="100">
           <span class="field-error" data-error-for="name"></span></div>
-        <div class="field"><label for="bk-email">Gmail or email address</label>
-          <input id="bk-email" name="email" type="email" autocomplete="email" required maxlength="200" placeholder="name@gmail.com">
+        <div class="field"><label for="bk-email">Email</label>
+          <input id="bk-email" name="email" type="email" autocomplete="email" required maxlength="200">
           <span class="field-error" data-error-for="email"></span></div>
-        <div class="field"><label for="bk-notes">Reason for the meeting</label>
+        <div class="field"><label for="bk-notes">Reason</label>
           <textarea id="bk-notes" name="notes" required maxlength="1000"></textarea>
           <span class="field-error" data-error-for="notes"></span></div>
         <div class="notice notice-error" role="alert" data-el="formerr"></div>
         <div class="form-actions">
           <button class="btn" type="submit" data-el="submit">Book meeting</button>
-          <p class="fine">By booking you agree to our <a href="${MS.url('/terms')}">Terms</a> and <a href="${MS.url('/privacy')}">Privacy Policy</a>.</p>
         </div>
       </form>`;
     const form = this.$('form');
+    // The count appears only close to the limit, so the form stays plain.
+    MS.charCount(form.querySelector('#bk-notes'), { from: 900 });
     form.querySelector('#bk-name').focus();
+    // Picking a meeting type clears its "choose one" error at once and updates the front panel.
+    form.querySelectorAll('input[name=format]').forEach(r => r.addEventListener('change', () => this.pickFormat(r.value)));
     form.querySelector('[data-act=back]').addEventListener('click', () => { this.renderPicker(); this.$('times').querySelector(`[data-time="${t}"]`)?.focus(); });
     form.addEventListener('submit', e => { e.preventDefault(); this.submit(form); });
   }
@@ -227,21 +278,22 @@ window.Booker = class Booker {
     if (!fd.get('name').trim()) local.name = 'Enter your name.';
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fd.get('email').trim())) local.email = 'Enter an email address like name@gmail.com.';
     if (!fd.get('notes').trim()) local.notes = 'Tell us the reason for the meeting.';
+    if (this.type.format === 'choice' && !fd.get('format')) local.format = 'Choose Google Meet or in person.';
     if (Object.keys(local).length) return MS.showFieldErrors(form, local);
     MS.showFieldErrors(form, {});
     btn.disabled = true; btn.textContent = 'Booking…'; btn.setAttribute('aria-busy', 'true');
     try {
       const b = await MS.api('POST', '/api/public/bookings', {
         type: this.type.slug, start: this.selectedTime, timezone: this.tz,
-        name: fd.get('name'), email: fd.get('email'), notes: fd.get('notes'),
+        name: fd.get('name'), email: fd.get('email'), notes: fd.get('notes'), format: fd.get('format') || undefined,
       });
       this.renderDone(b);
     } catch (e) {
       btn.disabled = false; btn.textContent = 'Book meeting'; btn.removeAttribute('aria-busy');
       if (e.fields) return MS.showFieldErrors(form, e.fields);
-      err.textContent = e.message;
+      err.textContent = MS.errorMessage(e);
       if (e.status === 409) {
-        err.innerHTML = `${MS.esc(e.message)} <button type="button" class="linklike" data-act="pick">See open times</button>`;
+        err.innerHTML = `${MS.esc(MS.errorMessage(e))} <button type="button" class="linklike" data-act="pick">See open times</button>`;
         err.querySelector('[data-act=pick]').addEventListener('click', () => { this.selectedTime = null; this.renderPicker(); this.load(); });
       }
     }
@@ -254,14 +306,16 @@ window.Booker = class Booker {
         <h3><span class="done-icon">${MS.check()}</span>You are booked</h3>
         <dl>
           <dt>When</dt><dd class="tnum">${esc(MS.fmtDate(b.start, this.tz))}, ${esc(MS.fmtTime(b.start, this.tz))} to ${esc(MS.fmtTime(b.end, this.tz))}<br><span class="fine">${esc(this.tz.replace(/_/g, ' '))} time</span></dd>
-          <dt>Google Meet</dt><dd>${b.meetLink
-            ? `<a href="${esc(b.meetLink)}" target="_blank" rel="noopener">${esc(b.meetLink)}</a>`
-            : this.googleConnected
-              ? `<span class="notice notice-info notice-inline">Google is still creating the Meet link. We will email it to you before the meeting.</span>`
-              : `<span class="notice notice-info notice-inline">Simulation mode: Google is not connected on this server, so no Meet link was created.</span>`}</dd>
+          ${b.format === 'in_person'
+            ? `<dt>Where</dt><dd>${esc(b.location)}<br><a href="${esc(MS.mapsUrl(b.location))}" target="_blank" rel="noopener">Get directions</a></dd>`
+            : `<dt>Google Meet</dt><dd>${b.meetLink
+              ? `<a href="${esc(b.meetLink)}" target="_blank" rel="noopener">${esc(b.meetLink)}</a>`
+              : this.googleConnected
+                ? `<span class="notice notice-info notice-inline">Google is still creating the Meet link. We will email it to you before the meeting.</span>`
+                : `<span class="notice notice-info notice-inline">Simulation mode: Google is not connected on this server, so no Meet link was created.</span>`}</dd>`}
           <dt>Confirmation</dt><dd>Sent to ${esc(b.clientEmail)}</dd>
         </dl>
-        <p class="next">We will email a reminder before the call with the same link. To cancel, use the link in the email or <a href="${esc(b.cancelUrl)}">cancel here</a>.</p>
+        <p class="next">Need to change it? <a href="${esc(b.rescheduleUrl)}">Reschedule</a> or <a href="${esc(b.cancelUrl)}">cancel</a>.</p>
       </div>`;
     this.$('done').focus();
   }

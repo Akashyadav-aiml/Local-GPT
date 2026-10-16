@@ -19,15 +19,16 @@ const UNIQUE_START = /UNIQUE constraint failed: bookings\.user_id, bookings\.sta
 const EMAIL_RE = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[a-z]{2,}$/i;
 
 // `notes` holds the client's reason for the meeting: required when booking from a link, optional
-// when the admin schedules from the panel.
-function validateClient({ name, email, notes, timezone }, { requireReason = false } = {}) {
+// when the admin schedules from the panel. So is the email: a meeting scheduled from the panel may have
+// none (stored as ''), and then the client gets no email at all (src/mailer.js); the host still does.
+function validateClient({ name, email, notes, timezone }, { requireReason = false, requireEmail = true } = {}) {
   const errors = {};
   const cleanName = String(name ?? '').trim();
   const cleanEmail = String(email ?? '').trim().toLowerCase();
   const cleanNotes = String(notes ?? '').trim();
   if (!cleanName) errors.name = 'Enter your name.';
   else if (cleanName.length > 100) errors.name = 'Use 100 characters or fewer.';
-  if (!cleanEmail) errors.email = 'Enter your email address.';
+  if (!cleanEmail) { if (requireEmail) errors.email = 'Enter your email address.'; }
   else if (!EMAIL_RE.test(cleanEmail) || cleanEmail.length > 200) errors.email = 'Enter an email address like name@company.com.';
   if (requireReason && !cleanNotes) errors.notes = 'Tell us the reason for the meeting.';
   else if (cleanNotes.length > 1000) errors.notes = 'Use 1000 characters or fewer.';
@@ -37,6 +38,48 @@ function validateClient({ name, email, notes, timezone }, { requireReason = fals
     throw e;
   }
   return { name: cleanName, email: cleanEmail, notes: cleanNotes, timezone: T.isValidTimeZone(timezone) ? timezone : null };
+}
+
+// Co-hosts: extra guests on the Google event of a meeting scheduled from the panel (never from a booking
+// link). Google sends them its invitation with the Meet link, and its updates when the meeting moves or
+// is cancelled; this app sends them no email. The host makes them Meet co-hosts in the call.
+const MAX_COHOSTS = 10;
+function validateCohosts(list, clientEmail) {
+  const fail = msg => { const e = new BookingError(422, 'invalid', 'Check the highlighted fields.'); e.fields = { cohosts: msg }; throw e; };
+  if (list == null) return [];
+  if (!Array.isArray(list)) fail('Send the co-hosts as a list of email addresses.');
+  const out = [];
+  for (const raw of list) {
+    const email = String(raw ?? '').trim().toLowerCase();
+    if (!email || out.includes(email)) continue;
+    if (!EMAIL_RE.test(email) || email.length > 200) fail(`"${email.slice(0, 60)}" is not an email address like name@company.com.`);
+    if (email === clientEmail) fail(`${email} is the client's email. The client is already invited.`);
+    out.push(email);
+  }
+  if (out.length > MAX_COHOSTS) fail(`Add up to ${MAX_COHOSTS} co-hosts.`);
+  return out;
+}
+
+// Where a meeting happens. A booking link's format is 'meet' (Google Meet), 'in_person' (at the link's
+// address) or 'choice' (the client picks one of the two); a booking's is 'meet' or 'in_person', with
+// location the address it is at ('' for Meet). From a link: the link's format, or the client's pick when
+// it is 'choice'; the address is always the link's. From the panel: the admin's pick, whatever the link
+// allows (default: the link's own, Meet for 'choice'), at the address typed for this meeting (default: the
+// link's). An in-person meeting has no Meet link at all, never a pending one (src/mailer.js).
+const TYPE_FORMATS = ['meet', 'in_person', 'choice'];
+const MAX_ADDRESS = 300;
+function resolveFormat(type, { format, location } = {}, source) {
+  const fail = (field, msg) => { const e = new BookingError(422, 'invalid', 'Check the highlighted fields.'); e.fields = { [field]: msg }; throw e; };
+  let f;
+  if (source === 'link' && type.format !== 'choice') f = type.format;
+  else if (format === 'meet' || format === 'in_person') f = format;
+  else if ((format === undefined || format === null || format === '') && source !== 'link') f = type.format === 'in_person' ? 'in_person' : 'meet';
+  else fail('format', 'Choose Google Meet or in person.');
+  if (f !== 'in_person') return { format: 'meet', location: '' };
+  const where = String((source === 'link' ? type.address : location ?? type.address) ?? '').trim();
+  if (!where) fail(source === 'link' ? 'format' : 'location', source === 'link' ? 'This link has no address for in-person meetings. Choose Google Meet.' : 'Enter the address.');
+  if (where.length > MAX_ADDRESS) fail('location', `Use ${MAX_ADDRESS} characters or fewer.`);
+  return { format: 'in_person', location: where };
 }
 
 async function externalBusyAround(userId, startUtc) {
@@ -49,15 +92,17 @@ async function externalBusyAround(userId, startUtc) {
  * transaction so two people submitting the same time cannot both succeed; the unique index is a second
  * guard. userId (admin bookings): the type must be that user's.
  */
-async function createBooking(db, { typeId, typeSlug, userId = null, start, client, source, now = Date.now() }) {
+async function createBooking(db, { typeId, typeSlug, userId = null, start, client, cohosts = null, meeting = {}, source, now = Date.now() }) {
   const type = Number.isInteger(typeId) && typeId > 0
     ? db.prepare('SELECT * FROM meeting_types WHERE id = ? AND user_id = ? AND deleted_at IS NULL').get(typeId, userId)
-    : typeSlug ? db.prepare('SELECT * FROM meeting_types WHERE slug = ? AND active = 1').get(typeSlug) : null;
+    : typeSlug ? db.prepare('SELECT * FROM meeting_types WHERE link_key = ? AND active = 1').get(links.linkKeyOf(typeSlug)) : null;
   if (!type || (source === 'link' && !type.active)) throw new BookingError(404, 'type_not_found', 'This booking link is no longer active.');
 
   const startUtc = Date.parse(start);
   if (!Number.isFinite(startUtc)) throw new BookingError(422, 'invalid', 'Choose a time.');
-  const c = validateClient(client, { requireReason: source === 'link' });
+  const c = validateClient(client, { requireReason: source === 'link', requireEmail: source === 'link' });
+  const co = source === 'admin' ? validateCohosts(cohosts, c.email) : [];
+  const m = resolveFormat(type, meeting, source);
   const owner = type.user_id;
   const settings = getSettings(db, owner);
   const clientTz = c.timezone || settings.timezone;
@@ -76,9 +121,9 @@ async function createBooking(db, { typeId, typeSlug, userId = null, start, clien
         throw new BookingError(409, 'slot_taken', 'That time was just taken or is no longer available. Choose another time.');
       }
       const token = crypto.randomBytes(24).toString('base64url');
-      const r = db.prepare(`INSERT INTO bookings (user_id, meeting_type_id, start_utc, end_utc, buffer_min, client_name, client_email, client_timezone, notes, source, cancel_token, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(owner, type.id, startUtc, endUtc, type.buffer_min, c.name, c.email, clientTz, c.notes, source, token, now);
+      const r = db.prepare(`INSERT INTO bookings (user_id, meeting_type_id, start_utc, end_utc, buffer_min, client_name, client_email, client_timezone, notes, source, cancel_token, created_at, cohosts, format, location)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(owner, type.id, startUtc, endUtc, type.buffer_min, c.name, c.email, clientTz, c.notes, source, token, now, JSON.stringify(co), m.format, m.location);
       return { id: Number(r.lastInsertRowid) };
     });
   } catch (e) {
@@ -87,18 +132,21 @@ async function createBooking(db, { typeId, typeSlug, userId = null, start, clien
     throw e;
   }
 
-  // The slot is held. Create the Google Calendar event with a Meet link; release the slot if that fails.
+  // The slot is held. Create the Google Calendar event (with a Meet link, or at the address for an
+  // in-person meeting); release the slot if that fails.
   let ev;
   try {
     ev = await google.createMeetEvent(owner, {
       title: `${type.title}: ${c.name}`,
-      description: [`Booked via ${source === 'link' ? 'booking link' : 'admin panel'}.`, `Client: ${c.name} <${c.email}>`, c.notes ? `Reason: ${c.notes}` : ''].filter(Boolean).join('\n'),
-      startUtc, endUtc, attendeeEmail: c.email, attendeeName: c.name,
+      description: [`Booked via ${source === 'link' ? 'booking link' : 'admin panel'}.`, `Client: ${c.name}${c.email ? ` <${c.email}>` : ''}`, c.notes ? `Reason: ${c.notes}` : ''].filter(Boolean).join('\n'),
+      // No client email: the client is no guest, so Google invites only the co-hosts (if any).
+      startUtc, endUtc, meet: m.format === 'meet', location: m.location,
+      attendees: [...(c.email ? [{ email: c.email, displayName: c.name }] : []), ...co.map(email => ({ email }))],
     });
   } catch (e) {
     db.prepare('DELETE FROM bookings WHERE id = ?').run(booking.id);
     console.error('[google] event creation failed', e.message);
-    throw new BookingError(502, 'calendar_failed', 'We could not create the Google Meet event. Nothing was booked. Try again.');
+    throw new BookingError(502, 'calendar_failed', `We could not create the Google ${m.format === 'meet' ? 'Meet' : 'Calendar'} event. Nothing was booked. Try again.`);
   }
   // The held row can be cancelled from the panel while Google is working. Then drop the new event
   // instead of attaching it (and mailing a confirmation) to a cancelled booking.
@@ -129,15 +177,24 @@ async function cancelBooking(db, booking, by) {
   return full;
 }
 
+// The meeting type a booking is moved within: its own length and gap, which a later edit of the type
+// does not change.
+function movingType(db, b) {
+  const t = db.prepare('SELECT * FROM meeting_types WHERE id = ?').get(b.meeting_type_id);
+  return { ...t, duration_min: Math.round((b.end_utc - b.start_utc) / MIN), buffer_min: b.buffer_min };
+}
+
 /**
  * Move a confirmed booking to another time (earlier or later), keeping its length, Meet link and
- * Google event. Same rules as an admin booking: not in the past, not on top of another meeting or a
- * Google busy block. The new time is held inside tx() first; if Google refuses the move, the row goes
- * back to the old time.
+ * Google event. by 'admin': not in the past, not on top of another meeting or a Google busy block, and
+ * any time of day. by 'client' (the reschedule link): only before the meeting starts, and only to a time
+ * the booking link would offer (published hours, minimum notice, booking window). The new time is held
+ * inside tx() first; if Google refuses the move, the row goes back to the old time.
  */
-async function rescheduleBooking(db, booking, start, now = Date.now()) {
+async function rescheduleBooking(db, booking, start, now = Date.now(), { by = 'admin' } = {}) {
   if (booking.status !== 'confirmed') throw new BookingError(409, 'not_confirmed', 'This booking is cancelled, so it cannot be moved.');
   if (booking.end_utc <= now) throw new BookingError(409, 'ended', 'This meeting has already ended.');
+  if (by === 'client' && booking.start_utc <= now) throw new BookingError(409, 'started', 'This meeting has already started, so it can no longer be moved here.');
   const startUtc = Date.parse(start);
   if (!Number.isFinite(startUtc)) throw new BookingError(422, 'invalid', 'Choose a new time.');
   if (startUtc === booking.start_utc) throw new BookingError(422, 'same_time', 'That is the current time. Choose a different one.');
@@ -145,13 +202,19 @@ async function rescheduleBooking(db, booking, start, now = Date.now()) {
   const fromUtc = booking.start_utc, fromEnd = booking.end_utc;
   const endUtc = startUtc + (fromEnd - fromUtc);
   const busy = slots.withoutOwnTime(await externalBusyAround(booking.user_id, startUtc), fromUtc, fromEnd);
+  const settings = getSettings(db, booking.user_id);
 
   try {
     tx(db, () => {
-      const taken = slots.bookedIntervals(db, booking.user_id, startUtc, endUtc, booking.id).concat(busy.map(b => ({ ...b, buffer: 0 })));
-      if (slots.conflicts(startUtc, endUtc, booking.buffer_min, taken)) throw new BookingError(409, 'slot_taken', 'That time overlaps another meeting. Choose a different time.');
-      const r = db.prepare(`UPDATE bookings SET start_utc = ?, end_utc = ?, rescheduled_at = ?, previous_start_utc = ?
-                            WHERE id = ? AND status = 'confirmed' AND start_utc = ?`).run(startUtc, endUtc, now, fromUtc, booking.id, fromUtc);
+      if (by === 'client') {
+        if (!slots.isBookable({ db, type: movingType(db, booking), settings, startUtc, now, externalBusy: busy, excludeBookingId: booking.id }))
+          throw new BookingError(409, 'slot_taken', 'That time was just taken or is no longer available. Choose another time.');
+      } else {
+        const taken = slots.bookedIntervals(db, booking.user_id, startUtc, endUtc, booking.id).concat(busy.map(b => ({ ...b, buffer: 0 })));
+        if (slots.conflicts(startUtc, endUtc, booking.buffer_min, taken)) throw new BookingError(409, 'slot_taken', 'That time overlaps another meeting. Choose a different time.');
+      }
+      const r = db.prepare(`UPDATE bookings SET start_utc = ?, end_utc = ?, rescheduled_at = ?, previous_start_utc = ?, rescheduled_by = ?
+                            WHERE id = ? AND status = 'confirmed' AND start_utc = ?`).run(startUtc, endUtc, now, fromUtc, by, booking.id, fromUtc);
       if (r.changes !== 1) throw new BookingError(409, 'changed', 'This booking changed in the meantime. Refresh and try again.');
     });
   } catch (e) {
@@ -165,7 +228,7 @@ async function rescheduleBooking(db, booking, start, now = Date.now()) {
     console.error('[google] moving the event failed', e.message);
     // Back to the old time, only if nothing else changed the row while Google was working.
     try {
-      db.prepare(`UPDATE bookings SET start_utc = ?, end_utc = ?, rescheduled_at = NULL, previous_start_utc = NULL
+      db.prepare(`UPDATE bookings SET start_utc = ?, end_utc = ?, rescheduled_at = NULL, previous_start_utc = NULL, rescheduled_by = NULL
                   WHERE id = ? AND status = 'confirmed' AND start_utc = ?`).run(fromUtc, fromEnd, booking.id, startUtc);
     } catch (x) { console.error(`[bookings] booking ${booking.id} could not go back to its old time`, x.message); }
     throw new BookingError(502, 'calendar_failed', 'We could not move the Google Calendar event. The meeting keeps its old time. Try again.');
@@ -174,22 +237,24 @@ async function rescheduleBooking(db, booking, start, now = Date.now()) {
   const full = mailer.loadBooking(db, booking.id);
   // Cancelled while Google was moving it: the cancellation already emailed the client.
   if (full.status !== 'confirmed') throw new BookingError(409, 'cancelled', 'This booking was cancelled while it was being moved.');
-  mailer.enqueueForReschedule(db, full, getSettings(db, booking.user_id), fromUtc, Date.now());
+  mailer.enqueueForReschedule(db, full, settings, fromUtc, Date.now(), by);
   mailer.processDue(db).catch(e => console.error('[email] immediate send failed', e));
   return full;
 }
 
-// What a client's page gets back: the cancel link and the booking link (for "Book a new time") are on
-// the clients' own address (src/links.js).
+// What a client's page gets back: the cancel, reschedule and booking links (for "Book a new time") are
+// on the clients' own address (src/links.js).
 function publicView(b, settings) {
   return {
     title: b.title, status: b.status,
     start: new Date(b.start_utc).toISOString(), end: new Date(b.end_utc).toISOString(),
+    durationMin: Math.round((b.end_utc - b.start_utc) / MIN),
     clientName: b.client_name, clientEmail: b.client_email, clientTimezone: b.client_timezone,
-    meetLink: b.meet_link, hostTimezone: settings.timezone,
+    meetLink: b.meet_link, format: b.format, location: b.location, hostTimezone: settings.timezone, hostName: mailer.hostIdentity(b.user_id, settings).name,
     cancelUrl: links.cancelUrl(b.cancel_token),
+    rescheduleUrl: links.rescheduleUrl(b.cancel_token),
     bookUrl: links.bookingUrl(b),
   };
 }
 
-module.exports = { createBooking, cancelBooking, rescheduleBooking, publicView, BookingError, validateClient };
+module.exports = { createBooking, cancelBooking, rescheduleBooking, movingType, publicView, BookingError, validateClient, validateCohosts, TYPE_FORMATS, MAX_ADDRESS };

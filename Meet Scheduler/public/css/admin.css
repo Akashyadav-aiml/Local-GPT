@@ -145,10 +145,16 @@ details p { margin-top: var(--s2); font-size: var(--fs-small); white-space: pre-
 
 .week { list-style: none; margin: 0; padding: 0; }
 .week > li { display: grid; grid-template-columns: 1fr; gap: var(--s2); padding: var(--s2) 0; border-bottom: 1px solid var(--line); }
-@media (min-width: 640px) { .week > li { grid-template-columns: 9rem 1fr; align-items: start; } }
+@media (min-width: 640px) { .week > li { grid-template-columns: 9rem 1fr auto; align-items: start; } }
 /* A day's ranges with its Add hours on the same line, so a week is seven short rows. */
 .week > li > div { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s2) var(--s4); }
 .week [data-act=add-range] { margin-top: 0; min-height: 40px; font-size: var(--fs-small); }
+/* Meetings per day: on the right of the day's hours (below them on phones). */
+.week > li > .day-limit { flex-wrap: nowrap; align-items: center; gap: var(--s2); min-height: 40px; }
+.week > li > .day-limit[hidden] { display: none; }
+.day-limit label { font-size: var(--fs-small); color: var(--ink-2); white-space: nowrap; }
+.day-limit input[type=number] { width: 6.5rem; min-height: 40px; }
+.week-hint { margin: var(--s3) 0 0; font-size: var(--fs-tiny); color: var(--ink-2); }
 .check { display: inline-flex; align-items: center; gap: var(--s3); min-height: 40px; font-weight: 600; cursor: pointer; }
 .check input { width: 18px; height: 18px; accent-color: var(--accent); }
 .ranges { display: grid; gap: var(--s2); }
@@ -206,10 +212,13 @@ details p { margin-top: var(--s2); font-size: var(--fs-small); white-space: pre-
 .radio-row label { display: inline-flex; gap: var(--s2); align-items: center; cursor: pointer; }
 .radio-row input { accent-color: var(--accent); width: 18px; height: 18px; }
 
-.grid-2 { display: grid; gap: var(--s4); grid-template-columns: 1fr; }
+/* align-items: start: a hint under one field (Link ending's link preview) must not stretch the field next to it. */
+.grid-2 { display: grid; gap: var(--s4); grid-template-columns: 1fr; align-items: start; }
 @media (min-width: 640px) { .grid-2 { grid-template-columns: 1fr 1fr; } }
 .grid-2 .field + .field { margin-top: 0; }
-.grid-2 + .field, .field + .grid-2 { margin-top: var(--s4); }
+.grid-2 + .field, .field + .grid-2, .grid-2 + .grid-2 { margin-top: var(--s4); }
+/* .field sets display, which beats [hidden]: the Address fields of the link form and of Schedule a meeting. */
+.field[hidden] { display: none; }
 legend { padding: 0; }
 
 .link-row { display: flex; gap: var(--s2); margin-top: var(--s3); }
@@ -247,6 +256,39 @@ legend { padding: 0; }
 .summary { margin-top: var(--s5); padding: var(--s4); background: var(--surface-sunk); border-radius: var(--r-card); }
 .summary p + p { margin-top: 2px; }
 .summary:empty { display: none; }
+/* Schedule > Co-hosts: the added emails as chips in front of the text field, like guests in Google
+   Calendar. The box is the field: the input inside has no border or ring of its own. */
+.chips-input { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); min-height: 44px; padding: 5px var(--s2); background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-control); cursor: text; }
+.chips-input:hover { border-color: var(--ink); }
+.chips-input:focus-within { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-ring); }
+.chips-input:has([aria-invalid=true]) { border-color: var(--danger); }
+.chips-input input[type=email] { flex: 1 1 12rem; min-width: 8rem; min-height: 32px; padding: 0 var(--s1); border: 0; background: transparent; }
+.chips-input input[type=email]:focus-visible { box-shadow: none; }
+.chips { display: flex; flex-wrap: wrap; gap: var(--s2); list-style: none; margin: 0; padding: 0; min-width: 0; }
+.chips:empty { display: none; }
+.chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 2px 2px 2px var(--s3); font-size: var(--fs-small); color: var(--ink); background: var(--accent-soft); border: 1px solid var(--accent-line); border-radius: var(--r-pill); cursor: default; }
+.chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-x { flex: none; width: 24px; height: 24px; display: inline-grid; place-items: center; padding: 0; border: 0; background: transparent; color: var(--ink-2); border-radius: 50%; cursor: pointer; }
+.chip-x:hover { background: var(--hover); color: var(--ink); }
+.chip-x svg { width: 14px; height: 14px; }
+/* Add sits at the right end of the box; Recent co-hosts opens under it, as wide as the box. */
+.cohost-combo { position: relative; }
+.chips-input .cohost-add { flex: none; min-height: 32px; margin-left: auto; }
+/* The Recent co-hosts toggle after Add; its arrow points up while the list is open. */
+.chips-input .cohost-toggle { flex: none; width: 32px; height: 32px; border-radius: var(--r-chip); }
+/* .icon-btn sets display, which beats [hidden]: no toggle while the list is empty. */
+.chips-input .cohost-toggle[hidden] { display: none; }
+.cohost-toggle svg { transition: transform .15s var(--ease); }
+.cohost-toggle[aria-expanded=true] { color: var(--ink); background: var(--hover); }
+.cohost-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
+.cohost-menu { left: 0; right: 0; padding: var(--s1); }
+.cohost-menu-label { padding: var(--s1) var(--s3) 2px; font-size: var(--fs-tiny); font-weight: 600; color: var(--ink-2); }
+/* Each entry: the email, then its remove button (x) at the right; picking the row picks the email. */
+.cohost-menu .picker-list li { display: flex; align-items: center; gap: var(--s2); padding-right: var(--s1); }
+.cohost-menu .picker-list li > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cohost-forget { flex: none; width: 28px; height: 28px; display: inline-grid; place-items: center; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--ink-2); cursor: pointer; }
+.cohost-forget:hover { background: var(--hover); color: var(--danger); }
+.cohost-forget svg { width: 14px; height: 14px; }
 
 .type-list { list-style: none; margin: var(--s4) 0 0; padding: 0; display: grid; gap: var(--s4); grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr)); align-items: start; }
 .type-list > li.box + li.box { margin-top: 0; }
@@ -324,6 +366,8 @@ dialog::backdrop { background: var(--backdrop); }
 dialog h2 { font-size: 1.375rem; }
 dialog p { margin-top: var(--s4); color: var(--ink-2); font-size: var(--fs-small); }
 dialog .form-actions { justify-content: flex-end; }
+/* Phones: the dialog's buttons full width, one per row, as other apps show them. */
+@media (max-width: 480px) { dialog { padding: var(--s5); } dialog .form-actions { flex-direction: column; align-items: stretch; } dialog .form-actions > .btn { width: 100%; } }
 
 /* The Connect Google step and the signed-out page (portal.html): one card, centred on the page. */
 .signin-wrap { min-height: calc(100vh - 64px); min-height: calc(100dvh - 64px); display: grid; place-items: center; padding: var(--s6) var(--s5) var(--s8); }
@@ -343,9 +387,14 @@ dialog .form-actions { justify-content: flex-end; }
 @media (max-width: 480px) { .signin-wrap { padding: var(--s4) var(--s4) var(--s6); place-items: start stretch; } .signin-body { padding: var(--s5); } .signin h1 { font-size: 1.75rem; } }
 
 /* Snackbar */
-.toast { position: fixed; left: var(--s4); right: var(--s4); bottom: var(--s4); background: var(--ink); color: var(--bg); padding: 14px var(--s5); border-radius: var(--r-card); font-size: var(--fs-small); font-weight: 600; z-index: 20; box-shadow: var(--shadow-3); }
+.toast { position: fixed; left: var(--s4); right: var(--s4); bottom: calc(var(--s4) + env(safe-area-inset-bottom, 0px)); background: var(--ink); color: var(--bg); padding: 14px var(--s5); border-radius: var(--r-card); font-size: var(--fs-small); font-weight: 600; z-index: 20; box-shadow: var(--shadow-3); }
 @media (min-width: 640px) { .toast { left: var(--s5); right: auto; bottom: var(--s5); max-width: 560px; } }
 .toast[hidden] { display: none; }
+/* An error snackbar: the same dark bar with a red edge, so it reads as a problem at a glance. */
+.toast.is-error { border-left: 4px solid var(--danger); }
+/* Offline bar across the top of the panel while the connection is gone (admin.js). */
+.net-banner { position: sticky; top: 0; z-index: 30; padding: var(--s2) var(--s4); text-align: center; font-size: var(--fs-small); font-weight: 600; color: var(--notice); background: var(--notice-soft); border-bottom: 1px solid var(--notice-line); }
+.net-banner[hidden] { display: none; }
 
 .plain-fieldset { border: 0; padding: 0; margin: var(--s4) 0 0; min-width: 0; }
 .range.spread { justify-content: space-between; }

@@ -77,6 +77,13 @@ test('each dashboard sees and changes only its own links, hours, settings, booki
     assert.deepEqual((await bob.call('GET', '/api/admin/overrides')).body, []);
     assert.equal((await s.call('GET', `/api/public/types/${alice.type.slug}`)).body.hostName, 'Alice A.', 'the booking page shows whose link it is');
     assert.equal((await s.call('GET', `/api/public/types/${bob.type.slug}`)).body.hostName, 'Bob');
+    // "Your name" set to just the company name is no person: the page falls back to the Google account's name.
+    const origAccount = google.account;
+    google.account = uid => (uid === bob.user.id ? { email: 'bob@gmail.com', name: 'Bob Builder' } : origAccount(uid));
+    try {
+      assert.equal((await bob.call('PUT', '/api/admin/settings', { host_name: '4xbo' })).status, 200);
+      assert.equal((await s.call('GET', `/api/public/types/${bob.type.slug}`)).body.hostName, 'Bob Builder');
+    } finally { google.account = origAccount; }
   } finally { google.sendEmail = orig; await s.close(); }
 });
 
