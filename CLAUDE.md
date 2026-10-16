@@ -8,18 +8,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - **First: check which host you're on** (see *Host context*). On the live VPS the dev instructions are wrong.
 - **Run it (dev box only):** `npm run install:all`, then `npm run dev`, which starts three processes: backend :4000, frontend :3000 and Meet Scheduler :3100. Use `npm run dev` locally rather than `start.bat`/PM2. With PM2 installed they launch the prod profile (see Gotchas); start.bat's no-PM2 fallback runs dev but skips Meet Scheduler.
+  - `frontend/.env.local` must set `BACKEND_URL=http://localhost:4000` (template: `frontend/.env.example`). Without it `next.config.js` proxies only `/meet`, and `lib/api.ts` (empty `NEXT_PUBLIC_API`) sends every `/api` call to Next, where it 404s.
 - **Verify a change:**
   - Frontend: `npm --prefix frontend exec -- tsc -p frontend --noEmit`.
   - Backend: `node --check backend/path/to/file.js`. This checks syntax only; the backend has no test framework and no lint.
-  - Meet Scheduler: `npm --prefix "Meet Scheduler" test`.
+  - Meet Scheduler: `npm --prefix "Meet Scheduler" test`. One file or test, from inside `Meet Scheduler/`: `node --disable-warning=ExperimentalWarning --test --test-name-pattern="<name>" test/booking.test.js`.
   - In every case, also drive the actual flow to confirm behaviour.
 - **Schema:** there is no migration tool. Every table auto-creates on boot via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema`.
 - **Go deeper:**
   - `ARCHITECTURE.md` is the full system writeup. Its section numbers (§N) are cited below.
-  - Product and runbook docs: `project.md` (product), `FCM_PUSH.md`, `ANDROID_CAPACITOR.md`, `desktop/README.md`, `docs/{deploy,backup-restore,runbook,notification-testing}.md`.
+  - Product and runbook docs: `project.md` (product), `FCM_PUSH.md`, `ANDROID_CAPACITOR.md`, `desktop/README.md`, `docs/{deploy,backup-restore,runbook,notification-testing}.md`, `docs/PROJECT_OVERVIEW.md` (implementation writeup).
   - `docs/PROJECT_AND_RATE_LIMITING.md` lists every limiter in one table. `SECURITY_AUDIT.md` is the Phase 0 audit.
   - `Meet Scheduler/CLAUDE.md` covers the scheduler app.
-  - `AGENTS.md` is a condensed summary of this file; this file wins on conflict. Its commit-attribution rule (AI commits carry `Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>`) applies here too.
+  - `AGENTS.md` is a condensed summary of this file; this file wins on conflict. Its commit-attribution rule applies here too: AI commits end with a `Co-Authored-By: Claude <model> <noreply@anthropic.com>` trailer naming the model that made the commit.
 
 ## Host context — dev box vs LIVE PRODUCTION
 
@@ -123,7 +124,7 @@ psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 
 - **DLQ / outbox** (§6.7, §6.10):
   - Inbound persistence failures go to the `$DLQ_DIR/inbound.jsonl` DLQ, which replays every 5 min.
   - Outbound sends that can't reach the socket go to `outbox.jsonl` and replay with the **same message id**. They never share state.
-- **Notifications** (§11): `maybeEmitNotification` is the only thing that fires `new_notification`. It runs once per newly inserted live message. The socket emit always fires. Web Push and FCM add OS-push gates in `service.js`.
+- **Notifications** (§11): `maybeEmitNotification` is the only thing that fires `new_notification`. It runs once per newly inserted live message. The socket emit always fires. Web Push and FCM add OS-push gates in `service.js`. A preview holding `@<digits>` is first rewritten to `@Name` (`withMentionNames` → `resolveMentionsForText`), so that alert's emit + fan-out run after one async contacts lookup; a failed lookup still alerts, with the digits (`wa_mentions_resolve_failed`).
 - **Presence bridge** (§9): service modules read `io` / presence via `src/realtime/presence-bridge.js`.
 - **Rooms** (§9):
   - `wa:<sessionId>`: all inbox/collab events, including `new_notification`.
@@ -136,29 +137,21 @@ psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 
 
 ## Meetings (Meet Scheduler)
 
-Full details are in ARCHITECTURE.md §16.
+Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bridge, env precedence, client links, booking rules, tests) are in `Meet Scheduler/CLAUDE.md`. This section covers only how the portal hosts it.
 
-- **`Meet Scheduler/` is a separate app, tracked in this repo since `268eab5`.** It handles Google Meet booking. Stack: Node ≥ 22.13 (`node:sqlite` without a flag), Express 5, SQLite at `data/scheduler.db`. Its own `.gitignore` keeps out `node_modules/`, `.env` and `data/*.db*` (the live DB holds bookings and sealed Google tokens).
-  - Guide: `Meet Scheduler/CLAUDE.md`. Tests: `npm --prefix "Meet Scheduler" test`. It is not an npm workspace.
-  - Process: `npm run dev:meet` (:3100), also started by `npm run dev`. PM2 app: `meet-scheduler`.
+- **`Meet Scheduler/` is a separate app, tracked in this repo since `268eab5`.** Node ≥ 22.13 (`node:sqlite` without a flag), Express 5, SQLite at `data/scheduler.db`, not an npm workspace. Its own `.gitignore` keeps out `node_modules/`, `.env` and `data/*.db*` (the live DB holds bookings and sealed Google tokens). Process: `npm run dev:meet` (:3100), also started by `npm run dev`; PM2 app `meet-scheduler`.
 - **Portal wiring.** The CRM backend is unchanged.
-  - `next.config.js` rewrites `/meet(/:path*)` to `MEET_URL` (default `http://127.0.0.1:3100`; empty disables). It gives `/meet/:path*` `X-Frame-Options: SAMEORIGIN`; the global rule is `DENY`.
-  - `frontend/app/meetings/page.tsx`: a Forex-News-style header (icon, **Meetings**, subtitle, Google status from `/meet/api/admin/overview`; **Schedule meeting** and settings once Google is no longer required (connected, or simulation mode with no OAuth client); **Instant meeting** only while Google is actually connected and needs no reconnect. The buttons set the frame's hash `#instant` / `#schedule` / `#settings`; `#instant` opens a dialog that creates a Meet starting now and shows its link to copy or join), then a frame of `/meet/admin` after a health check of `/meet/api/public/config`. Framed, the panel hides its own top bar (`in-portal`). It forwards `?google=` / `?welcome=` into the frame once (ref-guarded) and syncs the theme (`ms-theme`). The Topbar shows the default "4XBO Support" here, as on Forex News.
+  - `next.config.js` rewrites `/meet(/:path*)` to `MEET_URL` (default `http://127.0.0.1:3100`; empty disables) and gives `/meet/:path*` `X-Frame-Options: SAMEORIGIN` (the global rule is `DENY`). The rewrite is resolved at `next build`, so changing `MEET_URL` in prod needs a frontend rebuild.
+  - `frontend/app/meetings/page.tsx` health-checks `/meet/api/public/config`, then frames `/meet/admin`. Its header shows Google status from `/meet/api/admin/overview`. **Schedule meeting** and settings appear once Google is no longer required (connected, or simulation mode); **Instant meeting** only while Google is connected and needs no reconnect. The buttons only set the frame's hash (`#instant` / `#schedule` / `#settings`). The page forwards `?google=` / `?welcome=` into the frame once (ref-guarded) and syncs the theme (`ms-theme`); framed, the panel hides its own top bar (`in-portal`). The Topbar shows the default "4XBO Support" here, as on Forex News.
   - The sidebar link is in `BOTTOM_NAV` (Meetings, not admin-only).
-- **Portal sign-in** (always on; scheduler env `CRM_API_URL` = backend URL, default `http://127.0.0.1:4000`):
-  - `Meet Scheduler/src/crm.js` binds the scheduler session to an HMAC of the forwarded `portal_session` cookie. It re-checks `GET /api/auth/me` server-to-server when the cookie changes, so a portal sign-out or a user switch ends the scheduler session.
-  - There are no scheduler passwords (those routes return 404).
-  - Each portal user connects their own Google account (`crm_users`). With no OAuth client (simulation mode) each user instead gets a placeholder dashboard automatically (`ensureSimulationDashboard`).
-- **Config: one env file.** The scheduler's settings are `MEET_`-prefixed keys in `backend/.env` (`MEET_PUBLIC_BASE_URL`, `MEET_CRM_API_URL`, `MEET_SESSION_SECRET`, `MEET_TOKEN_KEY`, `MEET_GOOGLE_CLIENT_ID`/`_SECRET`, `MEET_DB_PATH`, …; template in `backend/.env.example`). The backend ignores them; `Meet Scheduler/src/config.js` reads only those keys from the file and drops the prefix. An unprefixed real env var (`PORT`, `SESSION_SECRET`) beats the file's `MEET_` key, while a `MEET_*` set in the real environment is ignored; `Meet Scheduler/.env`, if present, loads after and never overrides; `PORTAL_ENV_FILE` (relative to `Meet Scheduler/`) replaces `../backend/.env`; `SKIP_DOTENV` skips both. There is no `Meet Scheduler/.env` in this setup. `MEET_PUBLIC_BASE_URL` = portal origin + `/meet`; the Google OAuth client (type Web application) must list `<that>/auth/google/callback`. Changing `MEET_TOKEN_KEY` or the client means everyone reconnects Google.
-- **Client links never show the portal's address.** Booking links are `<MEET_CLIENT_BASE_URL>/<12-hex link_key>`, and cancel links and client emails use the same address (`Meet Scheduler/src/links.js`). Production: `https://meeting.4xbo.com`, a host of its own (GoDaddy DNS `A` record, an nginx server block to `127.0.0.1:3100` keeping `Host $host`, certbot; steps in `docs/deploy.md` §6a). On that host only the client pages and `/api/public/*` answer; the panel stays at `/meet` behind the portal. Client pages opened at the portal's `/meet/...` redirect there. Blank: links use `MEET_PUBLIC_BASE_URL`.
+- **Sign-in is the portal's.** `Meet Scheduler/src/crm.js` binds the scheduler session to the forwarded `portal_session` cookie and re-checks `GET /api/auth/me` on the backend (`CRM_API_URL`, default `http://127.0.0.1:4000`) whenever the cookie changes, so a portal sign-out ends it. There are no scheduler passwords. Each portal user connects their own Google account; with no OAuth client (simulation mode) each gets a placeholder dashboard.
+- **Config lives in `backend/.env`** as `MEET_`-prefixed keys (template in `backend/.env.example`). The backend ignores them; `Meet Scheduler/src/config.js` reads only those keys from the file and drops the prefix. An unprefixed real env var (`PORT`, `SESSION_SECRET`) beats the file's `MEET_` key, but a `MEET_*` set in the real environment is ignored. There is no `Meet Scheduler/.env` in this setup. `MEET_PUBLIC_BASE_URL` = portal origin + `/meet`, and the Google OAuth client (type Web application) must list `<that>/auth/google/callback`. Changing `MEET_TOKEN_KEY` or the client means everyone reconnects Google.
+- **Client links use their own host, never the portal's.** Production `MEET_CLIENT_BASE_URL` is `https://meetings.4xbo.com` (GoDaddy DNS `A` record, an nginx server block to `127.0.0.1:3100` keeping `Host $host`, certbot; steps in `docs/deploy.md` §6a). On that host only the client pages and `/api/public/*` answer; the panel stays at `/meet` behind the portal.
 - **Gotchas:**
-  - Connect Google navigates the whole window (Google refuses framing) and returns to `/meetings?google=…`.
-  - OAuth is blocked inside the Capacitor WebView.
-  - `/auth/google/callback` is let through without the portal cookie, because a `SameSite=Strict` cookie isn't sent on Google's redirect.
-  - The VPS needs Node ≥ 22.13 for the scheduler: on 22.5–22.12 `node:sqlite` needs `--experimental-sqlite`, which PM2 does not pass. Production deploy runbook: `docs/deploy-meetings-release.md` (+ `docs/deploy-meetings-final-checks.md`).
-  - The `/meet` rewrite is resolved at `next build`; changing `MEET_URL` in prod needs a frontend rebuild.
-  - With an OAuth client configured, every `/meet/api/admin/*` call except `/overview` and `/google/*` returns 409 `google_required` until that user connects Google (`Meet Scheduler/src/server.js`). Expect it before any 404/422 when testing panel APIs.
-  - Booking link cards in the panel (`linksView` in `public/js/admin.js`): the click handler resolves `e.target.closest('[data-act]')` because buttons hold SVG icons; the on/off control is a `role="switch"` button. Look rules: `Meet Scheduler/docs/DESIGN.md`.
+  - Connect Google navigates the whole window (Google refuses framing) and returns to `/meetings?google=…`. OAuth is blocked inside the Capacitor WebView.
+  - With an OAuth client configured, every `/meet/api/admin/*` call except `/overview` and `/google/*` returns 409 `google_required` until that user connects Google. Expect it before any 404/422 when testing panel APIs.
+  - The VPS needs Node ≥ 22.13, because PM2 doesn't pass `--experimental-sqlite`. Deploy runbook: `docs/deploy-meetings-release.md` (+ `docs/deploy-meetings-final-checks.md`).
+  - Booking link cards (`linksView` in `Meet Scheduler/public/js/admin.js`): the click handler resolves `e.target.closest('[data-act]')` because buttons hold SVG icons; the on/off control is a `role="switch"` button. Look rules: `Meet Scheduler/docs/DESIGN.md`.
 
 ## Conventions (load-bearing)
 
@@ -211,6 +204,7 @@ Full details are in ARCHITECTURE.md §16.
   - Message actions reuse the existing `onReact` / `onReply` / `onEdit` / `onForward` / `onDelete` handlers.
   - `postFormWithProgress` stays XHR, with error shape compatible with `handle()`.
   - The pairing splash is keyed on `paired`, not `connected`.
+- **Re-confirm anything that signs someone out or cuts a connection** with the shared popup: `const [confirm, confirmDialog] = useConfirm()` from `frontend/components/ConfirmDialog.tsx`, `if (!(await confirm({ title, body, confirmLabel }))) return;`, and render `{confirmDialog}` once (it portals to `<body>`, because the Topbar's `backdrop-blur` would clip a fixed overlay). Current users: Sign out and Disconnect 4XBO (Topbar), going offline (Topbar switch and `/me` card share `GO_OFFLINE_CONFIRM` from `lib/presence.ts`; turning back on doesn't ask), push unregister/disable (`NotificationSettings`), repair/force reconnect (`/admin/whatsapp-status`), and role change, disable and password reset (`/admin/users`, all revoke the user's sessions), plus employee archive. Cancel has focus first; Escape and a scrim click cancel. Plain deletes (tags, canned replies, departments) still use native `confirm()`.
 - **Outbound edits:** only the portal user who sent a message may edit it. Admins are not exempt (403 on mismatch).
   - Mentions are re-derived backend-side and attached as Baileys `mentions`, never as a top-level `contextInfo`.
   - Optimistic mention bubbles store the **wire** text (`@<digits>`) so the echo dedups.
@@ -243,12 +237,13 @@ Full details are in ARCHITECTURE.md §16.
 - **`/api/whatsapp/repair` is destructive** (admin + CSRF). For `credsless_connected` / `logged_out_pending_repair` it calls `sessionManager.destroy()`, which wipes creds, chats, messages and contacts, and forces a fresh QR.
 - **The auto-backfill fires 12 s after *every* successful connect**, including reconnects and boot resume: `runManualSync` (7-day cutoff, 200-message pages, up to 10 pages per chat) over all anchored chats.
 - **`<cwd>/logs/edit-debug.jsonl` (`backend/logs/` under PM2 and `npm run dev`) is an opt-in Baileys event firehose** (`WA_EDIT_DEBUG=1`). It appends synchronously (`appendFileSync`) on the hot event path for every event, so enable it only while diagnosing edits, then turn it off.
-- **`releases/` holds tracked binaries:** `4XBO-Support-1.0.0-release.apk` and `4XBO-Support_1.0.0_x64-setup.exe`, committed in `c40449f`. The APK is stale: `frontend/android/app/build.gradle` is at 1.0.1 (versionCode 2, the download listener). Rebuild and replace after a native change. Don't add more binaries casually.
+- **`releases/` holds tracked binaries:** `4XBO-Support-1.0.1-release.apk` (versionCode 2, the download listener; rebuilt 2026-10-15 and signed with the same `4xbo-release.keystore` certificate as 1.0.0, SHA-256 `a9269727…f9393`) and `4XBO-Support_1.0.0_x64-setup.exe` (no desktop change since). Rebuild and replace after a native change; one file per platform, don't add more binaries casually.
+  - APK build on this box: `JAVA_HOME` points to a JDK that is no longer installed, so pass the installed one for the command (`JAVA_HOME='C:\Program Files\Microsoft\jdk-21.0.12.8-hotspot' ./gradlew.bat assembleRelease --no-daemon` from `frontend/android/`, after `npm --prefix frontend run cap:sync`). `apksigner.bat` breaks on the space in the user folder; run `java -jar <build-tools>/lib/apksigner.jar verify --print-certs` instead and check the certificate matches before replacing the APK.
 - **`/media/*` requires auth.** `<img src="/media/…">` works only through the cookie-forwarding rewrite; hot-links get 401.
 - **The upload cap is `UPLOAD_MAX_BYTES`, and the whole file is buffered in RAM per send.** The code default is 200 MiB, but `.env.example` pins 25 MiB (`26214400`), so a `.env` copied from it gets 25 MiB; check the real `.env`. The company send route has no file-type allow-list: anything sends, and non-media goes as a document. The legacy server.js `/send/media` route still returns 415 for non-image/non-allow-listed docs.
 - **`voice_transcode_failed` does not abort the send.** The raw WebM bytes go out labelled Ogg, which risks WhatsApp's corrupt-audio error.
 - **Albums group consecutive captionless media by `fromMe` + day + a gap under 60 s, not by sender.** In groups, images from different participants can merge.
-- **`markOnlineOnConnect: true`.** It is required for contact typing presence (`wa:typing`), and it means the number shows as online to contacts.
+- **`markOnlineOnConnect: true`.** It is required for contact typing presence (`wa:typing`), and it means the number shows as online to contacts. Typing only flows inward: an agent's typing (`agent:typing` → `AGENT_TYPING`) is shown to other agents only, and nothing sends `sendPresenceUpdate("composing")` to WhatsApp.
 - **Demo bypass:** backend `DISABLE_AUTH=1` refuses to engage in production. The frontend `NEXT_PUBLIC_DISABLE_AUTH=1` is **not** NODE_ENV-gated; it only skips client redirects, and the backend still enforces auth.
 - **Never let a group speak as one of its own members** (group-as-author bug, fixed 2026-09-18, 4,104 rows cleaned). History rows can carry `sender = <the group's own @g.us jid>`. Four places must agree: `sessionManager.js` `senderIsChatItself` (groups only — in a DM `sender === chatId` is normal), `useMessages.ts` `mergeBatch` (`keepLocalAttribution` only for `fromMe` / `local-*`), and in `ChatPanel.tsx` both the render (`senderIsGroupItself`) and the quoted-name harvest (must not learn from `@g.us` senders).
 - **Older messages page from Postgres first** (`ChatPanel` `pageOlderFromDb` → `useMessages.loadOlder`). Only when the DB is exhausted may it call `POST /history`, which re-delivers over WhatsApp and is anti-ban-sensitive.
@@ -257,7 +252,7 @@ Full details are in ARCHITECTURE.md §16.
   - `android/local.properties` `sdk.dir` MUST use forward slashes, because Java `.properties` treats `\` as an escape. The file is gitignored and per-machine.
   - `google-services.json` (`frontend/android/app/`) is gitignored and applied only when present. Adding it requires `cap:sync` + an APK rebuild.
 - **Missing files:**
-  - Not in this repo: `.specify/` (constitution), `render.yaml`, `DEPLOY.md`, `.vercelignore`, `specs/005-shared-company-inbox/`. Whether older commits hold them is unverified. Re-supply them if needed.
+  - Not in this repo: `.specify/` (constitution), `render.yaml`, `DEPLOY.md`, `.vercelignore`, `specs/005-shared-company-inbox/`. No commit on any branch ever touched these paths (`git log --all -- <path>` is empty), so git can't restore them. Re-supply them if needed.
   - `sw.js` references a non-existent `/icons/badge.png`; the OS default is used.
 - **Stale or unused:** `AUDIT_RETENTION_DAYS` is in `.env.example` but no code reads it. Root `*.log` files and `logs/` are gitignored scratch.
 

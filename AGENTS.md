@@ -67,7 +67,7 @@ Lead non-trivial changes with PLAN / ROOT CAUSE / RISKS / EDGE CASES / ROLLBACK.
 - **Windows checkout:** `LF→CRLF` git warnings are harmless. In PowerShell, use `$env:VAR='v'; cmd`, not `VAR=v cmd`.
 
 ## Commit Attribution
-AI commits MUST include:
+AI commits MUST end with a co-author trailer naming the model that made the commit:
 ```
-Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>
+Co-Authored-By: Claude <model> <noreply@anthropic.com>
 ```

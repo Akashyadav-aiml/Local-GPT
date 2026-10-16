@@ -39,11 +39,11 @@ cp frontend/.env.example frontend/.env.local
 # create the database (UTF8 from template0)
 psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0;"
 
-# run both servers
+# run backend, frontend and Meet Scheduler (:3100)
 npm run dev
 ```
 
-Or on Windows, double-click `start.bat` — auto-seeds env files, pings Postgres, opens browser.
+Or on Windows, double-click `start.bat` — auto-seeds env files, pings Postgres, opens browser. With PM2 installed it starts the **production** profile (`NODE_ENV=production`: VAPID keys required, `next start` needs a prior build), so prefer `npm run dev` for development.
 
 Backend → `http://localhost:4000`
 Frontend → `http://localhost:3000`
@@ -52,7 +52,7 @@ Frontend → `http://localhost:3000`
 
 ## Demo / dev shortcuts
 
-The dev environment supports a no-login bypass for demos. **Refuses to engage in production.**
+The dev environment supports a no-login bypass for demos. The backend flag **refuses to engage in production**.
 
 ```ini
 # backend/.env
@@ -62,7 +62,7 @@ DISABLE_AUTH=1     # skip cookie/CSRF checks; impersonate first admin row
 NEXT_PUBLIC_DISABLE_AUTH=1   # skip /login redirect; fallback to admin
 ```
 
-Both are gated on `NODE_ENV !== "production"` so any future prod deploy ignores them.
+Only `DISABLE_AUTH` is gated on `NODE_ENV !== "production"`. `NEXT_PUBLIC_DISABLE_AUTH` is not gated (`frontend/components/AuthGate.tsx`): it only skips the client-side `/login` redirect, and the backend still enforces auth.
 
 To restore login: remove the two flags + restart.
 
@@ -226,10 +226,11 @@ The frontend's `RealtimeProvider` + `CompanySessionProvider` own the socket life
 
 | Command | What |
 |---|---|
-| `npm run install:all` | root + backend + frontend |
-| `npm run dev` | concurrently runs `dev:backend` + `dev:frontend` |
-| `npm run dev:backend` | `node --watch server.js` |
-| `npm run dev:frontend` | `next dev` |
+| `npm run install:all` | root + backend + frontend + Meet Scheduler |
+| `npm run dev` | concurrently runs `dev:backend` + `dev:frontend` + `dev:meet` |
+| `npm run dev:backend` | `node --watch-path=server.js --watch-path=db.js --watch-path=src server.js` |
+| `npm run dev:frontend` | `next dev -p 3000` |
+| `npm run dev:meet` | Meet Scheduler on :3100 (`node --watch src/server.js`) |
 | `start.bat` | Windows launcher: seeds env, pings PG, opens browser when frontend ready |
 | `scripts/fix-postgres.ps1` | Admin helper: reset postgres pw via `pg_hba` trust flip; backs up + restores |
 
