@@ -137,6 +137,8 @@
 .tag.warn { color: var(--notice); background: var(--notice-soft); }
 .tag.bad { color: var(--danger); background: var(--danger-soft); }
 .tag.good { color: var(--ok); background: var(--ok-soft); }
+/* The default meeting type's tag on its link card: gold tint, dark gold text (gold is never text on white). */
+.tag.accent { color: var(--link); background: var(--accent-soft); }
 details summary { cursor: pointer; font-size: var(--fs-small); color: var(--accent); }
 details p { margin-top: var(--s2); font-size: var(--fs-small); white-space: pre-wrap; }
 

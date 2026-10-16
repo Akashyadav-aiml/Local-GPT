@@ -103,6 +103,8 @@ window.MS = (() => {
   const pin = () => '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z"/></svg>';
   // An in-person meeting's address as a Google Maps search (mirrors mapsUrl in src/mailer.js).
   const mapsUrl = address => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address)}`;
+  // In person with no address yet (src/bookings.js resolveFormat): the host emails it.
+  const ADDRESS_TO_FOLLOW = 'We will email you the address before the meeting.';
 
   // Wall-clock date + "HH:MM" in a zone -> ISO instant (mirrors src/time.js zonedToUtc and
   // existsInTz). Returns null for a time skipped by a daylight-saving change.
@@ -145,5 +147,5 @@ window.MS = (() => {
   const clock = () => '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>';
   const check = () => '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 
-  return { base, url, zonedToIso, api, FAIL, errorMessage, errorState, esc, fmtTime, fmtDate, fmtDateStr, todayIn, browserTz, timeZoneOptions, showFieldErrors, charCount, chevron, videocam, pin, mapsUrl, clock, check };
+  return { base, url, zonedToIso, api, FAIL, errorMessage, errorState, esc, fmtTime, fmtDate, fmtDateStr, todayIn, browserTz, timeZoneOptions, showFieldErrors, charCount, chevron, videocam, pin, mapsUrl, ADDRESS_TO_FOLLOW, clock, check };
 })();

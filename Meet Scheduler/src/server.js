@@ -383,9 +383,20 @@ function createApp(db) {
   const starterTypeId = uid => db.prepare('SELECT MIN(id) AS id FROM meeting_types WHERE user_id = ?').get(uid).id;
   // One of the signed-in user's meeting types (not deleted), or undefined.
   const ownType = (req, id) => db.prepare('SELECT * FROM meeting_types WHERE id = ? AND user_id = ? AND deleted_at IS NULL').get(Number(id), req.admin.userId);
+  // isDefault: the type Schedule a meeting starts on (settings.default_type_id), only while it is on.
   app.get('/api/admin/types', (req, res) => {
     const starter = starterTypeId(req.admin.userId);
-    res.json(db.prepare('SELECT * FROM meeting_types WHERE user_id = ? AND deleted_at IS NULL ORDER BY active DESC, id').all(req.admin.userId).map(t => ({ ...typeView(t), deletable: t.id !== starter })));
+    const def = dbm.getSettings(db, req.admin.userId).default_type_id;
+    res.json(db.prepare('SELECT * FROM meeting_types WHERE user_id = ? AND deleted_at IS NULL ORDER BY active DESC, id').all(req.admin.userId)
+      .map(t => ({ ...typeView(t), deletable: t.id !== starter, isDefault: Boolean(t.active) && t.id === def })));
+  });
+  // Make one of this dashboard's links the one Schedule a meeting starts on. It must be on.
+  app.put('/api/admin/types/:id/default', (req, res) => {
+    const t = ownType(req, req.params.id);
+    if (!t) return res.status(404).json({ error: 'Meeting type not found.' });
+    if (!t.active) return res.status(409).json({ error: 'Turn this link on before making it the default.', code: 'inactive' });
+    dbm.saveSettings(db, req.admin.userId, { default_type_id: t.id });
+    res.json({ ok: true });
   });
 
   function validateType(b, existingId) {
@@ -403,12 +414,11 @@ function createApp(db) {
     if (!intIn(b.durationMin, 5, 480)) fields.durationMin = 'Use 5 to 480 minutes.';
     if (!intIn(b.bufferMin ?? 0, 0, 240)) fields.bufferMin = 'Use 0 to 240 minutes.';
     const description = String(b.description ?? '').trim().slice(0, 500);
-    // Where its meetings happen (src/bookings.js resolveFormat). The address is kept when the link goes
-    // back to Google Meet, so switching back and forth does not lose it.
-    const format = b.format ?? 'meet';
+    // Where its meetings happen (src/bookings.js resolveFormat): 'choice' unless set otherwise. The address
+    // is optional (blank: the host sends it) and kept when the link goes back to Google Meet.
+    const format = b.format ?? 'choice';
     const address = String(b.address ?? '').trim();
     if (!TYPE_FORMATS.includes(format)) fields.format = 'Choose Google Meet, In person or Client chooses.';
-    else if (format !== 'meet' && !address) fields.address = 'Enter the address for in-person meetings.';
     if (address.length > MAX_ADDRESS) fields.address = `Use ${MAX_ADDRESS} characters or fewer.`;
     return { fields, value: { title, slug, key, description, duration: b.durationMin, buffer: b.bufferMin ?? 0, active: b.active === undefined ? 1 : (b.active ? 1 : 0), format, address } };
   }

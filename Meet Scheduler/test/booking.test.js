@@ -299,3 +299,32 @@ test('a co-host added by hand is suggested at once, before any meeting invites i
     assert.deepEqual((await s.call('POST', '/api/admin/cohosts', { email: 'meera@4xbo.com' })).body, ['meera@4xbo.com']);
   } finally { await s.close(); }
 });
+
+test('one booking link can be the default for Schedule a meeting, only while it is on, per dashboard', async () => {
+  const s = await start();
+  try {
+    const defaults = async (call = s.call) => (await call('GET', '/api/admin/types')).body.filter(t => t.isDefault).map(t => t.title);
+    const [starter] = (await s.call('GET', '/api/admin/types')).body;
+    const second = (await s.call('POST', '/api/admin/types', { title: 'Demo', durationMin: 45, bufferMin: 0 })).body;
+    assert.deepEqual(await defaults(), [], 'none until one is chosen');
+
+    assert.equal((await s.call('PUT', `/api/admin/types/${second.id}/default`)).status, 200);
+    assert.deepEqual(await defaults(), ['Demo']);
+    // Another one replaces it: there is only ever one.
+    assert.equal((await s.call('PUT', `/api/admin/types/${starter.id}/default`)).status, 200);
+    assert.deepEqual(await defaults(), [starter.title]);
+
+    // Turned off, it is no longer the default (and an off link cannot be made one).
+    assert.equal((await s.call('PUT', `/api/admin/types/${starter.id}`, { ...starter, active: false })).status, 200);
+    assert.deepEqual(await defaults(), []);
+    assert.equal((await s.call('PUT', `/api/admin/types/${starter.id}/default`)).status, 409);
+
+    // Another dashboard's link is a 404 and leaves its own default alone.
+    const other = dbm.createUser(s.db, { email: 'other@example.com', hostName: 'Other' });
+    crm.link('u-other', other.id);
+    const otherCall = s.signIn('u-other');
+    assert.equal((await otherCall('PUT', `/api/admin/types/${second.id}/default`)).status, 404);
+    assert.deepEqual(await defaults(otherCall), []);
+    assert.equal((await s.call('PUT', '/api/admin/types/999999/default')).status, 404);
+  } finally { await s.close(); }
+});

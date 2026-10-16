@@ -223,9 +223,11 @@
     return MS.fmtDateStr(dateStr);
   }
   const FORMAT_LABEL = { meet: 'Google Meet', in_person: 'In person', choice: 'Google Meet or in person' };
-  // An in-person meeting has no Meet link: a map button instead of Join Meet, and never "pending".
+  // An in-person meeting has no Meet link: a map button instead of Join Meet (a tag while it has no
+  // address yet), and never "pending".
   const joinButton = b => (b.format === 'in_person'
-    ? `<a class="btn btn-quiet btn-small" href="${esc(MS.mapsUrl(b.location))}" target="_blank" rel="noopener" title="${esc(b.location)}">${MS.pin()}In person</a>`
+    ? (b.location ? `<a class="btn btn-quiet btn-small" href="${esc(MS.mapsUrl(b.location))}" target="_blank" rel="noopener" title="${esc(b.location)}">${MS.pin()}In person</a>`
+      : `<span class="tag">In person</span>`)
     : b.meetLink
       ? `<a class="btn btn-small" href="${esc(b.meetLink)}" target="_blank" rel="noopener">${MS.videocam()}Join Meet</a>`
       : `<span class="tag warn">${overview.googleConnected ? 'Meet link pending' : 'No Meet link in simulation mode'}</span>`);
@@ -295,7 +297,7 @@
               <div class="row-main">
                 <p class="row-who"><strong>${esc(b.clientName)}</strong><span class="tag">${esc(b.title)}</span>${b.status === 'cancelled' ? `<span class="tag bad">Cancelled by ${b.cancelledBy === 'client' ? 'client' : 'admin'}</span>` : ''}</p>
                 <p class="row-meta">${b.clientEmail ? `<a href="mailto:${esc(b.clientEmail)}">${esc(b.clientEmail)}</a>` : 'No email'}${b.clientTimezone !== hostTz() ? `<span class="sep">${esc(MS.fmtTime(b.start, b.clientTimezone))} for them (${esc(b.clientTimezone.replace(/_/g, ' '))})</span>` : ''}</p>
-                ${b.format === 'in_person' ? `<p class="row-meta">In person: ${esc(b.location)}</p>` : ''}
+                ${b.format === 'in_person' ? `<p class="row-meta">In person: ${esc(b.location || 'no address yet, send it to the client')}</p>` : ''}
                 ${b.cohosts.length ? `<p class="row-meta">Co-hosts: ${b.cohosts.map(e => `<a href="mailto:${esc(e)}">${esc(e)}</a>`).join(', ')}</p>` : ''}
                 ${b.notes ? `<p class="row-reason"><span class="row-meta">Reason:</span> ${esc(b.notes)}</p>` : ''}
                 <p class="row-meta">${b.source === 'link' ? 'Booked from a link' : 'Scheduled by admin'} on ${esc(stamp(b.createdAt))}${b.rescheduledAt ? `. Moved from ${esc(stamp(b.previousStart))} on ${esc(stamp(b.rescheduledAt))}` : ''}${b.cancelledAt ? `. Cancelled on ${esc(stamp(b.cancelledAt))}` : ''}</p>
@@ -519,7 +521,7 @@
         <section class="sched-part" aria-labelledby="sw-title">
           <h2 class="step" id="sw-title"><span aria-hidden="true">1</span>When</h2>
           <div class="field"><label for="s-type">Meeting</label>
-            <select id="s-type" name="typeId">${types.map(t => `<option value="${t.id}">${esc(t.title)}, ${t.durationMin} minutes</option>`).join('')}</select></div>
+            <select id="s-type" name="typeId">${types.map(t => `<option value="${t.id}"${t.isDefault ? ' selected' : ''}>${esc(t.title)}, ${t.durationMin} minutes${t.isDefault ? ' (default)' : ''}</option>`).join('')}</select></div>
           <div class="field"><span class="label" id="s-days-label">Day</span>
             <div class="day-strip" id="s-days" role="group" aria-labelledby="s-days-label"></div>
             <div class="other-date"><span class="label" id="s-date-label">Or pick any date</span>
@@ -540,8 +542,8 @@
               <label><input type="radio" name="format" value="meet"> Google Meet</label>
               <label><input type="radio" name="format" value="in_person"> In person</label></div>
             <span class="field-error" data-error-for="format"></span></div>
-          <div class="field" id="s-location-field" hidden><label for="s-location">Address</label>
-            <input id="s-location" name="location" type="text" maxlength="300" autocomplete="off">
+          <div class="field" id="s-location-field" hidden><label for="s-location">Address <span class="hint">(optional)</span></label>
+            <input id="s-location" name="location" type="text" maxlength="300" autocomplete="off" placeholder="Leave blank to send it to the client yourself">
             <span class="field-error" data-error-for="location"></span></div>
           <div class="field"><label for="s-cohost">Co-hosts <span class="hint">(optional)</span></label>
             <div class="cohost-combo" id="s-cohost-combo">
@@ -834,7 +836,6 @@
       if (f.email.value.trim() && !EMAIL_OK.test(f.email.value.trim())) errs.email = 'Enter a valid email address, or leave it blank.';
       // An email still typed in Co-hosts counts, as Google Calendar does with a typed guest.
       if (coInput.value.trim() && !addCohosts(coInput.value)) errs.cohosts = coErr.textContent;
-      if (formatOf() === 'in_person' && !f.location.value.trim()) errs.location = 'Enter the address.';
       if (Object.keys(errs).length) return MS.showFieldErrors(f, errs);
       MS.showFieldErrors(f, {});
       const done = busy(f.querySelector('button[type=submit]'), 'Scheduling…');
@@ -845,7 +846,7 @@
         done();
         document.getElementById('s-result').innerHTML = `<div class="notice notice-ok block reveal" role="status">
           Scheduled ${esc(b.title)} with ${esc(b.clientName)} on ${esc(MS.fmtDate(b.start, hostTz()))} at ${esc(fmtHost(b.start))}${b.clientTimezone !== hostTz() ? ` your time (${esc(MS.fmtTime(b.start, b.clientTimezone))} for the client, ${esc(zone(b.clientTimezone))})` : ''}.
-          ${b.format === 'in_person' ? `In person at ${esc(b.location)}.`
+          ${b.format === 'in_person' ? (b.location ? `In person at ${esc(b.location)}.` : 'In person, with no address yet: send it to the client.')
             : b.meetLink ? `Meet link: <a href="${esc(b.meetLink)}" target="_blank" rel="noopener">${esc(b.meetLink)}</a>.` : 'Simulation mode: no Meet link was created.'}
           ${b.clientEmail ? `The confirmation email is on its way to ${esc(b.clientEmail)}.` : 'No client email was given, so the client was not emailed.'}
           ${!b.cohosts.length ? '' : !overview.googleConnected ? `Co-hosts saved (${coText}); simulation mode sends them no invitation.`
@@ -1033,10 +1034,10 @@
       <div class="grid-2">
         <div class="field"><label for="tf-format-${id}">Meeting type</label>
           <select id="tf-format-${id}" name="format">${Object.entries({ meet: 'Google Meet', in_person: 'In person', choice: 'Client chooses' })
-            .map(([v, l]) => `<option value="${v}"${(t.format || 'meet') === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
+            .map(([v, l]) => `<option value="${v}"${(t.format || 'choice') === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
           <span class="field-error" data-error-for="format"></span></div>
-        <div class="field" data-address-field${(t.format || 'meet') === 'meet' ? ' hidden' : ''}><label for="tf-addr-${id}">Address</label>
-          <input id="tf-addr-${id}" name="address" type="text" maxlength="300" value="${esc(t.address || '')}" placeholder="Where in-person meetings take place">
+        <div class="field" data-address-field${(t.format || 'choice') === 'meet' ? ' hidden' : ''}><label for="tf-addr-${id}">Address <span class="hint">(optional)</span></label>
+          <input id="tf-addr-${id}" name="address" type="text" maxlength="300" value="${esc(t.address || '')}" placeholder="Leave blank to email it to each client yourself">
           <span class="field-error" data-error-for="address"></span></div>
       </div>
       <div class="field"><label for="tf-desc-${id}">Description shown to clients</label><textarea id="tf-desc-${id}" name="description" maxlength="500">${esc(t.description || '')}</textarea></div>
@@ -1067,7 +1068,7 @@
             <span class="type-icon">${ICON.clock}</span>
             <div class="type-head-text">
               <p class="type-title">${esc(t.title)}</p>
-              <p class="type-meta">${t.durationMin} min${t.bufferMin ? `<span class="sep">${t.bufferMin} min gap</span>` : ''}<span class="sep">${FORMAT_LABEL[t.format] || FORMAT_LABEL.meet}</span>${t.active ? '' : '<span class="tag">Off</span>'}</p>
+              <p class="type-meta">${t.durationMin} min${t.bufferMin ? `<span class="sep">${t.bufferMin} min gap</span>` : ''}<span class="sep">${FORMAT_LABEL[t.format] || FORMAT_LABEL.meet}</span>${t.isDefault ? '<span class="tag accent" title="Schedule a meeting starts on this one">Default</span>' : ''}${t.active ? '' : '<span class="tag">Off</span>'}</p>
             </div>
             <button type="button" class="switch" role="switch" aria-checked="${t.active}" aria-label="Link on" title="${t.active ? 'Turn off' : 'Turn on'}" data-act="toggle"></button>
           </div>
@@ -1080,6 +1081,7 @@
           <div class="type-actions">
             ${t.active ? `<button type="button" class="btn btn-small" data-act="send">${ICON.mail}Email link</button>` : ''}
             <span class="type-actions-end">
+              ${t.active && !t.isDefault ? `<button type="button" class="btn btn-quiet btn-small" data-act="default" title="Schedule a meeting starts on this one">Make default</button>` : ''}
               <button type="button" class="btn btn-quiet btn-small" data-act="edit">${ICON.edit}Edit</button>
               ${t.deletable ? `<button type="button" class="icon-btn icon-btn-danger" data-act="delete" aria-label="Delete link" title="Delete link">${ICON.trash}</button>` : ''}
             </span>
@@ -1138,6 +1140,12 @@
         btn.disabled = true; btn.setAttribute('aria-busy', 'true');
         try { await api('PUT', `/api/admin/types/${t.id}`, { ...t, active: !t.active }); toast(t.active ? 'Turned off. The link now shows a not-active message.' : 'Turned on.'); route(); }
         catch (x) { btn.disabled = false; btn.removeAttribute('aria-busy'); toastError(x); }
+      }
+      if (act === 'default') {
+        if (!await confirmDialog({ title: `Make "${t.title}" the default?`, body: 'Schedule a meeting starts on it. You can still pick another meeting there.', yes: 'Make default', no: 'Cancel', danger: false })) return;
+        const done = busy(btn, 'Saving…');
+        try { await api('PUT', `/api/admin/types/${t.id}/default`); toast(`"${t.title}" is now the default meeting.`); route(); }
+        catch (x) { done(); toastError(x); }
       }
       if (act === 'delete') {
         const ok = await confirmDialog({ title: `Delete "${t.title}"?`, body: 'The link stops working at once and leaves this list. Meetings already booked through it stay booked and keep their history.', yes: 'Delete link', no: 'Keep it' });

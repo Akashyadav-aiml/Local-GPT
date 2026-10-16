@@ -14,6 +14,7 @@ const DEFAULT_SETTINGS = {
   notify_email: '',               // where new-booking alerts go
   host_name: '',                  // who clients meet, in emails and on the booking page
   daily_limits: {},               // { weekday (0 = Sunday): most confirmed bookings that day }; saved with the weekly hours
+  default_type_id: null,          // the meeting type Schedule a meeting starts on (PUT /api/admin/types/:id/default)
 };
 
 // The tables that belong to one user's dashboard (user_id).
@@ -203,6 +204,12 @@ function migrate(db) {
   addColumn(db, 'meeting_types', 'address', "TEXT NOT NULL DEFAULT ''");
   addColumn(db, 'bookings', 'format', "TEXT NOT NULL DEFAULT 'meet'");
   addColumn(db, 'bookings', 'location', "TEXT NOT NULL DEFAULT ''");
+  // Once (PRAGMA user_version 1): every booking link lets the client pick Google Meet or In person, as the
+  // founder asked on 2026-10-16. A link set back to Google Meet only after this stays so.
+  if (db.prepare('PRAGMA user_version').get().user_version < 1) {
+    db.exec("UPDATE meeting_types SET format = 'choice' WHERE format = 'meet'");
+    db.exec('PRAGMA user_version = 1');
+  }
   for (const t of USER_TABLES) addColumn(db, t, 'user_id', 'INTEGER REFERENCES users(id)');
   addColumn(db, 'sessions', 'user_id', 'INTEGER');
   // The portal user a session belongs to, and an HMAC of the portal session cookie it was made for.
@@ -267,8 +274,8 @@ function createUser(db, { email, hostName = '', notifyEmail } = {}) {
     const hours = db.prepare('INSERT INTO weekly_hours (user_id, weekday, start_min, end_min) VALUES (?, ?, ?, ?)');
     for (let d = 1; d <= 5; d++) hours.run(id, d, 600, 1080);
     const key = newLinkKey();
-    db.prepare(`INSERT INTO meeting_types (user_id, slug, link_key, title, description, duration_min, buffer_min, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, `intro-call-${key}`, key, 'Introductory call', 'A short Google Meet call to understand what you need and how we can help.', 30, 10, now);
+    db.prepare(`INSERT INTO meeting_types (user_id, slug, link_key, title, description, duration_min, buffer_min, format, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'choice', ?)`)
+      .run(id, `intro-call-${key}`, key, 'Introductory call', 'A short call to understand what you need and how we can help.', 30, 10, now);
     return getUser(db, id);
   });
 }

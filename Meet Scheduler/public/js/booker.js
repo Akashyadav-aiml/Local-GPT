@@ -78,7 +78,7 @@ window.Booker = class Booker {
     // pick on the front panel (and again in the form, where the pick is required).
     const choice = t.format === 'choice';
     this.$('where').hidden = choice;
-    this.$('where').innerHTML = t.format === 'in_person' ? `${MS.pin()}<span>In person, ${esc(t.address)}</span>`
+    this.$('where').innerHTML = t.format === 'in_person' ? `${MS.pin()}<span>In person${t.address ? `, ${esc(t.address)}` : ''}</span>`
       : choice ? '' : `${MS.videocam()}<span>Google Meet</span>`;
     const box = this.$('formats');
     box.hidden = !choice;
@@ -88,7 +88,7 @@ window.Booker = class Booker {
         <button type="button" data-format="meet" aria-pressed="${this.format === 'meet'}">${MS.videocam()}<span>Google Meet</span></button>
         <button type="button" data-format="in_person" aria-pressed="${this.format === 'in_person'}">${MS.pin()}<span>In person</span></button>
       </div>
-      ${this.format === 'in_person' ? `<p class="booker-formats-addr">${esc(t.address)}</p>` : ''}`;
+      ${this.format === 'in_person' ? `<p class="booker-formats-addr">${esc(t.address || MS.ADDRESS_TO_FOLLOW)}</p>` : ''}`;
   }
 
   // The client's pick on a 'choice' link, kept in step between the front panel and the form.
@@ -243,7 +243,7 @@ window.Booker = class Booker {
           <label class="format-opt"><input type="radio" name="format" value="meet"${this.format === 'meet' ? ' checked' : ''}>
             <span><strong>${MS.videocam()}Google Meet</strong><span class="fine">A video call. The link comes with your confirmation.</span></span></label>
           <label class="format-opt"><input type="radio" name="format" value="in_person"${this.format === 'in_person' ? ' checked' : ''}>
-            <span><strong>${MS.pin()}In person</strong><span class="fine">${esc(this.type.address)}</span></span></label>
+            <span><strong>${MS.pin()}In person</strong><span class="fine">${esc(this.type.address || MS.ADDRESS_TO_FOLLOW)}</span></span></label>
           <span class="field-error" data-error-for="format"></span></fieldset>` : ''}
         <div class="field"><label for="bk-name">Name</label>
           <input id="bk-name" name="name" type="text" autocomplete="name" required maxlength="100">
@@ -307,7 +307,7 @@ window.Booker = class Booker {
         <dl>
           <dt>When</dt><dd class="tnum">${esc(MS.fmtDate(b.start, this.tz))}, ${esc(MS.fmtTime(b.start, this.tz))} to ${esc(MS.fmtTime(b.end, this.tz))}<br><span class="fine">${esc(this.tz.replace(/_/g, ' '))} time</span></dd>
           ${b.format === 'in_person'
-            ? `<dt>Where</dt><dd>${esc(b.location)}<br><a href="${esc(MS.mapsUrl(b.location))}" target="_blank" rel="noopener">Get directions</a></dd>`
+            ? `<dt>Where</dt><dd>${b.location ? `${esc(b.location)}<br><a href="${esc(MS.mapsUrl(b.location))}" target="_blank" rel="noopener">Get directions</a>` : `In person. ${esc(MS.ADDRESS_TO_FOLLOW)}`}</dd>`
             : `<dt>Google Meet</dt><dd>${b.meetLink
               ? `<a href="${esc(b.meetLink)}" target="_blank" rel="noopener">${esc(b.meetLink)}</a>`
               : this.googleConnected

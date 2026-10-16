@@ -52,7 +52,7 @@ class Rescheduler extends Booker {
         <h3><span class="done-icon">${MS.check()}</span>Your meeting is moved</h3>
         <dl>
           <dt>New time</dt><dd class="tnum">${esc(MS.fmtDate(b.start, this.tz))}, ${esc(MS.fmtTime(b.start, this.tz))} to ${esc(MS.fmtTime(b.end, this.tz))}<br><span class="fine">${esc(this.tz.replace(/_/g, ' '))} time</span></dd>
-          ${b.format === 'in_person' ? `<dt>Where</dt><dd>${esc(b.location)}</dd>`
+          ${b.format === 'in_person' ? `<dt>Where</dt><dd>${esc(b.location || `In person. ${MS.ADDRESS_TO_FOLLOW}`)}</dd>`
             : b.meetLink ? `<dt>Google Meet</dt><dd><a href="${esc(b.meetLink)}" target="_blank" rel="noopener">${esc(b.meetLink)}</a></dd>` : ''}
           <dt>Email</dt><dd>The new time is on its way to ${esc(b.clientEmail)}</dd>
         </dl>

@@ -61,11 +61,14 @@ function validateCohosts(list, clientEmail) {
 }
 
 // Where a meeting happens. A booking link's format is 'meet' (Google Meet), 'in_person' (at the link's
-// address) or 'choice' (the client picks one of the two); a booking's is 'meet' or 'in_person', with
-// location the address it is at ('' for Meet). From a link: the link's format, or the client's pick when
-// it is 'choice'; the address is always the link's. From the panel: the admin's pick, whatever the link
-// allows (default: the link's own, Meet for 'choice'), at the address typed for this meeting (default: the
-// link's). An in-person meeting has no Meet link at all, never a pending one (src/mailer.js).
+// address) or 'choice' (the client picks one of the two; what every link is unless set otherwise); a
+// booking's is 'meet' or 'in_person', with location the address it is at ('' for Meet). From a link: the
+// link's format, or the client's pick when it is 'choice' (no pick, as from a page loaded before the
+// choice existed, is Google Meet); the address is always the link's. From the panel: the admin's pick,
+// whatever the link allows (default: the link's own, Meet for 'choice'), at the address typed for this
+// meeting (default: the link's). The address may be blank: the meeting is in person and the host sends
+// the address ("address to follow" in emails and pages). An in-person meeting has no Meet link at all,
+// never a pending one (src/mailer.js).
 const TYPE_FORMATS = ['meet', 'in_person', 'choice'];
 const MAX_ADDRESS = 300;
 function resolveFormat(type, { format, location } = {}, source) {
@@ -73,11 +76,10 @@ function resolveFormat(type, { format, location } = {}, source) {
   let f;
   if (source === 'link' && type.format !== 'choice') f = type.format;
   else if (format === 'meet' || format === 'in_person') f = format;
-  else if ((format === undefined || format === null || format === '') && source !== 'link') f = type.format === 'in_person' ? 'in_person' : 'meet';
+  else if (format === undefined || format === null || format === '') f = type.format === 'in_person' ? 'in_person' : 'meet';
   else fail('format', 'Choose Google Meet or in person.');
   if (f !== 'in_person') return { format: 'meet', location: '' };
   const where = String((source === 'link' ? type.address : location ?? type.address) ?? '').trim();
-  if (!where) fail(source === 'link' ? 'format' : 'location', source === 'link' ? 'This link has no address for in-person meetings. Choose Google Meet.' : 'Enter the address.');
   if (where.length > MAX_ADDRESS) fail('location', `Use ${MAX_ADDRESS} characters or fewer.`);
   return { format: 'in_person', location: where };
 }

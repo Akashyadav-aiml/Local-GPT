@@ -28,6 +28,9 @@ const COPY = {
   minutes: n => `${n} minutes`,
   meetPending: 'The link will be sent before the meeting.',
   directions: 'Get directions',
+  // An in-person meeting without an address yet: the host sends it.
+  addressToFollow: 'In person. The address will be emailed to you before the meeting.',
+  addressForHost: 'In person. No address yet: send it to the client.',
   copyLink: 'Or copy this link: ',
   calendar: {
     title: 'Add to calendar', google: 'Add to Google Calendar', outlook: 'Add to Outlook',
@@ -97,14 +100,14 @@ const COPY = {
     heading: x => `Choose a time for your ${x.payload.title.toLowerCase()}`,
     intro: x => `${x.payload.name ? `Hi ${x.payload.name}, ` : ''}${x.payload.message || `please pick a time that suits you. ${inviteWhere(x.payload)}`}`,
     button: 'See available times',
-    footer: p => (p.format === 'in_person' ? 'You will get a confirmation with the time and the address as soon as you book.'
+    footer: p => (p.format === 'in_person' ? `You will get a confirmation with the time${p.address ? ' and the address' : ''} as soon as you book.`
       : p.format === 'choice' ? 'You will get a confirmation with the details as soon as you book.'
       : 'You will get a confirmation with the Google Meet link as soon as you book.'),
   },
 };
 // Where an emailed booking link's meeting happens (payload.format is the link's; older rows are Meet).
 function inviteWhere(p) {
-  if (p.format === 'in_person') return `The meeting is ${p.duration} minutes, in person at ${p.address}.`;
+  if (p.format === 'in_person') return p.address ? `The meeting is ${p.duration} minutes, in person at ${p.address}.` : `The meeting is ${p.duration} minutes, in person. The address will follow by email.`;
   if (p.format === 'choice') return `The meeting is ${p.duration} minutes, on Google Meet or in person, as you prefer.`;
   return `The call is ${p.duration} minutes on Google Meet.`;
 }
@@ -232,13 +235,14 @@ const notesOf = b => String(b?.notes ?? '').trim();
 const minutesOf = b => Math.round((b.end_utc - b.start_utc) / MIN);
 
 // Meeting, When (in tz), the other side's time when it is another zone, Length, and the Meet link (or,
-// for an in-person meeting, Where: the address, linked to Google Maps).
-function meetingRows(b, tz, other, { meet = true } = {}) {
+// for an in-person meeting, Where: the address, linked to Google Maps, or that it is still to come).
+function meetingRows(b, tz, other, { meet = true, host = false } = {}) {
   const L = COPY.label;
   const rows = [[L.meeting, b.title], [L.when, T.formatRange(b.start_utc, b.end_utc, tz)]];
   if (other && other.tz && other.tz !== tz) rows.push([other.label, T.formatRange(b.start_utc, b.end_utc, other.tz)]);
   rows.push([L.length, COPY.minutes(minutesOf(b))]);
-  if (meet) rows.push(b.format === 'in_person' ? [L.where, a(mapsUrl(b.location), b.location)] : [L.meet, b.meet_link ? a(b.meet_link) : COPY.meetPending]);
+  const where = b.location ? a(mapsUrl(b.location), b.location) : host ? COPY.addressForHost : COPY.addressToFollow;
+  if (meet) rows.push(b.format === 'in_person' ? [L.where, where] : [L.meet, b.meet_link ? a(b.meet_link) : COPY.meetPending]);
   return rows;
 }
 const notesRow = (b, label) => (notesOf(b) ? [[label, { multiline: notesOf(b) }]] : []);
@@ -246,7 +250,7 @@ const notesRow = (b, label) => (notesOf(b) ? [[label, { multiline: notesOf(b) }]
 // The calendar entry the Add-to-calendar links and invite.ics describe.
 function calendarEntry(b, host) {
   const details = [
-    b.format === 'in_person' ? `${COPY.label.where}: ${b.location}` : b.meet_link && `Google Meet: ${b.meet_link}`,
+    b.format === 'in_person' ? `${COPY.label.where}: ${b.location || COPY.addressToFollow}` : b.meet_link && `Google Meet: ${b.meet_link}`,
     notesOf(b) && `${COPY.label.notes}: ${notesOf(b)}`,
     `${COPY.hostTitle}: ${host.label}${host.email ? ` <${host.email}>` : ''}`,
     `Reschedule: ${links.rescheduleUrl(b.cancel_token)}`,
@@ -310,7 +314,7 @@ function render(kind, b, settings, payload, userId = b?.user_id ?? null) {
   const L = COPY.label;
   const ownNotes = b?.source === 'admin' ? L.agenda : L.yourNotes;
   const manage = b ? COPY.manage(links.rescheduleUrl(b.cancel_token), links.cancelUrl(b.cancel_token)) : null;
-  const meetButton = b?.format === 'in_person' ? { href: mapsUrl(b.location), label: COPY.directions }
+  const meetButton = b?.format === 'in_person' ? (b.location ? { href: mapsUrl(b.location), label: COPY.directions } : null)
     : b?.meet_link ? { href: b.meet_link, label: words.button } : null;
   const clientSide = { tz: settings.timezone, label: L.hostTime };
   const hostSide = { tz: b?.client_timezone, label: L.clientTime };
@@ -344,7 +348,7 @@ function render(kind, b, settings, payload, userId = b?.user_id ?? null) {
       const was = kind === 'host_rescheduled' && payload?.from ? [[L.was, T.formatRange(payload.from, payload.from + (b.end_utc - b.start_utc), x.tz)]] : [];
       parts = {
         ...forHost,
-        rows: [...meetingRows(b, x.tz, hostSide, { meet: kind !== 'host_cancelled' }), ...was,
+        rows: [...meetingRows(b, x.tz, hostSide, { meet: kind !== 'host_cancelled', host: true }), ...was,
           [L.client, b.client_name], ...(b.client_email ? [[L.clientEmail, a(`mailto:${b.client_email}`, b.client_email)]] : []),
           [L.clientTz, b.client_timezone], ...notesRow(b, L.notes)],
         button: words.button ? { href: panelUrl(), label: words.button } : null,

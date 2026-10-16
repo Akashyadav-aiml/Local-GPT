@@ -31,7 +31,7 @@ Each requirement maps to your original request. Status reflects what was verifie
 | C2 | Times are shown in the visitor's time zone, which they can change. | Done, tested |
 | C3 | Booking asks for name, email (Gmail or any address) and the reason for the meeting (required); errors are shown on the field. | Done, tested |
 | C4 | After booking, the client sees the time, the Meet link (or, for an in-person meeting, the address with directions) and where the confirmation went. | Done, tested |
-| C7 | A booking link is Google Meet, In person (at the link's address) or Client chooses; on a Client chooses link the client picks Google Meet or In person before booking. | Done, tested |
+| C7 | A booking link is Client chooses (the default: the client picks Google Meet or In person before booking), Google Meet or In person; the address is optional (blank: the client is told it will follow by email). | Done, tested |
 | C5 | The client can cancel from a link in the email until the meeting starts. | Done, tested |
 | C6 | An inactive or wrong link shows a clear message, not a broken page. | Done, tested |
 
