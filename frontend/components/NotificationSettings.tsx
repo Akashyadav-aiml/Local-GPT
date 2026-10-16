@@ -43,6 +43,7 @@ import {
   type PushPermission,
 } from "@/lib/push";
 import { isNativeApp } from "@/lib/native/capacitor";
+import { useConfirm } from "@/components/ConfirmDialog";
 import {
   getNativePushStatus,
   getNativePushPermission,
@@ -196,7 +197,7 @@ export default function NotificationSettings() {
                 },
               });
             }}
-            className="text-text-accent hover:underline font-medium"
+            className="text-sm px-3 py-1.5 rounded-md bg-status-online text-text-primary font-medium hover:opacity-90"
           >
             Send Test Notification
           </button>
@@ -579,6 +580,7 @@ function NativeMobilePush() {
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [confirm, confirmDialog] = useConfirm();
 
   async function refresh() {
     setPerm(await getNativePushPermission()); // instant, local — no network
@@ -615,6 +617,12 @@ function NativeMobilePush() {
   }
 
   async function onDisable() {
+    const ok = await confirm({
+      title: "Unregister this device?",
+      body: "This phone will stop getting lock-screen notifications for new messages until you enable them again here.",
+      confirmLabel: "Unregister",
+    });
+    if (!ok) return;
     setBusy(true);
     setMsg(null);
     try {
@@ -727,6 +735,7 @@ function NativeMobilePush() {
           {msg && <span className="text-xs text-text-tertiary">{msg}</span>}
         </div>
       </div>
+      {confirmDialog}
     </>
   );
 }
@@ -740,6 +749,7 @@ function WebMobilePush() {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
   const [iosOpen, setIosOpen] = useState(false);
+  const [confirm, confirmDialog] = useConfirm();
 
   const supported = isPushSupported();
   const standalone = isStandalonePWA();
@@ -787,6 +797,12 @@ function WebMobilePush() {
   }
 
   async function onDisable() {
+    const ok = await confirm({
+      title: "Disable push on this device?",
+      body: "This device will stop getting lock-screen notifications for new messages until you enable them again here.",
+      confirmLabel: "Disable",
+    });
+    if (!ok) return;
     setBusy(true);
     setTestResult(null);
     try {
@@ -945,6 +961,7 @@ function WebMobilePush() {
           </ul>
         </div>
       )}
+      {confirmDialog}
     </>
   );
 }

@@ -59,6 +59,13 @@ export async function setMyStatus(status: PresenceStatus) {
   return postJSON<MyPresence>("/api/presence/me", { status });
 }
 
+/** Re-confirm popup before going offline (Topbar switch and the /me card). */
+export const GO_OFFLINE_CONFIRM = {
+  title: "Go offline?",
+  body: "You won't get message alerts or push notifications, and coworkers will see you as offline, until you turn it back on. Chats keep updating.",
+  confirmLabel: "Go offline",
+};
+
 export async function listPresence() {
   return getJSON<PresenceRow[]>("/api/presence");
 }

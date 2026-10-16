@@ -20,6 +20,7 @@ import { notify } from "@/lib/notify";
 import { postJSON } from "@/lib/api";
 import { useCompanySession } from "@/lib/company-session";
 import PresenceIndicator from "@/components/PresenceIndicator";
+import { useConfirm } from "@/components/ConfirmDialog";
 
 const TITLES: Array<{ test: (p: string) => boolean; label: string }> = [
   { test: (p) => p === "/", label: "Dashboard" },
@@ -61,25 +62,30 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
   // that the legacy in-widget icon used, so there's exactly one place
   // where the disconnect side-effect lives.
   const { disconnect: disconnectCompanyWhatsApp } = useCompanySession();
-  const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [confirm, confirmDialog] = useConfirm();
 
-  async function performDisconnect() {
+  async function onDisconnect() {
     if (disconnecting) return;
+    setMenuOpen(false);
+    const ok = await confirm({
+      title: "Disconnect 4XBO?",
+      body: "This will disconnect the 4XBO session. Employees will no longer be able to send or receive messages until the admin reconnects.",
+      confirmLabel: "Disconnect",
+    });
+    if (!ok) return;
     setDisconnecting(true);
     try {
       await disconnectCompanyWhatsApp();
       notify.success("4XBO disconnected successfully");
-      setConfirmDisconnectOpen(false);
-      setMenuOpen(false);
       // Take the user to the WhatsApp page where the QR re-pair screen
       // will surface for admins. If they're already there, this is a
       // no-op.
       if (!path.startsWith("/whatsapp")) {
         router.push("/whatsapp");
       }
-    } catch (e: any) {
-      notify.error(e?.message || "Failed to disconnect 4XBO");
+    } catch (e: unknown) {
+      notify.error(e instanceof Error ? e.message : "Failed to disconnect 4XBO");
     } finally {
       setDisconnecting(false);
     }
@@ -94,6 +100,13 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
   }, []);
 
   async function onLogout() {
+    setMenuOpen(false);
+    const ok = await confirm({
+      title: "Sign out?",
+      body: "You'll need to sign in again to use the portal on this device.",
+      confirmLabel: "Sign out",
+    });
+    if (!ok) return;
     try {
       await logout();
       notify.success("Signed out");
@@ -219,16 +232,15 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
                   </div>
                   <div className="text-xs text-text-tertiary capitalize">{user.role}</div>
                 </div>
-                {/* Admin-only: Disconnect company WhatsApp. Opens a
-                    confirmation modal before calling the shared
-                    `disconnect()` from CompanySession — same handler the
-                    legacy in-widget icon used. */}
+                {/* Admin-only: Disconnect company WhatsApp. Re-confirms in
+                    the shared popup before calling `disconnect()` from
+                    CompanySession. */}
                 {user.role === "admin" && (
                   <div className="border-t border-border-subtle">
                     <button
                       type="button"
                       role="menuitem"
-                      onClick={() => setConfirmDisconnectOpen(true)}
+                      onClick={onDisconnect}
                       disabled={disconnecting}
                       aria-busy={disconnecting}
                       className="w-full flex items-center gap-2 px-3 py-2 text-sm text-text-secondary hover:bg-bg-elevated hover:text-status-offline disabled:opacity-60 disabled:cursor-not-allowed transition-colors text-left"
@@ -261,72 +273,7 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
         </div>
       </div>
 
-      {/* Disconnect confirmation modal. Mounted at the header root so
-          the scrim overlays the entire viewport regardless of which
-          page is below. Same z-stack tier as the mobile sidebar drawer
-          (z-50) but renders above it since AnimatePresence keeps it
-          last in DOM order while open. */}
-      <AnimatePresence>
-        {confirmDisconnectOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.12 }}
-            className="fixed inset-0 z-[60] bg-[var(--scrim)] flex items-center justify-center px-4"
-            onClick={(e) => {
-              if (e.target === e.currentTarget && !disconnecting) {
-                setConfirmDisconnectOpen(false);
-              }
-            }}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="disconnect-confirm-title"
-          >
-            <motion.div
-              initial={{ opacity: 0, y: 8, scale: 0.98 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 8, scale: 0.98 }}
-              transition={{ duration: 0.14 }}
-              className="w-full max-w-sm bg-bg-surface border border-border-subtle rounded-lg shadow-xl p-5"
-            >
-              <h2
-                id="disconnect-confirm-title"
-                className="text-base font-semibold text-text-primary"
-              >
-                Disconnect 4XBO?
-              </h2>
-              <p className="mt-2 text-sm text-text-secondary leading-relaxed">
-                This will disconnect the 4XBO session. Employees will no
-                longer be able to send or receive messages until the
-                admin reconnects.
-              </p>
-              <div className="mt-5 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConfirmDisconnectOpen(false)}
-                  disabled={disconnecting}
-                  className="h-9 px-3 rounded-md text-sm font-medium text-text-secondary hover:bg-bg-elevated disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={performDisconnect}
-                  disabled={disconnecting}
-                  aria-busy={disconnecting}
-                  className="h-9 px-4 rounded-md text-sm font-semibold bg-status-offline text-white inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-60 disabled:cursor-not-allowed transition-opacity"
-                >
-                  {disconnecting && (
-                    <Loader2 size={14} className="animate-spin" />
-                  )}
-                  {disconnecting ? "Disconnecting…" : "Disconnect"}
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {confirmDialog}
     </header>
   );
 }

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ArrowLeft, Eye, EyeOff, Pencil } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
+import { useConfirm } from "@/components/ConfirmDialog";
 import { API, getJSON, patchJSON, postJSON } from "@/lib/api";
 import type { Department, Employee } from "@/lib/types";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -33,6 +34,7 @@ export default function EmployeeDetailPage() {
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showPw, setShowPw] = useState(false);
+  const [confirm, confirmDialog] = useConfirm();
 
   async function load() {
     setErr(null);
@@ -127,7 +129,12 @@ export default function EmployeeDetailPage() {
 
   async function archive() {
     if (!emp) return;
-    if (!confirm(`Archive ${emp.name}? Their portal access is revoked immediately.`)) return;
+    const ok = await confirm({
+      title: `Archive ${emp.name}?`,
+      body: "Their portal access is revoked immediately and they are signed out on every device.",
+      confirmLabel: "Archive",
+    });
+    if (!ok) return;
     setBusy(true);
     setErr(null);
     try {
@@ -308,6 +315,7 @@ export default function EmployeeDetailPage() {
           box-shadow: var(--focus-ring);
         }
       `}</style>
+      {confirmDialog}
     </Wrap>
   );
 }

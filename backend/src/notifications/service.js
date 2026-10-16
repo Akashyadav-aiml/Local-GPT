@@ -107,6 +107,55 @@ export function maybeEmitNotification(session, norm, { source, type }) {
   }
 
   const payload = buildNotificationPayload(session.id, norm);
+
+  // A preview with "@<digits>" mentions reads "@Name" in every alert (socket
+  // popup, Web Push, FCM), as the chat bubble does. One contacts lookup, only
+  // for previews that hold a mention; a failed lookup still alerts, with the
+  // digits. The trigger above has already passed, so this is always true.
+  if (MENTION_TOKEN.test(payload.preview)) {
+    withMentionNames(session, payload, norm.chatId).finally(() => sendNotification(session, payload));
+    return true;
+  }
+  sendNotification(session, payload);
+  return true;
+}
+
+// "@<digits>" as resolveMentionsForText (backend/db.js) matches it.
+const MENTION_TOKEN = /@\d{8,15}\b/;
+
+/**
+ * Replace each "@<digits>" whose mention resolved with "@<name>" (else its
+ * phone); unresolved ones stay as they are. Pure; exported for tests.
+ *
+ * @param {string} text
+ * @param {Array<{digits: string, name?: string|null, phone?: string|null}>} mentions
+ * @returns {string}
+ */
+export function mentionsToNames(text, mentions) {
+  let out = String(text ?? "");
+  for (const m of mentions || []) {
+    const label = m?.name || m?.phone;
+    if (!m?.digits || !/^\d+$/.test(m.digits) || !label) continue;
+    out = out.replace(new RegExp(`@${m.digits}\\b`, "g"), () => `@${label}`);
+  }
+  return out;
+}
+
+async function withMentionNames(session, payload, chatId) {
+  try {
+    const { resolveMentionsForText } = await import("../../db.js");
+    const mentions = await resolveMentionsForText(session.id, payload.preview, chatId);
+    payload.preview = mentionsToNames(payload.preview, mentions);
+  } catch (e) {
+    session.log.warn(
+      { err: e?.message, msgId: payload.messageId, where: "notification" },
+      "wa_mentions_resolve_failed"
+    );
+  }
+}
+
+// The emit + fan-out of one alert, unchanged from before mentions were named.
+function sendNotification(session, payload) {
   session.emit("new_notification", payload);
   session.log.info(
     {
@@ -128,8 +177,6 @@ export function maybeEmitNotification(session, norm, { source, type }) {
   // same trigger + same gate. Additive — the Web Push path above is untouched.
   // No-op when FCM isn't configured (fcmEnabled() === false).
   fanOutFcm(session, payload);
-
-  return true;
 }
 
 // Lazy imports — these modules pull in DB + web-push and we don't want to

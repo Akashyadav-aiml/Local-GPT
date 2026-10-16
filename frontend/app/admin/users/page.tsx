@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { KeyRound, Copy, X, Check } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
+import { useConfirm } from "@/components/ConfirmDialog";
 import { getJSON, patchJSON, postJSON } from "@/lib/api";
 import type { AuthUser, Role } from "@/lib/types";
 
@@ -18,6 +19,7 @@ export default function UsersAdminPage() {
   const [err, setErr] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [reset, setReset] = useState<ResetResult | null>(null);
+  const [confirm, confirmDialog] = useConfirm();
 
   async function load() {
     setErr(null);
@@ -35,7 +37,14 @@ export default function UsersAdminPage() {
 
   if (user && user.role !== "admin") return <div className="max-w-2xl mx-auto px-6 py-8 text-text-accent">Admin only.</div>;
 
-  async function changeRole(id: number, role: Role) {
+  async function changeRole(u: AuthUser, role: Role) {
+    const ok = await confirm({
+      title: `Make ${u.username} ${/^[aeiou]/.test(role) ? "an" : "a"} ${role}?`,
+      body: "Changing the role signs them out on every device right away; they sign in again to get the new access.",
+      confirmLabel: "Change role",
+    });
+    if (!ok) return;
+    const id = u.id;
     setBusyId(id);
     setErr(null);
     try {
@@ -48,8 +57,14 @@ export default function UsersAdminPage() {
     }
   }
 
-  async function disable(id: number) {
-    if (!confirm("Disable this user? Their sessions will be revoked.")) return;
+  async function disable(u: AuthUser) {
+    const ok = await confirm({
+      title: `Disable ${u.username}?`,
+      body: "They are signed out on every device right away and can't sign in while disabled.",
+      confirmLabel: "Disable",
+    });
+    if (!ok) return;
+    const id = u.id;
     setBusyId(id);
     setErr(null);
     try {
@@ -63,7 +78,12 @@ export default function UsersAdminPage() {
   }
 
   async function resetPassword(u: AuthUser) {
-    if (!confirm(`Reset password for ${u.username}? All their sessions will be revoked.`)) return;
+    const ok = await confirm({
+      title: `Reset password for ${u.username}?`,
+      body: "They are signed out on every device right away and must sign in with the new temporary password.",
+      confirmLabel: "Reset password",
+    });
+    if (!ok) return;
     setBusyId(u.id);
     setErr(null);
     try {
@@ -100,7 +120,7 @@ export default function UsersAdminPage() {
                 <td className="px-4 py-2.5">
                   <select
                     value={u.role}
-                    onChange={(e) => changeRole(u.id, e.target.value as Role)}
+                    onChange={(e) => changeRole(u, e.target.value as Role)}
                     disabled={busyId === u.id || !u.enabled}
                     className="px-2 py-1 border border-border-subtle text-text-secondary rounded-md bg-bg-base disabled:text-text-disabled"
                   >
@@ -125,7 +145,7 @@ export default function UsersAdminPage() {
                     )}
                     {u.enabled && (
                       <button
-                        onClick={() => disable(u.id)}
+                        onClick={() => disable(u)}
                         disabled={busyId === u.id}
                         className="text-xs px-2 py-1 border border-border-subtle text-text-accent rounded-md hover:bg-[var(--gold-hover)] disabled:opacity-60 transition-colors"
                       >
@@ -144,6 +164,7 @@ export default function UsersAdminPage() {
       </div>
 
       {reset && <ResetModal result={reset} onClose={() => setReset(null)} />}
+      {confirmDialog}
     </div>
   );
 }

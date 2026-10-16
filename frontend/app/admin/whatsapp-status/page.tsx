@@ -29,6 +29,7 @@ import { useAuth } from "@/components/AuthGate";
 import { getJSON, postJSON } from "@/lib/api";
 import { getSocket } from "@/lib/socket";
 import { useCompanySession } from "@/lib/company-session";
+import { useConfirm } from "@/components/ConfirmDialog";
 
 type SessionDrift =
   | "ok"
@@ -555,7 +556,7 @@ function DriftBanner({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState(false);
+  const [confirm, confirmDialog] = useConfirm();
 
   const drifted = useMemo<SessionHealth[]>(() => {
     if (!health?.sessionHealth) return [];
@@ -585,14 +586,27 @@ function DriftBanner({
         : "No Baileys events for the last few minutes while the connection still claims to be open. Force a reconnect now if the inbox feels stuck.";
 
   async function repair() {
+    const ok = await confirm(
+      isWipe
+        ? {
+            title: "Wipe & re-pair WhatsApp?",
+            body: "This wipes the saved WhatsApp auth, so you'll need to scan the QR again. Messages stop until the phone is re-paired.",
+            confirmLabel: "Wipe & re-pair",
+          }
+        : {
+            title: "Force reconnect?",
+            body: "This drops the WhatsApp connection and reconnects it immediately.",
+            confirmLabel: "Reconnect now",
+          }
+    );
+    if (!ok) return;
     setBusy(true);
     setError(null);
     try {
       await postJSON("/api/whatsapp/repair", {});
-      setConfirming(false);
       onRepaired();
-    } catch (e: any) {
-      setError(e?.body?.error || e?.message || "repair failed");
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "repair failed");
     } finally {
       setBusy(false);
     }
@@ -607,43 +621,19 @@ function DriftBanner({
           {drifted.length > 1 && ` (and ${drifted.length - 1} other)`}
         </div>
         <div className="opacity-90 mt-0.5">{detail}</div>
-        {confirming ? (
-          <div className="mt-2 flex items-center gap-2 flex-wrap">
-            <span className="text-text-tertiary text-xs">
-              {isWipe
-                ? "This wipes the saved WhatsApp auth so you'll need to scan the QR again. Continue?"
-                : "Force an immediate reconnect?"}
-            </span>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={repair}
-              className="text-xs px-3 py-1 rounded-md bg-status-warning text-bg-base font-medium hover:opacity-90 disabled:opacity-50"
-            >
-              {busy ? "Working…" : isWipe ? "Yes, wipe & repair" : "Reconnect now"}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setConfirming(false)}
-              className="text-xs px-3 py-1 rounded-md border border-border-subtle text-text-primary hover:bg-bg-elevated disabled:opacity-50"
-            >
-              Cancel
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setConfirming(true)}
-            className="mt-2 text-xs px-3 py-1 rounded-md bg-status-warning text-bg-base font-medium hover:opacity-90"
-          >
-            {isWipe ? "Re-pair now" : "Force reconnect"}
-          </button>
-        )}
+        <button
+          type="button"
+          disabled={busy}
+          onClick={repair}
+          className="mt-2 text-xs px-3 py-1 rounded-md bg-status-warning text-bg-base font-medium hover:opacity-90 disabled:opacity-50"
+        >
+          {busy ? "Working…" : isWipe ? "Re-pair now" : "Force reconnect"}
+        </button>
         {error && (
           <div className="mt-1 text-xs text-status-error">{error}</div>
         )}
       </div>
+      {confirmDialog}
     </div>
   );
 }

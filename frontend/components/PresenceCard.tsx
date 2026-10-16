@@ -6,10 +6,12 @@ import { useAuth } from "./AuthGate";
 import {
   getMyPresence,
   setMyStatus,
+  GO_OFFLINE_CONFIRM,
   PresenceStatus,
   PresenceBroadcast,
 } from "@/lib/presence";
 import { getSocket } from "@/lib/socket";
+import { useConfirm } from "./ConfirmDialog";
 
 function fmtAgo(ms: number | null | undefined) {
   if (!ms) return "—";
@@ -33,6 +35,7 @@ export default function PresenceCard() {
   const [status, setStatus] = useState<PresenceStatus>("offline");
   const [since, setSince] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirm, confirmDialog] = useConfirm();
 
   useEffect(() => {
     if (!user) return;
@@ -69,6 +72,8 @@ export default function PresenceCard() {
   async function toggle() {
     if (!user || busy) return;
     const next: PresenceStatus = status === "online" ? "offline" : "online";
+    // Going offline is the "disconnect" direction: ask first. Going online doesn't.
+    if (next === "offline" && !(await confirm(GO_OFFLINE_CONFIRM))) return;
     const prev = status;
     setBusy(true);
     setStatus(next);
@@ -128,6 +133,7 @@ export default function PresenceCard() {
           {online ? "Go offline" : "Go online"}
         </button>
       </div>
+      {confirmDialog}
     </div>
   );
 }
