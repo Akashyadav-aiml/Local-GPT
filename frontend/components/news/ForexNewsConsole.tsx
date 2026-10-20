@@ -11,6 +11,7 @@ import {
   Trash2,
   X,
   Loader2,
+  Clock,
 } from "lucide-react";
 import {
   listNewsGroups,
@@ -43,24 +44,29 @@ const IMPACT_DOT: Record<NewsImpact, string> = {
   holiday: "bg-text-primary",
 };
 
-// Per-session presentation: flag, title, the canonical UAE send-time hint.
-const SESSION_META: Record<
-  SessionKey,
-  { flag: string; title: string; short: string; sendHint: string }
-> = {
+// Per-session presentation: flag, title, short label.
+const SESSION_META: Record<SessionKey, { flag: string; title: string; short: string }> = {
   london: {
     flag: "📊",
     title: "Forex News Today",
     short: "Daily",
-    sendHint: "auto-sends ~11:00 AM UAE (12:30 PM IST)",
   },
   us: {
     flag: "🇺🇸",
     title: "US Session News",
     short: "US",
-    sendHint: "auto-sends ~05:00 PM UAE",
   },
 };
+
+// "HH:MM" (24h UAE send time) → "08:00 AM", the same 12-hour form the message's
+// *Time* line uses. Unparseable input is returned as-is.
+function fmtSendTime(hhmm: string) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!m) return hhmm;
+  const h = Number(m[1]);
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${String(h12).padStart(2, "0")}:${m[2]} ${h >= 12 ? "PM" : "AM"}`;
+}
 
 // UAE 24h time for status lines ("Sent 14:30 · 3 today") — every news-facing
 // time renders in Dubai time, never the browser's local zone.
@@ -80,6 +86,15 @@ function fmtUaeTime(iso: string) {
     minute: "2-digit",
     hour12: true,
   });
+}
+
+// "Mon 19" for an event whose UAE date isn't today, else "" — a news window
+// that starts at the send time can begin yesterday or run into tomorrow.
+function fmtUaeOtherDay(iso: string) {
+  const key = (d: Date) => d.toLocaleDateString("en-CA", { timeZone: "Asia/Dubai" });
+  const d = new Date(iso);
+  if (key(d) === key(new Date())) return "";
+  return d.toLocaleDateString("en-GB", { timeZone: "Asia/Dubai", weekday: "short", day: "2-digit" });
 }
 
 export default function ForexNewsConsole() {
@@ -102,6 +117,13 @@ export default function ForexNewsConsole() {
 
   useEffect(() => {
     loadGroups();
+  }, [loadGroups]);
+
+  // A group's opt-in or send time changes which news windows exist, so refresh
+  // the panel (reloadKey) along with the group list.
+  const groupsChanged = useCallback(async () => {
+    await loadGroups();
+    setReloadKey((k) => k + 1);
   }, [loadGroups]);
 
   const fetchLatest = useCallback(async () => {
@@ -195,7 +217,7 @@ export default function ForexNewsConsole() {
             canSend={canSend}
             groups={groups}
             reloadKey={reloadKey}
-            onGroupsChanged={loadGroups}
+            onGroupsChanged={groupsChanged}
           />
         </div>
       </div>
@@ -204,7 +226,7 @@ export default function ForexNewsConsole() {
         <ManageGroupsModal
           groups={groups}
           onClose={() => setShowManage(false)}
-          onChanged={loadGroups}
+          onChanged={groupsChanged}
         />
       )}
     </div>
@@ -229,15 +251,24 @@ function SessionPanel({
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [togglingId, setTogglingId] = useState<number | null>(null);
+  // Which send time's news day the table shows; null → the server's default
+  // (the first opted-in group's time).
+  const [viewAt, setViewAt] = useState<string | null>(null);
+  // Group whose send time is being edited via its clock icon.
+  const [timeEdit, setTimeEdit] = useState<{ id: number; value: string } | null>(null);
+  const [savingTime, setSavingTime] = useState(false);
 
   const load = useCallback(async () => {
     setError(null);
     try {
-      setData(await getSession(sessionKey));
+      const d = await getSession(sessionKey, viewAt ?? undefined);
+      setData(d);
+      // The viewed time no longer belongs to any opted-in group → back to default.
+      if (viewAt && !d.times.includes(viewAt)) setViewAt(null);
     } catch (e: any) {
       setError(e?.body?.error || e?.message || "Failed to load session");
     }
-  }, [sessionKey]);
+  }, [sessionKey, viewAt]);
 
   useEffect(() => {
     load();
@@ -277,6 +308,28 @@ function SessionPanel({
     }
   }
 
+  async function saveTime() {
+    if (!timeEdit) return;
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(timeEdit.value)) {
+      toast.error("Pick a valid time");
+      return;
+    }
+    setSavingTime(true);
+    const block = { sendTime: timeEdit.value };
+    const cfg = sessionKey === "london" ? { london: block } : { us: block };
+    try {
+      await updateGroupSchedule(timeEdit.id, cfg);
+      toast.success(`Send time set to ${fmtSendTime(timeEdit.value)} UAE`);
+      setTimeEdit(null);
+      await onGroupsChanged();
+    } catch (e: unknown) {
+      // lib/api.ts throws an Error whose message is the server's `error` field.
+      toast.error(e instanceof Error && e.message ? e.message : "Failed to save send time");
+    } finally {
+      setSavingTime(false);
+    }
+  }
+
   async function send() {
     setSending(true);
     try {
@@ -289,7 +342,7 @@ function SessionPanel({
       } else {
         toast.error("Nothing was sent");
       }
-      await Promise.all([load(), onGroupsChanged()]);
+      await onGroupsChanged();
     } catch (e: any) {
       toast.error(e?.body?.error || e?.message || "Failed to send");
     } finally {
@@ -299,9 +352,12 @@ function SessionPanel({
 
   const events = data?.events ?? [];
   const status = data?.status;
-  // Manual send dispatches today's session news (what's shown), so the button is
-  // live whenever there's news today + at least one group selected.
-  const canSendNow = canSend && events.length > 0 && selectedCount > 0;
+  const times = data?.times ?? [];
+  const dayStart = data?.dayStart;
+  // Manual send dispatches each group's current news day. The table shows one
+  // send time's window, so with several times another window may still have news.
+  const canSendNow = canSend && selectedCount > 0 && (events.length > 0 || times.length > 1);
+  const editingGroup = timeEdit ? groups.find((g) => g.id === timeEdit.id) : undefined;
 
   return (
     <section className="rounded-xl border border-border-subtle bg-bg-surface overflow-hidden">
@@ -317,6 +373,36 @@ function SessionPanel({
             : "Not sent yet today"}
         </span>
       </div>
+
+      {/* News window: the viewed send time → the same time tomorrow (UAE). */}
+      {dayStart && (
+        <div className="flex items-center gap-2 flex-wrap px-4 py-2 border-b border-border-subtle text-xs text-text-secondary">
+          <Clock size={13} className="text-text-tertiary shrink-0" />
+          <span>
+            News window{" "}
+            <span className="font-medium text-text-primary">
+              {fmtSendTime(dayStart)} → {fmtSendTime(dayStart)}
+            </span>{" "}
+            UAE
+          </span>
+          {times.length > 1 && (
+            <label className="inline-flex items-center gap-1.5 ml-auto">
+              <span className="text-text-tertiary">Show for</span>
+              <select
+                value={dayStart}
+                onChange={(e) => setViewAt(e.target.value)}
+                className="bg-bg-surface border border-border-subtle rounded-md px-1.5 py-1 text-text-primary"
+              >
+                {times.map((t) => (
+                  <option key={t} value={t}>
+                    {fmtSendTime(t)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+      )}
 
       <div className="p-4 space-y-4">
         {error && (
@@ -334,7 +420,7 @@ function SessionPanel({
           </div>
         ) : events.length === 0 ? (
           <p className="text-sm text-text-tertiary py-2">
-            No {meta.short} session news today.
+            No {meta.short} news in this window yet.
           </p>
         ) : (
           <div className="overflow-x-auto">
@@ -353,6 +439,9 @@ function SessionPanel({
                   <tr key={e.id} className="border-t border-border-subtle align-top">
                     <td className="py-1.5 pr-2 whitespace-nowrap text-text-secondary">
                       {fmtUaeTime(e.eventTime)}
+                      {fmtUaeOtherDay(e.eventTime) && (
+                        <span className="text-text-tertiary"> · {fmtUaeOtherDay(e.eventTime)}</span>
+                      )}
                     </td>
                     <td className="py-1.5 pr-2">
                       <span className="flex h-5 items-center">
@@ -389,40 +478,109 @@ function SessionPanel({
             <div className="flex flex-wrap gap-1.5">
               {groups.map((g) => {
                 const on = g[sessionKey].enabled;
+                const sendTime = g[sessionKey].sendTime;
+                const editing = timeEdit?.id === g.id;
                 return (
-                  <button
+                  <div
                     key={g.id}
-                    type="button"
-                    onClick={() => toggleGroup(g)}
-                    disabled={togglingId === g.id}
-                    className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 ${
+                    className={`inline-flex items-stretch rounded-full text-xs font-medium border overflow-hidden ${
                       on
                         ? "bg-text-accent/10 text-text-accent border-text-accent/30"
-                        : "bg-bg-base text-text-secondary border-border-subtle hover:bg-bg-elevated"
+                        : "bg-bg-base text-text-secondary border-border-subtle"
                     }`}
                   >
-                    {on ? "✓ " : ""}
-                    {g.displayName}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup(g)}
+                      disabled={togglingId === g.id}
+                      className="pl-2.5 pr-2 py-1 hover:bg-bg-elevated transition-colors disabled:opacity-50"
+                    >
+                      {on ? "✓ " : ""}
+                      {g.displayName}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTimeEdit(editing ? null : { id: g.id, value: sendTime })
+                      }
+                      title={`Send time for ${g.displayName} (UAE) — click to change`}
+                      aria-label={`Set send time for ${g.displayName}`}
+                      aria-expanded={editing}
+                      className={`inline-flex items-center gap-1 pl-1.5 pr-2.5 py-1 border-l border-border-subtle hover:bg-bg-elevated transition-colors ${
+                        editing ? "bg-bg-elevated" : ""
+                      }`}
+                    >
+                      <Clock size={12} />
+                      {fmtSendTime(sendTime)}
+                    </button>
+                  </div>
                 );
               })}
+            </div>
+          )}
+
+          {/* Inline send-time editor for the group whose clock was clicked. */}
+          {timeEdit && editingGroup && (
+            <div className="mt-2 flex items-center gap-2 flex-wrap rounded-lg border border-border-subtle bg-bg-base px-3 py-2 text-xs">
+              <Clock size={13} className="text-text-tertiary shrink-0" />
+              <span className="text-text-secondary">
+                Send time for{" "}
+                <span className="font-medium text-text-primary">{editingGroup.displayName}</span>
+              </span>
+              <input
+                type="time"
+                value={timeEdit.value}
+                autoFocus
+                onChange={(e) => setTimeEdit({ id: timeEdit.id, value: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") saveTime();
+                  if (e.key === "Escape") setTimeEdit(null);
+                }}
+                aria-label="Send time (UAE)"
+                className="bg-bg-surface border border-border-subtle rounded-md px-1.5 py-1 text-text-primary"
+              />
+              <span className="text-text-tertiary">
+                UAE · news {fmtSendTime(timeEdit.value)} → {fmtSendTime(timeEdit.value)}
+              </span>
+              <div className="ml-auto flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setTimeEdit(null)}
+                  disabled={savingTime}
+                  className="px-2.5 py-1 rounded-md text-text-secondary hover:bg-bg-elevated transition-colors disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={saveTime}
+                  disabled={savingTime || timeEdit.value === editingGroup[sessionKey].sendTime}
+                  className="px-2.5 py-1 rounded-md font-medium bg-text-accent text-bg-base hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
+                >
+                  {savingTime ? "Saving…" : "Save"}
+                </button>
+              </div>
             </div>
           )}
         </div>
 
         {/* Send action */}
         <div className="flex items-center justify-between gap-2 pt-1">
-          <span className="text-[11px] text-text-tertiary">{meta.sendHint}</span>
+          <span className="text-[11px] text-text-tertiary">
+            {times.length
+              ? `Auto-sends at ${times.map(fmtSendTime).join(", ")} UAE`
+              : "Auto-sends at each group's send time (UAE)"}
+          </span>
           {canSend && (
             <button
               type="button"
               onClick={send}
               disabled={!canSendNow || sending}
               title={
-                events.length === 0
-                  ? "No eligible news"
-                  : selectedCount === 0
-                    ? "Select at least one group"
+                selectedCount === 0
+                  ? "Select at least one group"
+                  : !canSendNow
+                    ? "No eligible news"
                     : undefined
               }
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium bg-text-accent text-bg-base hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"

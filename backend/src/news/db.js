@@ -38,27 +38,43 @@ const NEWS_TITLE_OVERRIDES = String(
   .map((s) => s.trim())
   .filter(Boolean);
 
-// The "news day" boundary. The daily broadcast fires at ~11:00 UAE, so its
-// window runs 11:00 → 11:00 next day ("11am to 11am Dubai") instead of the
-// UAE calendar date — with a midnight boundary, events landing between
-// midnight and the send time would NEVER broadcast: they'd sit in the next
-// calendar day's list, and by that day's 11:00 send they'd already be past.
-// Minutes-past-midnight UAE via NEWS_DAY_START ("HH:MM", default "11:00").
-const NEWS_DAY_START_MIN = (() => {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(
-    String(process.env.NEWS_DAY_START ?? "11:00").trim()
-  );
-  if (!m) return 660;
-  const mins = Number(m[1]) * 60 + Number(m[2]);
-  return mins >= 0 && mins < 1440 ? mins : 660;
-})();
+// The "news day" boundary. Each group's daily broadcast covers the 24h window
+// that STARTS at its own send time ("8am to 8am Dubai" for an 08:00 group,
+// "2pm to 2pm" for a 14:00 one) instead of the UAE calendar date — with a
+// midnight boundary, events landing between midnight and the send time would
+// NEVER broadcast: they'd sit in the next calendar day's list, and by that
+// day's send they'd already be past. NEWS_DAY_START ("HH:MM" UAE, default
+// "08:00") is only the fallback anchor for callers without a group time (the
+// console when no group is opted in, the dormant US slot).
+const HHMM_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
+
+/** "HH:MM" (UAE) → minutes past midnight, or null when malformed. */
+export function hhmmToDayMin(hhmm) {
+  const m = HHMM_RE.exec(String(hhmm ?? "").trim());
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+
+const NEWS_DAY_START_MIN = hhmmToDayMin(process.env.NEWS_DAY_START) ?? 480;
+
+/** The fallback news-day anchor as zero-padded "HH:MM". */
+export const NEWS_DAY_START = `${String(Math.floor(NEWS_DAY_START_MIN / 60)).padStart(2, "0")}:${String(NEWS_DAY_START_MIN % 60).padStart(2, "0")}`;
+
+// A valid anchor (0–1439) or the fallback. Every window query and the per-day
+// send claim go through this, so a bad row can never widen or shift a window.
+function dayStartMinOrDefault(min) {
+  return Number.isInteger(min) && min >= 0 && min < 1440 ? min : NEWS_DAY_START_MIN;
+}
 
 // SQL predicate: the event falls in the CURRENT news day — the 24h window
-// anchored at NEWS_DAY_START that contains now(). Shifting both instants back
-// by the boundary offset turns "same news day" into plain date equality.
-// NEWS_DAY_START_MIN is a validated integer (never raw env), safe to inline.
-const NEWS_DAY_CLAUSE = `AND ((event_time AT TIME ZONE 'Asia/Dubai') - interval '${NEWS_DAY_START_MIN} minutes')::date
-            = ((now() AT TIME ZONE 'Asia/Dubai') - interval '${NEWS_DAY_START_MIN} minutes')::date`;
+// anchored at `dayStartMin` that contains now(). Shifting both instants back by
+// the anchor turns "same news day" into plain date equality. The anchor is a
+// bound parameter (pushed onto `params`), never interpolated.
+function newsDayClause(params, dayStartMin) {
+  params.push(dayStartMinOrDefault(dayStartMin));
+  const p = `$${params.length}::int * interval '1 minute'`;
+  return `AND ((event_time AT TIME ZONE 'Asia/Dubai') - ${p})::date
+            = ((now() AT TIME ZONE 'Asia/Dubai') - ${p})::date`;
+}
 
 // Shared impact predicate for the daily-broadcast queries: high/medium/holiday,
 // plus the NEWS_TITLE_OVERRIDES title escape hatch. Pushes the ILIKE patterns
@@ -190,10 +206,11 @@ export async function initNewsSchema() {
   // columns only — existing rows default to BOTH sessions DISABLED, so nothing
   // auto-sends until an admin opts a group in. Send/scrape times are stored as
   // "HH:MM" strings interpreted in the advisory timezone (UAE). The *_last_sent_on
-  // DATE (UAE calendar day) is the once-per-day dedup guard for the scheduler.
+  // DATE (the news day: the UAE date of now() minus the send time) is the
+  // once-per-day dedup guard for the scheduler.
   for (const [col, ddl] of [
     ["london_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"],
-    ["london_send_time", "TEXT NOT NULL DEFAULT '11:00'"],
+    ["london_send_time", "TEXT NOT NULL DEFAULT '08:00'"],
     ["london_scrape_before_min", "INTEGER NOT NULL DEFAULT 20"],
     ["london_last_sent_on", "DATE"],
     ["us_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"],
@@ -228,14 +245,11 @@ export async function initNewsSchema() {
     `UPDATE news_groups SET us_send_time = '17:00' WHERE us_send_time = '17:30'`
   );
   // Single daily broadcast: the morning slot (london_*) carries the all-currency
-  // daily, sent at 11:00 UAE (matching the fixed 11:00 AM header time). Move the
-  // column default forward and migrate groups still on the OLD default ('09:30')
-  // to 11:00; a custom time is left untouched.
+  // daily. New groups default to 08:00 UAE; each group's time is set by the
+  // admin (clock icon on the console). Existing rows keep their stored time, and
+  // nothing rewrites a stored time on boot, so ANY minute (09:30 included) sticks.
   await pool.query(
-    `ALTER TABLE news_groups ALTER COLUMN london_send_time SET DEFAULT '11:00'`
-  );
-  await pool.query(
-    `UPDATE news_groups SET london_send_time = '11:00' WHERE london_send_time = '09:30'`
+    `ALTER TABLE news_groups ALTER COLUMN london_send_time SET DEFAULT '08:00'`
   );
 
   // --- news_deliveries ----------------------------------------------------
@@ -444,20 +458,23 @@ export async function listScheduledGroups(sessionId) {
 }
 
 /**
- * Atomically claim today's send for one (group, session) so the 30s scheduler
- * tick can never double-send: stamp *_last_sent_on = today (UAE) only if it
- * isn't already today. Returns true if THIS call won the claim. `sessionKey` is
- * "london" | "us" — column names are interpolated from a fixed allow-list, never
- * user input, so there's no injection surface.
+ * Atomically claim the current news day's send for one (group, session) so the
+ * 30s scheduler tick can never double-send: stamp *_last_sent_on = the news day
+ * (UAE date of now() minus the group's send time `dayStartMin`) only if it isn't
+ * already that day. Keyed on the news day rather than the calendar date so a
+ * catch-up window that crosses midnight (e.g. a 23:30 send) still claims once.
+ * Returns true if THIS call won the claim. `sessionKey` is "london" | "us" —
+ * column names are interpolated from a fixed allow-list, never user input.
  */
-export async function claimSessionSend(sessionId, id, sessionKey) {
+export async function claimSessionSend(sessionId, id, sessionKey, dayStartMin) {
   const col = sessionKey === "london" ? "london_last_sent_on" : "us_last_sent_on";
+  const newsDay = `((now() AT TIME ZONE 'Asia/Dubai') - $3::int * interval '1 minute')::date`;
   const { rowCount } = await pool.query(
     `UPDATE news_groups
-        SET ${col} = (now() AT TIME ZONE 'Asia/Dubai')::date
+        SET ${col} = ${newsDay}
       WHERE session_id = $1 AND id = $2
-        AND ${col} IS DISTINCT FROM (now() AT TIME ZONE 'Asia/Dubai')::date`,
-    [sessionId, id]
+        AND ${col} IS DISTINCT FROM ${newsDay}`,
+    [sessionId, id, dayStartMinOrDefault(dayStartMin)]
   );
   return rowCount > 0;
 }
@@ -505,14 +522,14 @@ export async function updateGroupSchedule(sessionId, id, { london, us }) {
 
 /**
  * Upcoming (not-yet-released) high/medium events for a set of currencies inside
- * the current news day (the NEWS_DAY_START-anchored 24h window, default 11:00 →
- * 11:00 UAE). Read-only; the session scheduler feeds the result through the
- * same priority-cap selector the manual send uses.
+ * the current news day (the 24h window anchored at `dayStartMin`, minutes past
+ * midnight UAE; default NEWS_DAY_START). Read-only; the session scheduler feeds
+ * the result through the same priority-cap selector the manual send uses.
  */
 export async function listUpcomingTodayByCurrency(
   sessionId,
   currencies,
-  { excludeLondonSent = false } = {}
+  { excludeLondonSent = false, dayStartMin } = {}
 ) {
   // The broadcast is scoped to the caller's currency allow-list (USD/EUR/GBP/CAD
   // by default — see NEWS_CURRENCIES in service.js). Impact is high/medium/holiday;
@@ -527,6 +544,7 @@ export async function listUpcomingTodayByCurrency(
     currencyClause = `AND currency = ANY($${params.length})`;
   }
   const impactClause = impactGateClause(params);
+  const dayClause = newsDayClause(params, dayStartMin);
   const { rows } = await pool.query(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
@@ -534,7 +552,7 @@ export async function listUpcomingTodayByCurrency(
         ${impactClause}
         ${currencyClause}
         AND event_time >= now()
-        ${NEWS_DAY_CLAUSE}
+        ${dayClause}
         ${excludeLondonSent ? "AND london_sent = FALSE" : ""}
       ORDER BY event_time ASC, id ASC`,
     params
@@ -545,15 +563,14 @@ export async function listUpcomingTodayByCurrency(
 /**
  * Same as listUpcomingTodayByCurrency but WITHOUT the `event_time >= now()`
  * filter — returns ALL of the current news day's events (released + upcoming,
- * 11:00 → 11:00 UAE by default). Used by
+ * send time → same time next day, e.g. 08:00 → 08:00 UAE). Used by
  * the Forex News section so the scraped/sent news stays visible all day instead
- * of disappearing once each event's time passes. The SEND path keeps using the
- * upcoming-only query, so a passed event is shown here but never re-sent.
+ * of disappearing once each event's time passes, and by the daily send.
  */
 export async function listTodayByCurrency(
   sessionId,
   currencies,
-  { excludeLondonSent = false } = {}
+  { excludeLondonSent = false, dayStartMin } = {}
 ) {
   // Currency allow-list + impact high/medium/holiday (the single daily broadcast).
   // 🟡 low/normal is excluded UNLESS the title matches NEWS_TITLE_OVERRIDES
@@ -567,13 +584,14 @@ export async function listTodayByCurrency(
     currencyClause = `AND currency = ANY($${params.length})`;
   }
   const impactClause = impactGateClause(params);
+  const dayClause = newsDayClause(params, dayStartMin);
   const { rows } = await pool.query(
     `SELECT id, event_time, currency, impact, title, forecast, previous
        FROM news_events
       WHERE session_id = $1
         ${impactClause}
         ${currencyClause}
-        ${NEWS_DAY_CLAUSE}
+        ${dayClause}
         ${excludeLondonSent ? "AND london_sent = FALSE" : ""}
       ORDER BY event_time ASC, id ASC`,
     params
@@ -689,9 +707,12 @@ export async function getDeliveredEventIds(groupJid, eventIds) {
 }
 
 /**
- * Claim a (event, group) slot with a 'queued' row. ON CONFLICT DO NOTHING is
- * the concurrency guard against a double-click racing itself. Returns the
- * subset of event ids this call actually claimed (the ones that will be sent).
+ * Claim a (event, group) slot with a 'queued' row. ON CONFLICT is the
+ * concurrency guard against a double-click racing itself: a slot already
+ * 'queued'/'sent' is left alone, while a 'failed' slot is taken back (so a
+ * failed send is retried by the next tick or a manual Send instead of being
+ * blocked by its own failure row forever). Returns the subset of event ids this
+ * call actually claimed (the ones that will be sent).
  */
 export async function claimDeliveries(sessionId, eventIds, groupJid, operatorId) {
   const claimed = [];
@@ -700,7 +721,10 @@ export async function claimDeliveries(sessionId, eventIds, groupJid, operatorId)
       `INSERT INTO news_deliveries
          (session_id, event_id, group_jid, operator_id, status, sent_at)
        VALUES ($1, $2, $3, $4, 'queued', $5)
-       ON CONFLICT (event_id, group_jid) DO NOTHING`,
+       ON CONFLICT (event_id, group_jid) DO UPDATE
+         SET status = 'queued', operator_id = EXCLUDED.operator_id,
+             wa_message_id = NULL, sent_at = EXCLUDED.sent_at
+         WHERE news_deliveries.status = 'failed'`,
       [sessionId, eventId, groupJid, operatorId, Date.now()]
     );
     if (rowCount > 0) claimed.push(eventId);

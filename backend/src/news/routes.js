@@ -34,6 +34,8 @@ import {
   getEventsByIds,
   getLastFetchedAt,
   getSessionStatus,
+  hhmmToDayMin,
+  NEWS_DAY_START,
 } from "./db.js";
 import {
   sendNewsToGroups,
@@ -44,6 +46,7 @@ import {
   sendSessionManually,
   formatSessionMessage,
   hhmmTo12h,
+  dayMinToHhmm,
   isNewsSession,
 } from "./service.js";
 
@@ -238,7 +241,11 @@ router.patch(
 
 // --- per-session surfaces (London / US) ------------------------------------
 
-// Eligible upcoming news + preview + status for one session. Read-only.
+// The news + message preview + status for one session. Read-only. Each group's
+// news day runs from its own send time to the same time next day, so the view is
+// for ONE send time: `?at=HH:MM` (UAE), else the first opted-in group's time,
+// else NEWS_DAY_START. `times` lists every opted-in group's time so the console
+// can switch between them.
 router.get(
   "/session/:key",
   requireAuth(),
@@ -248,20 +255,36 @@ router.get(
     if (!session) return;
     const key = req.params.key;
     if (!isNewsSession(key)) throw badRequest("invalid session");
-    // Today's session news — shown all day and dispatched by the manual Send.
-    const todays = await buildSessionTodayList(session.id, key);
-    const status = await getSessionStatus(session.id, key);
-    const asOf = await getLastFetchedAt(session.id);
-    // Preview mirrors the sent header: *Time* = the configured trigger time of
-    // the first group opted into this slot (groups usually share one time);
-    // no opted-in group → NEWS_DISPLAY_TIME fallback.
+    let atMin = null;
+    if (req.query.at !== undefined) {
+      atMin = hhmmToDayMin(req.query.at);
+      if (atMin == null) throw badRequest("at must be HH:MM (24-hour)");
+    }
     const groups = await listGroups(session.id, { enabledOnly: true });
     const enabledCol = key === "london" ? "london_enabled" : "us_enabled";
     const timeCol = key === "london" ? "london_send_time" : "us_send_time";
-    const firstEnabled = groups.find((g) => g[enabledCol] === true);
-    const displayTime = hhmmTo12h(firstEnabled?.[timeCol]) ?? undefined;
+    const times = [
+      ...new Set(
+        groups
+          .filter((g) => g[enabledCol] === true)
+          .map((g) => hhmmToDayMin(g[timeCol]))
+          .filter((m) => m != null)
+      ),
+    ]
+      .sort((a, b) => a - b)
+      .map(dayMinToHhmm);
+    const dayStart = atMin != null ? dayMinToHhmm(atMin) : times[0] ?? NEWS_DAY_START;
+    const todays = await buildSessionTodayList(session.id, key, {
+      dayStartMin: hhmmToDayMin(dayStart),
+    });
+    const status = await getSessionStatus(session.id, key);
+    const asOf = await getLastFetchedAt(session.id);
+    // Preview mirrors the sent header: *Time* = the send time being viewed.
+    const displayTime = hhmmTo12h(dayStart) ?? undefined;
     res.json({
       session: key,
+      dayStart,
+      times,
       events: todays.map(rowToEvent),
       message: todays.length ? formatSessionMessage(key, todays, displayTime) : null,
       status,

@@ -19,6 +19,9 @@ import {
   claimDeliveries,
   markDeliveries,
   listScheduledGroups,
+  listGroups,
+  hhmmToDayMin,
+  NEWS_DAY_START,
   claimSessionSend,
   releaseSessionSend,
   listUpcomingTodayByCurrency,
@@ -437,8 +440,9 @@ function fmtHeaderDate(d = new Date()) {
 }
 
 // Fallback "as-of" time printed in the header when the caller doesn't supply
-// the group's configured trigger time. Override via NEWS_DISPLAY_TIME.
-const NEWS_DISPLAY_TIME = process.env.NEWS_DISPLAY_TIME || "11:00 AM";
+// the group's configured trigger time: NEWS_DISPLAY_TIME, else the fallback
+// news-day anchor (NEWS_DAY_START, default 08:00 → "08:00 AM").
+const NEWS_DISPLAY_TIME = process.env.NEWS_DISPLAY_TIME || hhmmTo12h(NEWS_DAY_START) || "08:00 AM";
 
 // "HH:MM" (24h schedule string, e.g. london_send_time) → "hh:mm AM/PM" for the
 // header's *Time* line: "11:00" → "11:00 AM", "14:30" → "02:30 PM",
@@ -621,7 +625,7 @@ export function selectNewsMessageEvents(events, max = NEWS_MESSAGE_MAX) {
  *   *4XBO Team*
  *
  * Events are sorted by UAE time and GROUPED by UAE calendar day: the send day's
- * events render first (no extra heading), then each later day — the 11:00→11:00
+ * events render first (no extra heading), then each later day — the group's
  * news day crosses midnight — gets a divider + 📅 date heading ("Tomorrow — …"
  * for exactly the next day) so post-midnight events never read as today's.
  * Bold uses WhatsApp's single-asterisk syntax.
@@ -634,7 +638,7 @@ export function formatMessage(
 ) {
   const valid = (events || []).filter((e) => e && String(e.title || "").trim());
   // Timed events first (chronological by UAE time), then holidays LAST — a holiday
-  // is all-day (often the next calendar day, pulled in by the 11:00→11:00 news-day
+  // is all-day (often the next calendar day, pulled in by the send-time→send-time news-day
   // window), so it reads as a trailing note under the day's actual releases rather
   // than sitting above them.
   const sorted = valid.sort((a, b) => {
@@ -773,24 +777,25 @@ export function formatSessionMessage(sessionKey, events, displayTime) {
  * cross-session exclusion — a session shows ALL of its own events regardless of
  * what the other session has sent.
  */
-export async function buildSessionSelection(sessionId, key) {
+export async function buildSessionSelection(sessionId, key, { dayStartMin } = {}) {
   if (!isNewsSession(key)) return [];
   const currencies = NEWS_SESSIONS[key].currencies;
   // A session that owns no currencies owns no events. Return early so the empty
   // array never reaches listUpcomingTodayByCurrency's empty→"all currencies"
   // fallback.
   if (!currencies.length) return [];
-  const rows = await listUpcomingTodayByCurrency(sessionId, currencies);
+  const rows = await listUpcomingTodayByCurrency(sessionId, currencies, { dayStartMin });
   return selectNewsMessageEvents(rows, NEWS_SESSION_MAX);
 }
 
 /**
- * The full-day view for the Forex News section: today's session events (released
- * + upcoming), 🔴→🟠→🟡, max 5. Distinct from buildSessionSelection (upcoming-only,
- * used for sending) so the scraped/sent news stays visible all day even after
- * each event's time passes.
+ * The full-day view for the Forex News section and the daily send: the session
+ * events (released + upcoming) of the current news day — the 24h window that
+ * starts at `dayStartMin` (the group's send time, minutes past midnight UAE;
+ * omitted → NEWS_DAY_START). Distinct from buildSessionSelection (upcoming-only)
+ * so the scraped/sent news stays visible all day even after each event passes.
  */
-export async function buildSessionTodayList(sessionId, key) {
+export async function buildSessionTodayList(sessionId, key, { dayStartMin } = {}) {
   if (!isNewsSession(key)) return [];
   const currencies = NEWS_SESSIONS[key].currencies;
   if (!currencies.length) {
@@ -804,7 +809,7 @@ export async function buildSessionTodayList(sessionId, key) {
   // No cross-session exclusion: an event is never dropped because the other
   // session already sent/showed it. Dedup runs inside selectNewsMessageEvents and
   // logs the duplicates removed under "news_dedupe".
-  const rows = await listTodayByCurrency(sessionId, currencies);
+  const rows = await listTodayByCurrency(sessionId, currencies, { dayStartMin });
   const selected = dedupeNewsEvents(rows);
   // Session audit. `totalFetched` is today's events classified to THIS session;
   // `sessionEventCount` is what remains after dedup + priority/cap selection. The
@@ -824,47 +829,64 @@ export async function buildSessionTodayList(sessionId, key) {
 }
 
 /**
- * Manual ("Send London/US News" button) dispatch. Same pipeline as the
- * scheduler — selects, formats with the session header, sends to the supplied
- * groups (attributed to the operator), then stamps the cross-session flag so
- * the other session excludes these items. Returns { results, selected, reason }.
+ * Manual ("Send Daily News" button) dispatch. Same pipeline as the scheduler,
+ * per group: each group gets ITS OWN news day (its send time → the same time
+ * next day) and its own time on the *Time* line, so groups are bucketed by send
+ * time and each bucket is selected and sent separately. A group whose time is
+ * missing/malformed uses the NEWS_DAY_START fallback. Then stamps the
+ * cross-session flag. Returns { results, selected, reason } where `selected` is
+ * the union of every bucket's events.
  */
 export async function sendSessionManually({ sessionId, key, groupJids, senderProfile }) {
   if (!isNewsSession(key)) return { results: [], selected: [], reason: "bad_session" };
-  // Manual send dispatches TODAY's session news (what the operator sees in the
-  // section) — including events whose time has passed — so a late-added group
-  // can be caught up. The scheduler still auto-sends upcoming-only at the
-  // session time. Per-event/group dedup means groups that already received an
-  // item are skipped, so a manual send only fills the gaps.
-  const selected = await buildSessionTodayList(sessionId, key);
-  if (!selected.length) return { results: [], selected: [], reason: "no_eligible_news" };
-
-  // The header's *Time* line shows each group's own configured trigger time;
-  // a group without a schedule row falls back to NEWS_DISPLAY_TIME.
-  const scheduled = await listScheduledGroups(sessionId).catch(() => []);
-  const sendTimeByJid = new Map(
-    scheduled.map((g) => [g.group_jid, g[`${key}_send_time`]])
-  );
-
-  const results = await sendNewsToGroups({
-    sessionId,
-    events: selected,
-    groupJids,
-    operatorId: senderProfile?.userId ?? null,
-    senderProfile,
-    formatFn: (evs, jid) =>
-      formatSessionMessage(key, evs, hhmmTo12h(sendTimeByJid.get(jid)) ?? undefined),
-  });
-
-  const anyOk = results.some((r) => r.status === "sent" || r.status === "queued");
-  if (anyOk) {
-    await markSessionSentFlag(
-      sessionId,
-      selected.map((e) => Number(e.id)),
-      key
-    ).catch(() => {});
+  // Manual send dispatches the group's CURRENT news day (what the operator sees
+  // in the section for that time) — including events whose time has passed — so
+  // a late-added group can be caught up. Per-event/group dedup means groups that
+  // already received an item are skipped, so a manual send only fills the gaps.
+  const groups = await listGroups(sessionId, { enabledOnly: true }).catch(() => []);
+  const sendTimeByJid = new Map(groups.map((g) => [g.group_jid, g[`${key}_send_time`]]));
+  const fallbackMin = hhmmToDayMin(NEWS_DAY_START);
+  const buckets = new Map(); // dayStartMin → group JIDs (caller order kept)
+  for (const jid of groupJids) {
+    const min = hhmmToDayMin(sendTimeByJid.get(jid)) ?? fallbackMin;
+    if (!buckets.has(min)) buckets.set(min, []);
+    buckets.get(min).push(jid);
   }
-  return { results, selected };
+
+  const results = [];
+  const union = new Map();
+  let first = true;
+  for (const [dayStartMin, jids] of buckets) {
+    const selected = await buildSessionTodayList(sessionId, key, { dayStartMin });
+    if (!selected.length) continue;
+    if (!first) await new Promise((r) => setTimeout(r, SEND_SPACING_MS));
+    first = false;
+    const displayTime = hhmmTo12h(dayMinToHhmm(dayStartMin)) ?? undefined;
+    const bucketResults = await sendNewsToGroups({
+      sessionId,
+      events: selected,
+      groupJids: jids,
+      operatorId: senderProfile?.userId ?? null,
+      senderProfile,
+      formatFn: (evs) => formatSessionMessage(key, evs, displayTime),
+    });
+    results.push(...bucketResults);
+    for (const e of selected) union.set(Number(e.id), e);
+    if (bucketResults.some((r) => r.status === "sent" || r.status === "queued")) {
+      await markSessionSentFlag(
+        sessionId,
+        selected.map((e) => Number(e.id)),
+        key
+      ).catch(() => {});
+    }
+  }
+  if (!union.size) return { results: [], selected: [], reason: "no_eligible_news" };
+  return { results, selected: [...union.values()] };
+}
+
+// Minutes past midnight → "HH:MM" (inverse of hhmmToDayMin).
+export function dayMinToHhmm(min) {
+  return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 }
 
 // --- send orchestration (the C3 hard line) ---------------------------------
@@ -1122,7 +1144,7 @@ const NEWS_SEND_WINDOW_MIN = (() => {
 let _sessionTickRunning = false;
 
 // Once-per-UAE-day "window open" heartbeat dedup. Keyed by `${groupId}|${session}`
-// and cleared when the UAE date rolls over. Its presence at ~11:00 / ~17:00 UAE
+// and cleared when the UAE date rolls over. Its presence at each group's send time (UAE)
 // confirms the scheduler clock is correct; its ABSENCE is the smoking gun that the
 // timezone/window gate is misfiring.
 let _announceDay = null;
@@ -1243,7 +1265,8 @@ export async function runSessionBroadcasts(trigger = "tick") {
         // excludes anything London already sent today (london_sent dedup), so a
         // news item never appears in both sessions. Per-event/group delivery dedup
         // + the atomic per-day session claim keep this from ever double-sending.
-        const selected = await buildSessionTodayList(sessionId, key);
+        // The group's own news day: its send time → the same time tomorrow.
+        const selected = await buildSessionTodayList(sessionId, key, { dayStartMin: sendMin });
         if (!selected.length) {
           logger.info(
             { sessionId, groupJid: g.group_jid, session: key, uaeNow: nowHhmm },
@@ -1252,7 +1275,7 @@ export async function runSessionBroadcasts(trigger = "tick") {
           continue; // no news → no message, no claim (a later tick may catch new data)
         }
 
-        const claimed = await claimSessionSend(sessionId, g.id, key);
+        const claimed = await claimSessionSend(sessionId, g.id, key, sendMin);
         if (!claimed) {
           // Already sent (or claimed) today — the normal steady state across the
           // rest of the window. Debug-level so "why didn't it send again?" has an
@@ -1271,8 +1294,8 @@ export async function runSessionBroadcasts(trigger = "tick") {
             groupJids: [g.group_jid],
             operatorId: null,
             senderProfile: NEWS_BOT_PROFILE,
-            // *Time* line = this group's configured trigger time (11:00 →
-            // "11:00 AM"); unparseable → NEWS_DISPLAY_TIME fallback.
+            // *Time* line = this group's configured trigger time (08:00 →
+            // "08:00 AM"); unparseable → NEWS_DISPLAY_TIME fallback.
             formatFn: (evs) =>
               formatMessage(evs, undefined, hhmmTo12h(g[`${key}_send_time`]) ?? undefined),
           });

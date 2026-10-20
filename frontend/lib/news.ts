@@ -114,14 +114,19 @@ export type SessionStatus = {
 
 export type SessionData = {
   session: SessionKey;
-  events: NewsEvent[]; // today's session news (shown all day, sent by manual Send)
+  dayStart: string; // "HH:MM" UAE — the viewed news day runs dayStart → dayStart next day
+  times: string[]; // distinct "HH:MM" send times of the opted-in groups, ascending
+  events: NewsEvent[]; // that news day's session news (shown all day, sent by manual Send)
   message: string | null;
   status: SessionStatus;
   asOf: number | null;
 };
 
-export async function getSession(key: SessionKey): Promise<SessionData> {
-  return getJSON<SessionData>(`/api/news/session/${key}`, { noStore: true });
+// `at` ("HH:MM" UAE) picks which send time's news day to view; omitted → the
+// first opted-in group's time.
+export async function getSession(key: SessionKey, at?: string): Promise<SessionData> {
+  const qs = at ? `?at=${encodeURIComponent(at)}` : "";
+  return getJSON<SessionData>(`/api/news/session/${key}${qs}`, { noStore: true });
 }
 
 export type SessionSendResponse = {
