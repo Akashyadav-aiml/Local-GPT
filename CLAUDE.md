@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Run it (dev box only):** `npm run install:all`, then `npm run dev`, which starts three processes: backend :4000, frontend :3000 and Meet Scheduler :3100. Use `npm run dev` locally rather than `start.bat`/PM2. With PM2 installed they launch the prod profile (see Gotchas); start.bat's no-PM2 fallback runs dev but skips Meet Scheduler.
   - `frontend/.env.local` must set `BACKEND_URL=http://localhost:4000` (template: `frontend/.env.example`). Without it `next.config.js` proxies only `/meet`, and `lib/api.ts` (empty `NEXT_PUBLIC_API`) sends every `/api` call to Next, where it 404s.
 - **Verify a change:**
-  - Frontend: `npm --prefix frontend exec -- tsc -p frontend --noEmit`.
+  - Frontend: `npm --prefix frontend exec -- tsc -p frontend --noEmit`. Not `next lint`: there is no ESLint config, so it prompts or hangs.
   - Backend: `node --check backend/path/to/file.js`. This checks syntax only; the backend has no test framework and no lint.
   - Meet Scheduler: `npm --prefix "Meet Scheduler" test`. One file or test, from inside `Meet Scheduler/`: `node --disable-warning=ExperimentalWarning --test --test-name-pattern="<name>" test/booking.test.js`.
   - In every case, also drive the actual flow to confirm behaviour.
@@ -28,7 +28,7 @@ This repo is checked out on **two very different kinds of machine**, and most of
 
 | | Windows dev box | Linux VPS (`/root/4xbo-chat`, `srv*`) |
 |---|---|---|
-| What it is | scratch checkout | **the live deployment serving `chat.4xbo.com`** |
+| What it is | scratch checkout (`Desktop\Whatapp CRM chat 4.5`; the sibling `Desktop\4xbo-chat 4.5 Camp` is a separate history with a campaigns module, so don't port edits between them blindly) | **the live deployment serving `chat.4xbo.com`** |
 | Runs via | `npm run dev` | PM2 — `whatsapp-backend` (cwd `backend/`) + `portal-frontend` (`next start`, cwd `frontend/`); `ecosystem.config.cjs` also defines `meet-scheduler` (needs Node ≥ 22.13) |
 | Editing files | harmless | **edits the running product**; a restart drops every agent's socket + the WhatsApp connection |
 
@@ -85,9 +85,7 @@ start.bat                # Windows launcher: seeds backend/.env + frontend/.env.
 stop.bat                 # stops PM2 whatsapp-backend + portal-frontend only (meet-scheduler and :3100 keep running: `pm2 stop meet-scheduler`), taskkill /F on :3000/:4000, stops `wa-postgres`; flags --keep-db | --nuke (pm2 delete)
 pm2 start ecosystem.config.cjs   # prod: apps whatsapp-backend, portal-frontend (next start, needs a prior build), meet-scheduler; fork, instances 1
 npm --prefix frontend run build | start | dev   # next build / next start -p 3000 / next dev -p 3000
-npm --prefix frontend exec -- tsc -p frontend --noEmit   # frontend typecheck. Use this instead of `next lint`, which prompts or hangs
 npm --prefix backend run dev     # node --watch-path=server.js --watch-path=db.js --watch-path=src (a bare --watch also reacted to AUTH_DIR/MEDIA_DIR writes and rebooted on every inbound media file)
-npm --prefix "Meet Scheduler" test   # node:test suite for the scheduler (not an npm workspace)
 npm --prefix frontend run cap:sync | cap:open | cap:icons | android:apk:debug | android:apk:release   # Capacitor Android; see ANDROID_CAPACITOR.md
 npm --prefix desktop run dev | build | icon   # Tauri desktop (own package.json; npm install inside desktop/ first)
 npm run media:cleanup            # sweeps $UPLOAD_DIR (fallback <repo-root>/uploads, NOT server.js's backend/uploads)/{images,videos,audio,documents} by age (UPLOADS_TTL_DAYS); allow-listed extensions only. With UPLOAD_DIR unset it scans the wrong tree
@@ -255,6 +253,7 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
   - Not in this repo: `.specify/` (constitution), `render.yaml`, `DEPLOY.md`, `.vercelignore`, `specs/005-shared-company-inbox/`. No commit on any branch ever touched these paths (`git log --all -- <path>` is empty), so git can't restore them. Re-supply them if needed.
   - `sw.js` references a non-existent `/icons/badge.png`; the OS default is used.
 - **Stale or unused:** `AUDIT_RETENTION_DAYS` is in `.env.example` but no code reads it. Root `*.log` files and `logs/` are gitignored scratch.
+- **`graphify-out/` is an untracked, locally generated code graph** (`GRAPH_REPORT.md` lists the module clusters; built 2026-10-19). It goes stale with every change: use it only to orient, confirm against the source, and don't commit it.
 
 ## Key paths
 
@@ -287,7 +286,7 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 - `frontend/app/*`: pages (§12.1). `frontend/app/meetings/page.tsx`: Meetings.
 - `frontend/components/ChatPanel.tsx`, `ContactInfoPanel.tsx`, `shell/{AppShell,Sidebar,Topbar}.tsx`, `news/ForexNewsConsole.tsx`, `issues/*`.
 - `frontend/lib/{api.ts,realtime.tsx,company-session.tsx,notification-context.tsx,push.ts,linkify.tsx,theme.tsx}`, `lib/hooks/*`, `lib/native/*`.
-- `frontend/next.config.js`: rewrites (`/api`, `/media`, `/socket.io` only when `BACKEND_URL` is set; `/meet` unless `MEET_URL` is set empty — unset defaults to `http://127.0.0.1:3100`) and security headers. Keep `microphone=(self)`, or voice notes break.
+- `frontend/next.config.js`: rewrites (`/api`, `/media`, `/socket.io` only when `BACKEND_URL` is set; `/meet` unless `MEET_URL` is set empty — unset defaults to `http://127.0.0.1:3100`) and security headers. Keep `microphone=(self)`, or voice notes break. Keep `skipTrailingSlashRedirect: true` and both `/socket.io/` rewrites, or the polling handshake 404s and the UI sticks on "Reconnecting…".
 - `frontend/capacitor.config.ts` + `frontend/android/`; `desktop/src-tauri/`.
 
 **Ops and docs**
