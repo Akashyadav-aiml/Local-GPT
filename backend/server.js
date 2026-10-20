@@ -62,6 +62,7 @@ import {
   listAllSessions,
 } from "./src/whatsapp/db.js";
 import { initWaEventsSchema } from "./src/whatsapp/events.js";
+import { initReceiptsSchema } from "./src/whatsapp/receipts.js";
 import { sessionManager } from "./src/whatsapp/sessionManager.js";
 import { initNotificationSchema } from "./src/notifications/db.js";
 import notificationRouter from "./src/notifications/routes.js";
@@ -1080,6 +1081,9 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     logger.info("boot_chat_message_schema_ready");
     await initCollabSchema();
     logger.info("boot_collab_schema_ready");
+    // FKs messages(session_id, chat_id, id) — must follow initSchema.
+    await initReceiptsSchema();
+    logger.info("boot_receipts_schema_ready");
     await initWaEventsSchema();
     logger.info("boot_wa_events_schema_ready");
     await initNotificationSchema();

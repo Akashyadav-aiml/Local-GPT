@@ -30,6 +30,7 @@ import {
   ChevronDown,
   Reply,
   Pencil,
+  Info,
   X,
   Plus,
 } from "lucide-react";
@@ -68,6 +69,7 @@ import MentionInputOverlay from "./mentions/MentionInputOverlay";
 import { useAuth } from "./AuthGate";
 import ChatHeaderMenu from "./ChatHeaderMenu";
 import { MediaViewerProvider, useMediaViewer } from "./MediaViewer";
+import MessageInfoDialog from "./MessageInfoDialog";
 
 const SUPPORTED_TYPES = new Set(["text", "image", "document"]);
 
@@ -289,6 +291,11 @@ export default function ChatPanel({
   // message; the edit is sent to WhatsApp (~15-min window) and the bubble
   // updates in place via the existing message-update event.
   const [editTarget, setEditTarget] = useState<Message | null>(null);
+  // "Message info" (Read by / Delivered to) for an own outbound message. Held
+  // as an id so the dialog reads the LIVE row (tick updates) and closes by
+  // itself if the message leaves the thread.
+  const [infoTargetId, setInfoTargetId] = useState<string | null>(null);
+  const infoTarget = infoTargetId ? messages.find((x) => x.id === infoTargetId) : undefined;
   // Voice recording state (Phase 3A). MediaRecorder owns the actual
   // capture; we just track UI flags here. Recorder is started on
   // mic-click and stopped on click again (or auto-stop on tab hide).
@@ -1743,6 +1750,11 @@ export default function ChatPanel({
                       ? () => setEditTarget(m)
                       : undefined
                   }
+                  onInfo={
+                    m.fromMe && !m.id.startsWith("local-") && !m.deletedForEveryoneAt && !m.failed
+                      ? () => setInfoTargetId(m.id)
+                      : undefined
+                  }
                 />
                 )}
                 </div>
@@ -2271,6 +2283,15 @@ export default function ChatPanel({
       )}
       {editTarget && (
         <EditModal source={editTarget} onClose={() => setEditTarget(null)} />
+      )}
+      {infoTarget && (
+        <MessageInfoDialog
+          chatId={chat.id}
+          isGroup={!!chat.isGroup}
+          message={infoTarget}
+          formatText={(t) => formatWhatsAppText(t, "msg-info")}
+          onClose={() => setInfoTargetId(null)}
+        />
       )}
       {contactModalOpen && (
         <ContactShareModal
@@ -2987,6 +3008,7 @@ function Bubble({
   onUndoDelete,
   onForward,
   onEdit,
+  onInfo,
   onRetry,
   onJumpToMessage,
   upload,
@@ -3007,6 +3029,8 @@ function Bubble({
   onUndoDelete?: () => void;
   onForward?: () => void;
   onEdit?: () => void;
+  /** Own outbound message: open "Message info" (Read by / Delivered to). */
+  onInfo?: () => void;
   onRetry?: () => void;
   /** Jump to a quoted message's original (tap-to-jump on the reply preview). */
   onJumpToMessage?: (messageId: string) => void;
@@ -3176,7 +3200,7 @@ function Bubble({
             handlers verbatim — only the access pattern changed, no business
             logic. Stays visible while the dropdown or the reaction picker is
             open so neither vanishes mid-interaction. */}
-        {(onReply || onReact || onForward || onDelete) && (
+        {(onReply || onReact || onForward || onInfo || onDelete) && (
           <div
             className={clsx(
               "absolute top-0.5 right-0.5 z-30 transition-opacity duration-150",
@@ -3272,6 +3296,20 @@ function Bubble({
                 >
                   <Forward size={16} className="opacity-80" />
                   Forward
+                </button>
+              )}
+              {onInfo && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onInfo();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                >
+                  <Info size={16} className="opacity-80" />
+                  Message info
                 </button>
               )}
               {onDelete && (

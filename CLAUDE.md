@@ -206,6 +206,9 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 - **Outbound edits:** only the portal user who sent a message may edit it. Admins are not exempt (403 on mismatch).
   - Mentions are re-derived backend-side and attached as Baileys `mentions`, never as a top-level `contextInfo`.
   - Optimistic mention bubbles store the **wire** text (`@<digits>`) so the echo dedups.
+- **Message info (Read by / Delivered to)** reads `message_receipts`, not `messages.status`. `receipts.js` writes one row per recipient from `_onReceiptUpdate` (groups) and the `_onMessagesUpdate` status branch (1:1), only for existing `from_me` rows, earliest time wins; the row cascades with its message. The tick still comes from `messages.status`, which goes blue on a group's *first* reader. Details: ARCHITECTURE.md §12.8.
+- **Profile photos:** user pictures go through `queryUserPictureUrl` (`avatars.js`), not `sock.profilePictureUrl`. Baileys rc13 misplaces the privacy token and WhatsApp never answers, so every contact photo silently timed out. Remove the workaround when Baileys is upgraded to rc14+. Picture changes arrive as `contacts.update` with `imgUrl: "changed" | "removed"` and are fetched with `force`; a 404 clears the photo. Details: ARCHITECTURE.md §6.5.
+- **Group members' phone numbers** come from Baileys 7's `participant.phoneNumber` (`normalizeGroupMeta` in `src/whatsapp/db.js`). Baileys 7 has no `participant.jid`; reading it left every LID member nameless ("WhatsApp user ####"). Raw Baileys metadata is `{ id, phoneNumber }` and the stored rows are `{ jid, pn }`; `_indexGroupMetaParticipants` takes both.
 - **News module never imports Baileys or server.js.** Its only outbound path is `sessionManager.sendText`, and all of its routes are admin-only.
 - **Native shells load the live site.** A VPS deploy updates the APK and the desktop app. Only native-config or native-code changes need a rebuild. On native Android, Enter inserts a newline (an `isNativeApp()` branch); don't unify it with web.
   - The WebView ignores `<a download>`: `frontend/android/.../MainActivity.java` registers a `DownloadListener` that hands http(s) URLs to `DownloadManager` with the WebView cookie (so auth-gated `/media` works). `blob:`/`data:` downloads (e.g. the CSV export) only show a "save from a browser" toast.
@@ -237,6 +240,7 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 - **`<cwd>/logs/edit-debug.jsonl` (`backend/logs/` under PM2 and `npm run dev`) is an opt-in Baileys event firehose** (`WA_EDIT_DEBUG=1`). It appends synchronously (`appendFileSync`) on the hot event path for every event, so enable it only while diagnosing edits, then turn it off.
 - **`releases/` holds tracked binaries:** `4XBO-Support-1.0.1-release.apk` (versionCode 2, the download listener; rebuilt 2026-10-15 and signed with the same `4xbo-release.keystore` certificate as 1.0.0, SHA-256 `a9269727…f9393`) and `4XBO-Support_1.0.0_x64-setup.exe` (no desktop change since). Rebuild and replace after a native change; one file per platform, don't add more binaries casually.
   - APK build on this box: `JAVA_HOME` points to a JDK that is no longer installed, so pass the installed one for the command (`JAVA_HOME='C:\Program Files\Microsoft\jdk-21.0.12.8-hotspot' ./gradlew.bat assembleRelease --no-daemon` from `frontend/android/`, after `npm --prefix frontend run cap:sync`). `apksigner.bat` breaks on the space in the user folder; run `java -jar <build-tools>/lib/apksigner.jar verify --print-certs` instead and check the certificate matches before replacing the APK.
+  - Desktop build on this box: Git's `C:\Program Files\Git\usr\bin\link.exe` comes first on `PATH` and shadows the MSVC linker, so `npm --prefix desktop run build` fails to link from a plain shell. Run it from a shell that first calls `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"` (cmd.exe), then `npm run build` in `desktop/`. Installers land in `desktop/src-tauri/target/release/bundle/{msi,nsis}/`.
 - **`/media/*` requires auth.** `<img src="/media/…">` works only through the cookie-forwarding rewrite; hot-links get 401.
 - **The upload cap is `UPLOAD_MAX_BYTES`, and the whole file is buffered in RAM per send.** The code default is 200 MiB, but `.env.example` pins 25 MiB (`26214400`), so a `.env` copied from it gets 25 MiB; check the real `.env`. The company send route has no file-type allow-list: anything sends, and non-media goes as a document. The legacy server.js `/send/media` route still returns 415 for non-image/non-allow-listed docs.
 - **`voice_transcode_failed` does not abort the send.** The raw WebM bytes go out labelled Ogg, which risks WhatsApp's corrupt-audio error.
@@ -265,6 +269,7 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 - `backend/src/whatsapp/{media,avatars,dlq,outbox,voice,media-sweeper}.js`: the pipelines in §6.
 - `backend/src/whatsapp/db.js`: `whatsapp_sessions`, `group_metadata`, `wa_sync_logs` (and contact helpers).
 - `backend/src/whatsapp/{health-detector,events,name-repair,group-lid-backfill,agent-sla}.js`: drift detector, connection events, repair jobs, SLA.
+- `backend/src/whatsapp/receipts.js`: `message_receipts` schema + `recordReceipt` / `listReceipts` (Message info).
 
 **Backend routers**
 - `company-routes.js` (primary inbox REST) plus `{collab,support,canned,profile,export,maintenance}-routes.js` and `routes.js` (legacy) under `backend/src/whatsapp/`. See §7.
@@ -284,7 +289,7 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 
 **Frontend**
 - `frontend/app/*`: pages (§12.1). `frontend/app/meetings/page.tsx`: Meetings.
-- `frontend/components/ChatPanel.tsx`, `ContactInfoPanel.tsx`, `shell/{AppShell,Sidebar,Topbar}.tsx`, `news/ForexNewsConsole.tsx`, `issues/*`.
+- `frontend/components/ChatPanel.tsx`, `MessageInfoDialog.tsx`, `ContactInfoPanel.tsx`, `shell/{AppShell,Sidebar,Topbar}.tsx`, `news/ForexNewsConsole.tsx`, `issues/*`.
 - `frontend/lib/{api.ts,realtime.tsx,company-session.tsx,notification-context.tsx,push.ts,linkify.tsx,theme.tsx}`, `lib/hooks/*`, `lib/native/*`.
 - `frontend/next.config.js`: rewrites (`/api`, `/media`, `/socket.io` only when `BACKEND_URL` is set; `/meet` unless `MEET_URL` is set empty — unset defaults to `http://127.0.0.1:3100`) and security headers. Keep `microphone=(self)`, or voice notes break. Keep `skipTrailingSlashRedirect: true` and both `/socket.io/` rewrites, or the polling handshake 404s and the UI sticks on "Reconnecting…".
 - `frontend/capacitor.config.ts` + `frontend/android/`; `desktop/src-tauri/`.

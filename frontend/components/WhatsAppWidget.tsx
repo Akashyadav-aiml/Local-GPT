@@ -12,6 +12,8 @@ import {
   Wifi,
 } from "lucide-react";
 import { getJSON, postJSON } from "@/lib/api";
+import type { Chat } from "@/lib/types";
+import { toast } from "sonner";
 import FilterBar, {
   DEFAULT_INBOX_FILTER,
   isDefaultFilter,
@@ -105,6 +107,27 @@ export default function WhatsAppWidget() {
   // Contact-info side drawer. Opens on chat-header click. Closes on
   // chat switch so the drawer never displays a stale identity.
   const [contactInfoOpen, setContactInfoOpen] = useState(false);
+  // A 1:1 chat opened from a group's member list may have no messages yet, so
+  // it isn't in `chats` (the list hides empty 1:1 chats, as WhatsApp does).
+  // Hold the row the open route returned until the list carries it.
+  const [openedChat, setOpenedChat] = useState<Chat | null>(null);
+  // "View" on a member opens their chat AND their Contact info. The
+  // chat-switch effect below closes the drawer on every switch, so the
+  // request to reopen it is handed through that effect.
+  const showInfoAfterSwitchRef = useRef(false);
+  const openMemberChat = useCallback(async (jid: string, showInfo: boolean) => {
+    try {
+      const { chat } = await postJSON<{ chat: Chat | null }>(
+        `/api/wa/company/chats/${encodeURIComponent(jid)}/open`,
+        {}
+      );
+      if (chat) setOpenedChat(chat);
+      showInfoAfterSwitchRef.current = showInfo;
+      setActiveChatId(jid);
+    } catch {
+      toast.error("Couldn't open that chat. Try again.");
+    }
+  }, []);
   // In-chat message search. `searchJumpRef` is filled by ChatPanel with its
   // own scroll-to-message function, so the panel can drive the thread without
   // this component holding any message state.
@@ -133,7 +156,8 @@ export default function WhatsAppWidget() {
     setSearchOpen(false);
   }, [activeChatId]);
   useEffect(() => {
-    setContactInfoOpen(false);
+    setContactInfoOpen(showInfoAfterSwitchRef.current);
+    showInfoAfterSwitchRef.current = false;
   }, [activeChatId]);
 
   // Android hardware back button (Capacitor shell only; no-op on web/PWA).
@@ -369,7 +393,9 @@ export default function WhatsAppWidget() {
     };
   }, [filter]);
 
-  const activeChat = chats.find((c) => c.id === activeChatId) || null;
+  const activeChat =
+    chats.find((c) => c.id === activeChatId) ||
+    (openedChat?.id === activeChatId ? openedChat : null);
 
   if (!user) return null;
 
@@ -632,6 +658,7 @@ export default function WhatsAppWidget() {
         fallbackAvatarUrl={activeChat?.avatarUrl || null}
         open={contactInfoOpen && !!activeChat}
         onClose={() => setContactInfoOpen(false)}
+        onOpenMemberChat={openMemberChat}
       />
     </div>
   );

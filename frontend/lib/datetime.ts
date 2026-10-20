@@ -65,3 +65,27 @@ export function formatDateSeparator(ts: unknown): string {
     })
     .toUpperCase();
 }
+
+/**
+ * Receipt time in "Message info". Day context + bubble-style time:
+ *
+ *   today        → "Today, 4:40 PM"
+ *   yesterday    → "Yesterday, 4:40 PM"
+ *   this year    → "18 Oct, 4:40 PM"
+ *   older        → "18 Oct 2025, 4:40 PM"
+ */
+export function formatReceiptTime(ts: unknown): string {
+  if (!isValidTs(ts)) return "";
+  const d = new Date(ts);
+  const time = formatMessageTime(ts);
+  const day = formatDateSeparator(ts);
+  if (day === "TODAY") return `Today, ${time}`;
+  if (day === "YESTERDAY") return `Yesterday, ${time}`;
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  const date = d.toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    ...(sameYear ? {} : { year: "numeric" }),
+  });
+  return `${date}, ${time}`;
+}

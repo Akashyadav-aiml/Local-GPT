@@ -37,6 +37,7 @@ import {
   Unlock,
   MessageSquare,
   Eye,
+  User,
 } from "lucide-react";
 
 import { getJSON, postJSON, putJSON, mediaUrl } from "@/lib/api";
@@ -139,6 +140,8 @@ type GroupParticipant = {
   profilePhotoUrl: string | null;
   isAdmin: boolean;
   isSuperAdmin: boolean;
+  /** The company number itself — labelled "You", as in WhatsApp. */
+  isSelf?: boolean;
 };
 
 type GroupInfo = {
@@ -161,6 +164,7 @@ export default function ContactInfoPanel({
   onClose,
   fallbackName = null,
   fallbackAvatarUrl = null,
+  onOpenMemberChat,
 }: {
   chatId: string | null;
   open: boolean;
@@ -168,6 +172,9 @@ export default function ContactInfoPanel({
   /** Name the chat list already resolved — used until (or instead of) /info. */
   fallbackName?: string | null;
   fallbackAvatarUrl?: string | null;
+  /** Group member tapped → open their 1:1 chat; `showInfo` also opens their
+   *  Contact info ("View" vs "Message", as in WhatsApp). */
+  onOpenMemberChat?: (jid: string, showInfo: boolean) => void;
 }) {
   const [info, setInfo] = useState<ContactInfo | null>(null);
   const [groupInfo, setGroupInfo] = useState<GroupInfo | null>(null);
@@ -181,6 +188,22 @@ export default function ContactInfoPanel({
   const [editingMemberJid, setEditingMemberJid] = useState<string | null>(null);
   const [memberNameDraft, setMemberNameDraft] = useState("");
   const [savingMember, setSavingMember] = useState(false);
+  // Group member whose Message / View menu is open (keyed by participant jid).
+  const [memberMenuJid, setMemberMenuJid] = useState<string | null>(null);
+
+  // Esc closes the member menu, not the drawer: the widget's window-level Esc
+  // closes the drawer unless something claimed the key first.
+  useEffect(() => {
+    if (!memberMenuJid) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMemberMenuJid(null);
+      }
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [memberMenuJid]);
 
   // Latest-chat ref so socket handlers ignore events for chats the user
   // already navigated away from.
@@ -193,6 +216,7 @@ export default function ContactInfoPanel({
     setInfoError(null);
     setMemberQuery("");
     setEditingMemberJid(null);
+    setMemberMenuJid(null);
     try {
       const i = await getJSON<ContactInfo>(
         `/api/wa/company/contacts/${encodeURIComponent(chatId)}/info`
@@ -579,10 +603,34 @@ export default function ContactInfoPanel({
                         const renameJid = p.jid;
                         const isEditing = editingMemberJid === renameJid;
                         const who = resolveMemberIdentity(p);
+                        // WhatsApp: tapping a member offers "Message" and
+                        // "View". Needs their phone JID (a hidden-number
+                        // member can't be messaged) and is off for "You".
+                        const memberJid = p.pnJid;
+                        const canOpen =
+                          !!onOpenMemberChat && !!memberJid && !p.isSelf && !isEditing;
+                        const openMenu = () => setMemberMenuJid(p.jid);
                         return (
                           <li
                             key={p.jid}
-                            className="group flex items-center gap-3 py-1.5 rounded-md hover:bg-wa-hover px-1"
+                            className={clsx(
+                              "group relative flex items-center gap-3 py-1.5 rounded-md hover:bg-wa-hover px-1",
+                              canOpen && "cursor-pointer"
+                            )}
+                            {...(canOpen && {
+                              role: "button",
+                              tabIndex: 0,
+                              "aria-haspopup": "menu" as const,
+                              "aria-expanded": memberMenuJid === p.jid,
+                              onClick: openMenu,
+                              onKeyDown: (e: React.KeyboardEvent) => {
+                                if (e.target !== e.currentTarget) return;
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  openMenu();
+                                }
+                              },
+                            })}
                           >
                             <Avatar
                               src={p.profilePhotoUrl}
@@ -669,7 +717,8 @@ export default function ContactInfoPanel({
                                 {isAdmin && renameJid && (
                                   <button
                                     type="button"
-                                    onClick={() => {
+                                    onClick={(e) => {
+                                      e.stopPropagation();
                                       setEditingMemberJid(renameJid);
                                       setMemberNameDraft(p.displayName || "");
                                     }}
@@ -680,6 +729,50 @@ export default function ContactInfoPanel({
                                     <Pencil size={14} />
                                   </button>
                                 )}
+                              </>
+                            )}
+                            {canOpen && memberJid && memberMenuJid === p.jid && (
+                              <>
+                                {/* Click-away layer; stopPropagation keeps the
+                                    click from reaching the row and reopening. */}
+                                <div
+                                  className="fixed inset-0 z-40 cursor-default"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setMemberMenuJid(null);
+                                  }}
+                                />
+                                <div
+                                  role="menu"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="absolute right-2 top-full -mt-1 z-50 min-w-[200px] max-w-[calc(100%-1rem)] overflow-hidden rounded-xl border border-border-subtle bg-bg-elevated py-1 shadow-lg animate-[wa-menu-in_120ms_ease-out]"
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    autoFocus
+                                    onClick={() => {
+                                      setMemberMenuJid(null);
+                                      onOpenMemberChat?.(memberJid, false);
+                                    }}
+                                    className="w-full flex items-center gap-3 px-3.5 py-2 text-left text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors"
+                                  >
+                                    <MessageSquare size={16} className="opacity-80 shrink-0" />
+                                    <span className="truncate">Message {who.primary}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                      setMemberMenuJid(null);
+                                      onOpenMemberChat?.(memberJid, true);
+                                    }}
+                                    className="w-full flex items-center gap-3 px-3.5 py-2 text-left text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors"
+                                  >
+                                    <User size={16} className="opacity-80 shrink-0" />
+                                    <span className="truncate">View {who.primary}</span>
+                                  </button>
+                                </div>
                               </>
                             )}
                           </li>
@@ -2015,9 +2108,13 @@ function fmtRelativeShort(ts: number): string {
  *
  * Priority (the backend has already applied saved-name -> push-name -> notify
  * when producing `displayName`):
+ *   0. the company number   -> "You", number on line 2 (as WhatsApp shows it)
  *   1. resolved name        -> name on line 1, formatted number on line 2
  *   2. no name, has number  -> formatted number on line 1, no second line
  *   3. neither              -> a neutral label + the last 4 of the participant id
+ *
+ * Since group metadata is read with Baileys 7's `phoneNumber` field, case 3 is
+ * left only for groups where WhatsApp itself hides members' numbers.
  *
  * Case 3 exists because of WhatsApp privacy LIDs. A `<digits>@lid` participant
  * is an ALIAS, not a phone number: `pn`, `name` and `notify` all come back null
@@ -2036,6 +2133,14 @@ export function resolveMemberIdentity(p: GroupParticipant): {
   const pretty = p.phoneNumber ? formatPhoneNumber(p.phoneNumber) : "";
   const localPart = (p.jid || "").split("@")[0];
 
+  if (p.isSelf) {
+    return {
+      primary: "You",
+      secondary: pretty || null,
+      initials: chatInitials(name || "You"),
+      hasIdentity: true,
+    };
+  }
   if (name) {
     return {
       primary: name,

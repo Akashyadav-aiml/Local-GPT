@@ -25,6 +25,11 @@ function sortChats(list: Chat[]): Chat[] {
 
 function applyDelta(cur: Chat[], delta: Chat): Chat[] {
   const idx = cur.findIndex((c) => c.id === delta.id);
+  // Same rule as the server's getAllChats: a 1:1 chat with no message yet is
+  // not listed. Opening a group member's chat creates such a row, and a delta
+  // for it (e.g. from marking it read) must not drop an empty chat into every
+  // agent's list. It appears once a message lands and lastTs is set.
+  if (idx < 0 && !delta.isGroup && !(delta.lastTs && delta.lastTs > 0)) return cur;
   const next = idx >= 0 ? cur.slice() : [delta, ...cur];
   if (idx >= 0) next[idx] = { ...next[idx], ...delta };
   return sortChats(next);

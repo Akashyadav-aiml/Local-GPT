@@ -51,7 +51,9 @@ import {
   getChatWaSenders,
   setContactMeta,
   setDeletedForMe,
+  ensureChat,
 } from "../../db.js";
+import { listReceipts } from "./receipts.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOAD_DIR = path.resolve(__dirname, "../../uploads");
@@ -409,6 +411,127 @@ router.get(
     }
     if (result.mimetype) res.setHeader("Content-Type", result.mimetype);
     res.sendFile(safePath);
+  })
+);
+
+// ---------------- GET /api/wa/company/messages/:chatId/:msgId/info ---------
+//
+// WhatsApp-style "Message info" for an OUTGOING message: who it was delivered
+// to and who read / played it, with times. Read-only; any signed-in user who
+// can open the chat may ask. Per-recipient rows come from message_receipts
+// (receipts.js); messages recorded before that table existed return an empty
+// `recipients` list and the client falls back to `status`.
+router.get(
+  "/messages/:chatId/:msgId/info",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess || !pool) return res.status(404).json({ error: "message not found" });
+    const { chatId, msgId } = req.params;
+    const { rows: msgRows } = await pool.query(
+      `SELECT from_me, ts, status FROM messages
+        WHERE session_id = $1 AND chat_id = $2 AND id = $3`,
+      [sess.id, chatId, msgId]
+    );
+    const msg = msgRows[0];
+    if (!msg) return res.status(404).json({ error: "message not found" });
+    if (!msg.from_me) return res.status(400).json({ error: "info_outgoing_only" });
+
+    const receipts = await listReceipts(sess.id, chatId, msgId);
+
+    // A participant can be stored under its privacy LID (mapping unknown when
+    // the receipt landed) and later under its phone JID. Resolve LIDs now and
+    // merge, so one person is listed once with their earliest times.
+    const lids = receipts.map((r) => r.userJid).filter((j) => j.endsWith("@lid"));
+    const lidPn = lids.length
+      ? await sessionManager.resolveLidsToPns(sess.id, lids).catch(() => new Map())
+      : new Map();
+    const earliest = (a, b) => (a == null ? b : b == null ? a : Math.min(a, b));
+    const byPerson = new Map();
+    for (const r of receipts) {
+      const isLid = r.userJid.endsWith("@lid");
+      const pn = isLid ? lidPn.get(r.userJid) || null : r.userJid;
+      const key = pn || r.userJid;
+      const prev = byPerson.get(key);
+      byPerson.set(key, {
+        jid: key,
+        pn,
+        lid: prev?.lid || (isLid ? r.userJid : null),
+        deliveredAt: earliest(prev?.deliveredAt, r.deliveredAt),
+        readAt: earliest(prev?.readAt, r.readAt),
+        playedAt: earliest(prev?.playedAt, r.playedAt),
+      });
+    }
+    const people = [...byPerson.values()];
+
+    // Names: the same priority as the group-members drawer (custom name →
+    // contact pushName → latest pushName in this chat → saved / verified /
+    // notify → names Baileys attached to group metadata). Phone only from a
+    // real PN JID — LID digits are not a phone number.
+    const lookup = [...new Set(people.flatMap((p) => [p.jid, p.lid].filter(Boolean)))];
+    let contactsByJid = new Map();
+    let pushNameByJid = new Map();
+    if (lookup.length) {
+      const ph = lookup.map((_, i) => `$${i + 2}`).join(",");
+      const { rows } = await pool.query(
+        `SELECT jid, custom_name, name, push_name, verified_name, notify, phone, avatar_url
+           FROM contacts WHERE session_id = $1 AND jid IN (${ph})`,
+        [sess.id, ...lookup]
+      );
+      contactsByJid = new Map(rows.map((r) => [r.jid, r]));
+      const ph2 = lookup.map((_, i) => `$${i + 3}`).join(",");
+      const { rows: pushRows } = await pool.query(
+        `SELECT DISTINCT ON (sender) sender AS jid, push_name
+           FROM messages
+          WHERE session_id = $1 AND chat_id = $2 AND sender IN (${ph2})
+            AND push_name IS NOT NULL AND push_name <> ''
+          ORDER BY sender, ts DESC`,
+        [sess.id, chatId, ...lookup]
+      );
+      pushNameByJid = new Map(pushRows.map((r) => [r.jid, r.push_name]));
+    }
+    const metaByJid = new Map();
+    if (chatId.endsWith("@g.us") && people.length) {
+      const meta = await getGroupMetadata(sess.id, chatId).catch(() => null);
+      for (const p of meta?.participants || []) {
+        if (p.jid) metaByJid.set(p.jid, p);
+        if (p.pn) metaByJid.set(p.pn, p);
+      }
+    }
+
+    const pick = (map, p) => map.get(p.jid) || (p.lid ? map.get(p.lid) : undefined);
+    const recipients = people
+      .map((p) => {
+        const c = pick(contactsByJid, p) || {};
+        const m = pick(metaByJid, p) || {};
+        return {
+          jid: p.jid,
+          name:
+            c.custom_name || c.push_name || pick(pushNameByJid, p) || c.name ||
+            c.verified_name || c.notify || m.name || m.notify || m.verifiedName || null,
+          phone: c.phone || (p.pn ? p.pn.split("@")[0] : null),
+          avatarUrl: c.avatar_url || null,
+          deliveredAt: p.deliveredAt,
+          readAt: p.readAt,
+          playedAt: p.playedAt,
+        };
+      })
+      // Most recent activity first, as WhatsApp lists them.
+      .sort(
+        (a, b) =>
+          (b.readAt ?? b.playedAt ?? b.deliveredAt ?? 0) -
+          (a.readAt ?? a.playedAt ?? a.deliveredAt ?? 0)
+      );
+
+    res.json({
+      id: msgId,
+      chatId,
+      isGroup: chatId.endsWith("@g.us"),
+      ts: Number(msg.ts),
+      status: msg.status,
+      recipients,
+    });
   })
 );
 
@@ -944,6 +1067,8 @@ router.get(
       pushNameByJid = new Map(rows.map((r) => [r.jid, r.push_name]));
     }
 
+    // The company number itself is a member too; WhatsApp labels it "You".
+    const selfDigits = String(sess.phoneNumber || "").split(/[:@]/)[0] || null;
     const participants = meta.participants.map((p) => {
       const pnJid = pnJidOf(p);
       const c =
@@ -987,6 +1112,7 @@ router.get(
           p.jid && p.jid.endsWith("@s.whatsapp.net") ? p.jid : pnJid || null,
         isAdmin: !!p.isAdmin,
         isSuperAdmin: !!p.isSuperAdmin,
+        isSelf: !!selfDigits && phoneLocal === selfDigits,
       };
     });
 
@@ -1035,7 +1161,8 @@ router.get(
           scheduleAvatarFetch({
             sock: live.sock,
             sessionId: sess.id,
-            jid: p.jid,
+            // A privacy LID has no picture to look up; the phone JID does.
+            jid: p.pnJid || p.jid,
             chatJid: groupId,
             io: req.app.get("io"),
           });
@@ -1313,6 +1440,40 @@ router.post(
       );
 
     res.json({ ok: true, candidates });
+  })
+);
+
+// Open a 1:1 chat with a phone number that may have no chat yet — "Message" /
+// "View" on a group member. Creates the bare chat row (no message, no
+// WhatsApp traffic) so the thread and Contact info can load, and returns the
+// resolved chat. Like WhatsApp, the chat only appears in the list once a
+// message exists (getAllChats skips 1:1 rows with last_ts 0).
+router.post(
+  "/chats/:chatId/open",
+  requireAuth(),
+  requireCsrf(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess) return sendError(res, 503, "company WhatsApp not paired");
+    const chatId = req.params.chatId;
+    if (!/^\d{6,15}@s\.whatsapp\.net$/.test(chatId)) {
+      return sendError(res, 400, "a phone-number chat id is required");
+    }
+    await ensureChat(sess.id, chatId, null);
+    // A member's photo is usually already cached on their contact row (Group
+    // Info fetches it); the chat row starts without one, and the 24 h avatar
+    // window would keep the header on initials. Carry it across.
+    await pool.query(
+      `UPDATE chats c
+          SET avatar_url = ct.avatar_url, avatar_hash = ct.avatar_hash,
+              avatar_updated_at = ct.avatar_updated_at, avatar_checked_at = ct.avatar_checked_at
+         FROM contacts ct
+        WHERE c.session_id = $1 AND c.id = $2 AND c.avatar_url IS NULL
+          AND ct.session_id = c.session_id AND ct.jid = c.id AND ct.avatar_url IS NOT NULL`,
+      [sess.id, chatId]
+    );
+    res.json({ chat: await getChatById(sess.id, chatId) });
   })
 );
 

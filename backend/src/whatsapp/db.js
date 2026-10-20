@@ -134,20 +134,27 @@ function normalizeGroupMeta(raw) {
   const participants = Array.isArray(raw.participants)
     ? raw.participants
         .filter((p) => p && p.id)
-        .map((p) => ({
-          jid: stripDevice(p.id),
-          // Baileys hands us the phone-number JID (p.jid) and self-reported
-          // names alongside the possibly-@lid p.id. Preserve them so Group Info
-          // can resolve a display name + real phone without relying on the
-          // volatile in-memory lidToPn cache. Additive — existing readers that
-          // only use jid/isAdmin/isSuperAdmin are unaffected.
-          pn: p.jid ? stripDevice(p.jid) : null,
-          name: p.name || null,
-          notify: p.notify || null,
-          verifiedName: p.verifiedName || null,
-          isAdmin: p.admin === "admin" || p.admin === "superadmin",
-          isSuperAdmin: p.admin === "superadmin",
-        }))
+        .map((p) => {
+          // The member's phone-number JID. Baileys 7 reports it as
+          // `phoneNumber` when the group addresses members by privacy LID
+          // (`p.id` = `<lid>@lid`), and as `p.id` itself in phone-addressed
+          // groups. This used to read `p.jid`, a field Baileys 7 never sets,
+          // so every LID member was stored without a phone: Group Info showed
+          // "WhatsApp user ####" with no number, saved name or photo. `p.jid`
+          // stays as the last fallback for older payloads.
+          const pn = [p.phoneNumber, p.id, p.jid].find(
+            (j) => typeof j === "string" && j.endsWith("@s.whatsapp.net")
+          );
+          return {
+            jid: stripDevice(p.id),
+            pn: pn ? stripDevice(pn) : null,
+            name: p.name || null,
+            notify: p.notify || null,
+            verifiedName: p.verifiedName || null,
+            isAdmin: p.admin === "admin" || p.admin === "superadmin",
+            isSuperAdmin: p.admin === "superadmin",
+          };
+        })
     : [];
   return {
     groupId: raw.id || null,

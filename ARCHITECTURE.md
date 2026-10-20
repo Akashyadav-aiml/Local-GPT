@@ -336,13 +336,15 @@ This closes Baileys' ~14-day media-URL TTL: an employee can be offline for weeks
 - **Serving:** `/media/*` is **auth-gated** static (requireAuth + `..` traversal guard + 30-day immutable cache). It works in `<img src>` only because `next.config.js` forwards cookies on the `/media/:path*` rewrite — hot-linking from outside 401s.
 
 ### 6.5 Avatars (`avatars.js`)
-Avatar fetches (`sock.profilePictureUrl(jid, "image")`) are scheduled on `chats.upsert` / `contacts.upsert` / `groups.upsert` / live inbound.
-- **Refresh window:** 24 h (`AVATAR_REFRESH_MS`).
-- **Failed or no-picture outcomes stamp `avatar_checked_at`.** `avatar_updated_at` advances only when the bytes change, and the staleness gate reads `checkedAt ?? updatedAt`. Privacy-restricted profiles are therefore not reprobed.
+Avatar fetches are scheduled on `chats.upsert` / `contacts.upsert` / `contacts.update` / `groups.upsert` / `groups.update` / live inbound.
+- **Query:** groups use `sock.profilePictureUrl(jid, "image", 15 s)`. Users go through `queryUserPictureUrl`, a hand-built `w:profile:picture` IQ. Baileys 7.0.0-rc13 sends the contact's privacy token (`tctoken`) **next to** `<picture>`; WhatsApp never answers that, so every contact photo timed out at 60 s and was stored as "no picture". The helper nests the token inside `<picture>` with its `t` attribute, as rc14 does (WhiskeySockets/Baileys PR #2607). It reads the LID and token from the local key store only (no USync). **Delete it and use `sock.profilePictureUrl` after upgrading Baileys to rc14+.** The 15 s `PICTURE_QUERY_TIMEOUT_MS` keeps a silent server from holding one of the 3 gate slots for a minute.
+- **Picture changes are pushed, not polled:** WhatsApp's `picture` notification reaches `_onContacts` as `contacts.update` with `imgUrl: "changed" | "removed"`, usually keyed by the person's `@lid`. `_onContacts` maps the LID to the phone JID (`lidToPn`, then the Signal store's `getPNForLID`, local only) and fetches with `force`, bypassing the 24 h window. This covers group icons too (the push carries the group JID).
+- **Refresh window:** 24 h (`AVATAR_REFRESH_MS`) for everything that isn't a change push.
+- **Outcomes:** a new image writes the file and advances `avatar_updated_at` / `avatar_hash` (identical bytes only bump `avatar_checked_at`). `item-not-found` (404 — removed or never set) clears `avatar_url` / `avatar_hash`, deletes the file and emits `avatar:updated` with a null URL, as WhatsApp does. `not-authorized` (401 — the contact's privacy hides it from this number), timeouts and failed downloads only stamp `avatar_checked_at` and keep any known photo. The staleness gate reads `checkedAt ?? updatedAt`.
 - **Concurrency:** a per-session 3-parallel gate plus an in-flight dedup Map.
-- **Storage:** files land under `$MEDIA_DIR/avatars/{groups,users}/<safeJid>.jpg`. The non-group subdir is `users`, not `contacts`. The relative URL persists to `chats.avatar_url` / `contacts.avatar_url`.
+- **Storage:** files land under `$MEDIA_DIR/avatars/{groups,users}/<safeJid>.jpg`. The non-group subdir is `users`, not `contacts`. The relative URL persists to `chats.avatar_url` / `contacts.avatar_url` with a `?v=<ms>` cache-buster.
 - **Bulk re-fetch:** `backfillSessionAvatars`, wired into the maintenance routes.
-- **Events:** a successful refresh emits `avatar:updated` (plus the legacy duplicate `contact_avatar_updated`, same payload) to `wa:<sessionId>`.
+- **Events:** a change or removal emits `avatar:updated` (plus the legacy duplicate `contact_avatar_updated`, same payload) to `wa:<sessionId>`; `useChats` and `ContactInfoPanel` patch the row in place.
 
 ### 6.6 Reactions, edits, mention resolution (`sessionManager.js` + `db.js`)
 - **Reactions** (`applyReaction` in `db.js`): one row per `(message, sender)`. Re-reacting overwrites; an empty emoji retracts.
@@ -517,7 +519,7 @@ PostgreSQL is the **source of truth**. There is **no migration tool** — every 
 - `chats` — PK `(session_id, chat_id)`. Support-CRM columns: `claimed_by_user_id`, `claimed_at`, `status`, `resolved_at`, `resolved_by_user_id`; plus `avatar_url`, `custom_name`. Per-chat mute is **not** here (see `chat_user_prefs`).
 - `messages` — **PK `(session_id, chat_id, id)`** (the idempotency guarantee). Columns include `from_me`, `sender`, `type`, `text`, `media_url`, `timestamp`, `reactions`, edit fields, `replied_by_user_id`.
 - `contacts` — PK `(session_id, jid)`. JID → name resolution (`name`, `custom_name`, `push_name`, `verified_name`, `notify`, `phone`, `avatar_url`, `tags`, `pinned`, `important`, `muted_until`); holds `@lid` mappings for in-group display.
-- `group_metadata` — PK `(session_id, group_id)`. `participants` JSONB (each with `jid`, `pn`, `name`, `isAdmin`) — the source for LID→PN resolution and mention names.
+- `group_metadata` — PK `(session_id, group_id)`. `participants` JSONB (each with `jid`, `pn`, `name`, `isAdmin`) — the source for LID→PN resolution and mention names. `pn` comes from Baileys 7's `participant.phoneNumber` (LID-addressed groups) or `participant.id` (phone-addressed); `normalizeGroupMeta` used to read a non-existent `participant.jid`, so every row had `pn: null` and Group Info showed "WhatsApp user ####". `_hydrateGroups` now stores every participating group's metadata on connect, and `_indexGroupMetaParticipants` accepts both the stored and the raw Baileys shape. Group Info flags the company number with `isSelf` ("You") and fetches member photos by the phone JID.
 - `wa_sync_logs` — every history-sync run (`trigger`, `started_at`, `chats_added`, `messages_added`, `contacts_added`, `status`).
 - `wa_connection_events` — connection audit trail (powers `/admin/whatsapp-status`).
 - Table creation: `contacts` is created by `initSchema` in `backend/db.js`. `backend/src/whatsapp/db.js` creates only `whatsapp_sessions`, `group_metadata` and `wa_sync_logs`; for contacts it holds only custom-name/phone query helpers.
@@ -696,6 +698,7 @@ Branded route loading is centralized in `RouteLoader` (anti-flicker delay) via p
   - `WhatsAppWidget`: inline full-page two-pane (`ChatList` + `ChatPanel`). There is no floating window or FAB; the old `WhatsAppFab.tsx` / `WhatsAppWindow.tsx` are deleted, so don't reintroduce them.
   - `ChatList`, `ChatPanel`, `ChatHeaderMenu` (admin-only chat rename).
   - `ContactInfoPanel`, including a tabbed **Media / Docs / Links** panel (`MediaLinksDocs`). It is fed by `GET /api/wa/company/contacts/:chatId/info` (`recentMedia`, `recentDocs`, `recentLinks`, `mediaCount`, `docCount`).
+    - **Group members:** tapping a member opens a WhatsApp-style **Message / View** menu (not for "You", nor for members whose number WhatsApp hides). Both call the widget's `openMemberChat`, which hits `POST /api/wa/company/chats/:chatId/open`: a bare `ensureChat` (no WhatsApp traffic) that also copies a cached contact photo onto the new chat row. The widget keeps the returned row as `openedChat`, because 1:1 chats with no message are not listed (`getAllChats`, and `applyDelta` in `useChats` applies the same rule to `chat:update`, so an opened-but-empty chat never appears in other agents' lists). "View" also reopens Contact info for that person via `showInfoAfterSwitchRef`. The chat joins the list with its first message.
   - `MessageSearchPanel` (in-chat search) and `MediaViewer` (lightbox).
   - `EmojiPicker`: custom, with data from `@emoji-mart/data`. `@emoji-mart/react`'s `<Picker>` is still a dependency but no longer rendered.
   - `mentions/{MentionDropdown, MentionInputOverlay, MentionRenderer}`, `inbox/{FilterBar, BulkActionBar}`, `QRLogin`.
@@ -752,14 +755,25 @@ Turns URL substrings inside already-rendered plain message text into safe extern
 #### Message action menu (`wa-menu-in` keyframe)
 WhatsApp-Web-style per-message actions (commit `007c75e`):
 - **Trigger:** a single `⌄` (`ChevronDown`) pinned to each bubble's top-right corner. It is hidden by default and revealed by **hover** on desktop (`group-hover/bubble:opacity-100`) or by **bubble-tap** on touch. Touch is detected via `isTouch` = `matchMedia("(hover: none)")`, and tapping a bubble toggles `touchActionsOpen`.
-- **Dropdown items:** React / Reply / Edit (own text messages only, §6.6) / Forward / Delete.
+- **Dropdown items:** React / Reply / Edit (own text messages only, §6.6) / Forward / Message info (own sent messages only, below) / Delete.
   - React swaps in a 6-emoji quick-picker (`👍 ❤️ 😂 😮 😢 🙏`).
   - Delete opens `DeleteMessageDialog` (for me / for everyone), then calls `onDelete(scope)`.
 - **Popovers:** both render through `AnchoredPopover`, which portals to `<body>` with viewport-clamped fixed positioning and its own `fixed inset-0` dismiss overlay. The scrolling list therefore can never clip them.
 - **Animation:** entrance via `animate-[wa-menu-in_120ms_ease-out]` (keyframe in `globals.css`).
 - **State:** `menuOpen`, `reactOpen`, `touchActionsOpen`, `deleteOpen`, `menuTriggerRef`.
 
-**Invariant:** the menu only changes the *access pattern*. It calls the existing `onReact` / `onReply` / `onEdit` / `onForward` / `onDelete` handlers. Don't reintroduce inline action handlers on the bubble.
+**Invariant:** the menu only changes the *access pattern*. It calls the existing `onReact` / `onReply` / `onEdit` / `onForward` / `onInfo` / `onDelete` handlers. Don't reintroduce inline action handlers on the bubble.
+
+#### Message info (Read by / Delivered to)
+WhatsApp-style per-recipient receipts for an **outgoing** message, opened from the action menu's **Message info** item.
+- **Storage:** `message_receipts` (`backend/src/whatsapp/receipts.js`, `initReceiptsSchema` in Phase 2 right after `initCollabSchema`): one row per `(session_id, chat_id, message_id, user_jid)` with `delivered_at` / `read_at` / `played_at` (epoch ms). Repeats and out-of-order receipts converge on the **earliest** time per column. The FK to `messages(session_id, chat_id, id)` is `ON DELETE CASCADE ON UPDATE CASCADE`, so purges and chat-id remaps carry the receipts with them. `messages.status` is unchanged and still drives the bubble tick.
+- **Capture** (`sessionManager.js`, fire-and-forget, `recordReceipt` never throws):
+  - Groups: `_onReceiptUpdate` stores `message-receipt.update`'s `receipt.userJid` (device suffix stripped, LID→PN when `lidToPn` already knows it). Receipts from our own devices (`sock.user.id` / `sock.user.lid`) are skipped. Baileys reports a group *played* receipt as `readTimestamp`, so groups have no played time.
+  - 1:1 chats: the status branch of `_onMessagesUpdate` stores status 3/4/5 with `messageTimestamp` (the receipt's time) under the chat JID. Status 2 (server ack) is not a receipt.
+  - `INSERT … SELECT … FROM messages WHERE from_me`, so read-self receipts on inbound rows and receipts for unknown ids write nothing.
+- **Read:** `GET /api/wa/company/messages/:chatId/:msgId/info` (any signed-in user; 404 unknown, 400 `info_outgoing_only` for inbound). It resolves leftover LIDs via `resolveLidsToPns` and merges a person's LID and PN rows, then names each recipient with the same priority as `GET /groups/:groupId/info`.
+- **UI:** `components/MessageInfoDialog.tsx`, portaled to `<body>`. 1:1 shows Read / Delivered (+ Played for voice notes); groups show "Read by" and "Delivered to" lists. It re-fetches when the live tick advances and every 10 s while open (a later member's read doesn't change `messages.status`), with no new socket event. Receipts are recorded from the moment this shipped; older messages show "Time not recorded" based on the stored status.
+- **Known gap:** a group bubble still turns blue on the *first* member's read (`_onReceiptUpdate` infers status 4 from any read receipt), unlike WhatsApp, which waits for every member. Message info shows who actually read it.
 
 #### Composer paste-to-attach + album grid
 Pasting (commits `5a00633`, `7b851ac`, `d7465b7`) stages **every** file the clipboard carries: `onComposerPaste` loops all items, and `pastedAttachments` is a list.
@@ -978,6 +992,7 @@ Other boot/ops keys:
 - `boot_purge_unsupported_failed`, `boot_name_repair_failed`, `boot_group_lid_backfill_done` / `_failed`
 - `outbox_drain_tick_failed`, `media_sweep_tick_failed`
 - `auto_backfill_started` / `_failed`
+- `boot_receipts_schema_ready`; `wa_receipt_record_failed` (WARN — one receipt row failed to write; the WhatsApp event loop is unaffected)
 - `dlq_replay_done`
 
 Feature-specific keys:

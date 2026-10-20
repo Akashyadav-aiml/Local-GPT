@@ -108,6 +108,7 @@ import {
 } from "./avatars.js";
 import { logger as appLogger } from "../util/logger.js";
 import { maybeEmitNotification } from "../notifications/service.js";
+import { recordReceipt, bareJid } from "./receipts.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Auth state lives under <AUTH_DIR>/<sessionId>/ — one directory per
@@ -1099,11 +1100,16 @@ class WhatsAppSession {
     const ps = Array.isArray(meta?.participants) ? meta.participants : [];
     let n = 0;
     for (const p of ps) {
-      const lid = typeof p?.jid === "string" && p.jid.endsWith("@lid") ? p.jid : null;
-      const pn = typeof p?.pn === "string" && p.pn.endsWith("@s.whatsapp.net") ? p.pn : null;
+      // Two shapes reach here: stored rows ({ jid, pn }) and raw Baileys 7
+      // metadata ({ id, phoneNumber }). Reading only the stored names meant
+      // live group metadata never taught the cache a single LID→PN mapping.
+      const lid = [p?.jid, p?.id].find((j) => typeof j === "string" && j.endsWith("@lid"));
+      const pn = [p?.pn, p?.phoneNumber].find(
+        (j) => typeof j === "string" && j.endsWith("@s.whatsapp.net")
+      );
       if (!lid || !pn) continue;
-      this._cacheLid(lid, pn);
-      this._cacheGroupParticipantPn(chatId, lid, pn);
+      this._cacheLid(bareJid(lid), bareJid(pn));
+      this._cacheGroupParticipantPn(chatId, bareJid(lid), bareJid(pn));
       n++;
     }
     return n;
@@ -1930,7 +1936,33 @@ class WhatsAppSession {
     if (n) this.log.debug({ saved: n }, "wa_contacts_synced");
     for (const c of contacts) {
       if (!c?.id) continue;
-      scheduleAvatarFetch({ sock: this.sock, sessionId: this.id, jid: c.id, chatJid: c.id, io: this.io });
+      // `imgUrl: "changed" | "removed"` is WhatsApp's push when a contact or
+      // group changes its picture (Baileys lowers the `picture` notification
+      // to contacts.update). Bypass the 24h cache so the new photo, or its
+      // removal, shows at once. The push usually names a person by LID, which
+      // the fetcher can't use: map it to the phone JID from the local store.
+      const pictureChanged = c.imgUrl === "changed" || c.imgUrl === "removed";
+      let jid = c.id;
+      if (pictureChanged && isLidJid(jid)) {
+        const lid = bareJid(jid);
+        jid =
+          this.lidToPn.get(lid) ||
+          (await this.sock?.signalRepository?.lidMapping
+            ?.getPNForLID(lid)
+            .catch(() => null)) ||
+          jid;
+      }
+      if (pictureChanged) {
+        this.log.info({ jid, imgUrl: c.imgUrl }, "wa_picture_changed");
+      }
+      scheduleAvatarFetch({
+        sock: this.sock,
+        sessionId: this.id,
+        jid,
+        chatJid: jid,
+        io: this.io,
+        force: pictureChanged,
+      });
     }
     this._scheduleChatListBroadcast();
   }
@@ -2305,6 +2337,20 @@ class WhatsAppSession {
         next = map[u.update.status];
       }
       if (typeof next !== "number") continue;
+      // 1:1 receipt for an outgoing message: the chat IS the recipient and
+      // Baileys puts the receipt's own time in messageTimestamp. Groups get
+      // per-participant rows from message-receipt.update instead.
+      // Fire-and-forget; recordReceipt never throws.
+      if (next >= 3 && !chatId.endsWith("@g.us") && !isStatusJid(chatId)) {
+        const at = Number(u.update?.messageTimestamp) * 1000 || Date.now();
+        recordReceipt(
+          this.id,
+          chatId,
+          id,
+          chatId,
+          next === 3 ? { deliveredAt: at } : next === 4 ? { readAt: at } : { playedAt: at }
+        );
+      }
       const changed = await updateMessageStatus(this.id, chatId, id, next);
       if (changed) {
         this.emit("message-update", { id, chatId, status: next });
@@ -2316,11 +2362,29 @@ class WhatsAppSession {
 
   async _onReceiptUpdate(updates) {
     const touchedChats = new Set();
+    // Our own devices also send receipts (read-self); they are not recipients.
+    const selfJids = new Set(
+      [bareJid(this.sock?.user?.id), bareJid(this.sock?.user?.lid)].filter(Boolean)
+    );
     for (const u of updates) {
       const id = u.key?.id;
       const chatId = await this._resolveChatIdForUpdate(u.key);
       if (!chatId || !id) continue;
       const r = u.receipt || {};
+      // Per-participant group receipt → "Message info" (Read by / Delivered
+      // to). Stored under the PN when the LID mapping is already known; the
+      // info route resolves any remaining LIDs. Fire-and-forget.
+      const userJid = bareJid(r.userJid);
+      if (chatId.endsWith("@g.us") && userJid && !selfJids.has(userJid)) {
+        const recipient = userJid.endsWith("@lid")
+          ? this.lidToPn.get(userJid) || userJid
+          : userJid;
+        recordReceipt(this.id, chatId, id, recipient, {
+          deliveredAt: r.receiptTimestamp ? Number(r.receiptTimestamp) * 1000 : null,
+          readAt: r.readTimestamp ? Number(r.readTimestamp) * 1000 : null,
+          playedAt: r.playedTimestamp ? Number(r.playedTimestamp) * 1000 : null,
+        });
+      }
       const rType = r.type || r.readType;
       let inferred;
       if (r.playedTimestamp) inferred = 5;
@@ -3205,6 +3269,11 @@ class WhatsAppSession {
       if (!g.id) continue;
       await setGroupChat(this.id, g.id, g.subject);
       this.groupCache.set(g.id, g);
+      // The fetch already carries every member's LID + phone. Store it and
+      // warm the LID→PN cache now, so Group Info and sender names don't wait
+      // for the drawer's 6 h refresh or a `groups.update`.
+      await upsertGroupMetadata(this.id, g).catch(() => {});
+      this._indexGroupMetaParticipants(g.id, g);
       n++;
     }
     this._scheduleChatListBroadcast();

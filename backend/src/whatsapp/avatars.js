@@ -1,22 +1,23 @@
 // Profile-picture fetcher + cache.
 //
 // Lifecycle:
-//   sessionManager event (chats.upsert, contacts.upsert, groups.upsert,
+//   sessionManager event (chats.upsert, contacts.upsert/update, groups.*,
 //     incoming live message)
-//     → scheduleAvatarFetch({ sock, sessionId, jid })
-//       → isStale check (24h refresh window, falls through on first hit)
+//     → scheduleAvatarFetch({ sock, sessionId, jid, force })
+//       → isStale check (24h refresh window; `force` — a WhatsApp
+//         picture-change push — skips it)
 //         → per-session concurrency gate (3 parallel max)
-//           → sock.profilePictureUrl(jid, "image") (Baileys)
-//             → fetch(url) → write to $MEDIA_DIR/avatars/{groups|contacts}/<safeJid>.jpg
+//           → groups: sock.profilePictureUrl(jid, "image")
+//             users:  queryUserPictureUrl (Baileys rc13 workaround, below)
+//             → fetch(url) → write to $MEDIA_DIR/avatars/{groups|users}/<safeJid>.jpg
 //               → persist relative URL to chats.avatar_url and/or
 //                 contacts.avatar_url, stamp avatar_updated_at
 //
 // Privacy / failures:
-//   * Baileys throws on privacy-restricted profiles + on unknown contacts.
-//     The catch path stamps avatar_updated_at to "now" anyway so the same
-//     JID isn't probed again for 24h — every WhatsApp profile-picture
-//     fetch is a network round-trip we want to amortize.
-//   * Fetch returning 0-byte body or non-200 → treated as "no avatar".
+//   * 404 item-not-found = the JID has no picture → clear it (removeAvatar).
+//   * 401 not-authorized (privacy), timeouts, empty downloads → stamp
+//     avatar_checked_at only and keep any known photo, so the JID isn't
+//     probed again for 24h — every lookup is a WhatsApp round-trip.
 //
 // Concurrency:
 //   * In-flight Map dedups concurrent scheduleAvatarFetch calls for the
@@ -30,6 +31,8 @@ import fsp from "fs/promises";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 
+import { getBinaryNodeChild } from "@whiskeysockets/baileys";
+
 import { logger } from "../util/logger.js";
 import { pool } from "../../db.js";
 import { MEDIA_DIR } from "./media.js";
@@ -39,6 +42,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AVATAR_REFRESH_MS =
   Number(process.env.AVATAR_REFRESH_MS) || 24 * 60 * 60 * 1000;
 const SESSION_CONCURRENCY = 3;
+// One picture lookup. Baileys' 60 s default would let a server that never
+// answers hold one of the session's 3 gate slots for a full minute.
+const PICTURE_QUERY_TIMEOUT_MS = 15_000;
+// tctoken validity, as in Baileys' tc-token-utils (not exported): 7-day
+// buckets, a token stays usable for the current bucket plus the 3 before it.
+const TC_TOKEN_BUCKET_S = 7 * 24 * 60 * 60;
+const TC_TOKEN_BUCKETS = 4;
 
 const SKIP_DB = process.env.SKIP_DB === "1" || !process.env.DATABASE_URL;
 
@@ -130,6 +140,50 @@ function pathForJid(jid) {
   // the cookie so the requireAuth gate on /media accepts it.
   const relUrl = `/media/avatars/${sub}/${fname}`;
   return { absDir, absPath, relUrl };
+}
+
+/**
+ * Profile-picture URL for a USER JID, or undefined when WhatsApp returns none.
+ *
+ * Built by hand because Baileys 7.0.0-rc13's `profilePictureUrl` puts the
+ * contact's privacy token (tctoken) next to `<picture>` instead of inside it.
+ * WhatsApp never answers that query, so every contact photo timed out after
+ * 60 s and was stored as "no picture" (groups have no token and were fine).
+ * Baileys rc14 nests it (WhiskeySockets/Baileys PR #2607); this sends the same
+ * stanza. Remove it and call `sock.profilePictureUrl` once Baileys is >= rc14.
+ *
+ * The token is stored under the contact's LID. The LID comes from the local
+ * key store only — no USync round-trip just to fetch a picture. No token (or
+ * our own number) sends the plain query, which still works for public photos.
+ */
+async function queryUserPictureUrl(sock, jid) {
+  const picture = { tag: "picture", attrs: { type: "image", query: "url" } };
+  const keys = sock.authState?.keys;
+  const self = normalizeUserJid(sock.user?.id);
+  if (keys && jid !== self) {
+    const pnUser = jid.split("@")[0];
+    const lidUser = (await keys.get("lid-mapping", [pnUser]))?.[pnUser];
+    if (typeof lidUser === "string" && lidUser) {
+      const tokenJid = `${lidUser}@lid`;
+      const entry = (await keys.get("tctoken", [tokenJid]))?.[tokenJid];
+      const t = Number(entry?.timestamp);
+      const cutoff =
+        (Math.floor(Date.now() / 1000 / TC_TOKEN_BUCKET_S) - (TC_TOKEN_BUCKETS - 1)) *
+        TC_TOKEN_BUCKET_S;
+      if (entry?.token?.length && t >= cutoff) {
+        picture.content = [{ tag: "tctoken", attrs: { t: String(t) }, content: entry.token }];
+      }
+    }
+  }
+  const result = await sock.query(
+    {
+      tag: "iq",
+      attrs: { target: jid, to: "s.whatsapp.net", type: "get", xmlns: "w:profile:picture" },
+      content: [picture],
+    },
+    PICTURE_QUERY_TIMEOUT_MS
+  );
+  return getBinaryNodeChild(result, "picture")?.attrs?.url;
 }
 
 /**
@@ -278,6 +332,36 @@ async function markNoAvatar(sessionId, jid) {
   await persistUnchangedCheck(sessionId, jid);
 }
 
+/**
+ * WhatsApp says the JID has NO picture (`item-not-found`, 404): the person
+ * or group removed it. Clear it like WhatsApp does — unlike markNoAvatar,
+ * which keeps a known photo through privacy denials and timeouts.
+ */
+async function removeAvatar(sessionId, jid, existing, io) {
+  if (SKIP_DB) return;
+  const now = Date.now();
+  await pool.query(
+    `UPDATE chats
+        SET avatar_url = NULL, avatar_hash = NULL,
+            avatar_updated_at = $3, avatar_checked_at = $3
+      WHERE session_id = $1 AND id = $2`,
+    [sessionId, jid, now]
+  );
+  if (!jid.endsWith("@g.us")) {
+    await pool.query(
+      `UPDATE contacts
+          SET avatar_url = NULL, avatar_hash = NULL,
+              avatar_updated_at = $3, avatar_checked_at = $3
+        WHERE session_id = $1 AND jid = $2`,
+      [sessionId, jid, now]
+    );
+  }
+  if (!existing.url) return;
+  await fsp.unlink(pathForJid(jid).absPath).catch(() => {});
+  logger.info({ sessionId, jid }, "[AVATAR_UPDATED] avatar_removed");
+  emitAvatarUpdated(io, sessionId, jid, null);
+}
+
 async function downloadToBuffer(url) {
   try {
     const res = await fetch(url, { method: "GET" });
@@ -354,14 +438,25 @@ export function scheduleAvatarFetch({
 
         let url = null;
         try {
-          url = await sock.profilePictureUrl(jid, "image");
+          // Groups carry no privacy token, so Baileys' own query is correct
+          // for them; users go through the corrected stanza (see above).
+          url = isGroup
+            ? await sock.profilePictureUrl(jid, "image", PICTURE_QUERY_TIMEOUT_MS)
+            : await queryUserPictureUrl(sock, jid);
         } catch (e) {
-          // 401 (privacy), 404 (no picture), or "item-not-found".
+          // 404 item-not-found = no picture (removed / never set); 401 =
+          // privacy hides it from this number.
           logger.debug(
             { err: e?.message, sessionId, jid, isGroup },
             "[PROFILE_FETCH_FAILED] avatar_no_picture"
           );
-          await markNoAvatar(sessionId, jid).catch(() => {});
+          if (e?.data === 404 || e?.message === "item-not-found") {
+            await removeAvatar(sessionId, jid, existing, io).catch((err) =>
+              logger.warn({ err: err?.message, sessionId, jid }, "avatar_remove_failed")
+            );
+          } else {
+            await markNoAvatar(sessionId, jid).catch(() => {});
+          }
           return;
         }
         if (!url) {
