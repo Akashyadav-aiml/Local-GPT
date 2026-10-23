@@ -1,6 +1,6 @@
 [package]
 name = "fourxbo-desktop"
-version = "1.0.0"
+version = "1.0.1"
 description = "4XBO Support — Windows desktop client (thin wrapper around the live web app)"
 authors = ["4XBO"]
 edition = "2021"
