@@ -119,6 +119,22 @@ export async function removeOutboxMedia(p) {
   }
 }
 
+// Session id -> cutoff (ms). A session's entries queued at or before its
+// cutoff belong to a WhatsApp account that is no longer paired: a DIFFERENT
+// number took over the session. They must never be sent from the new number.
+// Checked by drainOutbox too, so a drain that read the file before
+// discardSessionOutbox rewrote it still archives them instead of sending.
+const _discardBefore = new Map();
+
+function queuedBeforeAccountChange(entry) {
+  const cutoff = _discardBefore.get(entry.sessionId);
+  return cutoff != null && (Number(entry.enqueuedAt) || Number(entry.firstSeenAt) || 0) <= cutoff;
+}
+
+function archivedLine(entry, reason, now) {
+  return JSON.stringify({ ...entry, archivedAt: now, archivedReason: reason });
+}
+
 // ---- queue index ----
 
 /**
@@ -211,6 +227,12 @@ export async function drainOutbox(manager) {
     }
     if (typeof entry.attemptCount !== "number") entry.attemptCount = 0;
     if (typeof entry.firstSeenAt !== "number") entry.firstSeenAt = now;
+    if (queuedBeforeAccountChange(entry)) {
+      deadLines.push(archivedLine(entry, "account_changed", now));
+      await removeOutboxMedia(entry.mediaPath);
+      dead++;
+      continue;
+    }
 
     const sess = manager.get(entry.sessionId);
     // Not connected → wait. Do NOT bump the attempt count: a multi-hour
@@ -284,4 +306,52 @@ export async function drainOutbox(manager) {
     logger.info({ sent, retried, dead, remaining: keep.length }, "outbox_drain_cycle");
   }
   return { sent, retried, dead, remaining: keep.length };
+}
+
+/**
+ * Archive every queued send of `sessionId` to outbox.dead.jsonl (reason
+ * "account_changed") and drop its media buffers. Called when a different
+ * phone number pairs onto the session, before the new account's first drain.
+ * Never throws; returns how many entries were archived.
+ */
+export async function discardSessionOutbox(sessionId) {
+  const now = Date.now();
+  _discardBefore.set(sessionId, now);
+  try {
+    let text;
+    try {
+      text = await fsp.readFile(OUTBOX_FILE, "utf8");
+    } catch (e) {
+      if (e.code === "ENOENT") return 0;
+      throw e;
+    }
+    const keep = [];
+    const dropped = [];
+    for (const raw of text.split("\n").filter(Boolean)) {
+      let entry;
+      try {
+        entry = JSON.parse(raw);
+      } catch {
+        keep.push(raw); // drainOutbox owns corrupt-line handling
+        continue;
+      }
+      if (entry.sessionId === sessionId && queuedBeforeAccountChange(entry)) dropped.push(entry);
+      else keep.push(raw);
+    }
+    if (!dropped.length) return 0;
+    const tmp = OUTBOX_FILE + ".tmp";
+    await fsp.writeFile(tmp, keep.length ? keep.join("\n") + "\n" : "", "utf8");
+    await fsp.rename(tmp, OUTBOX_FILE);
+    await fsp.appendFile(
+      OUTBOX_DEAD_FILE,
+      dropped.map((e) => archivedLine(e, "account_changed", now)).join("\n") + "\n",
+      "utf8"
+    );
+    for (const e of dropped) await removeOutboxMedia(e.mediaPath);
+    logger.warn({ sessionId, archived: dropped.length }, "outbox_discarded_account_changed");
+    return dropped.length;
+  } catch (e) {
+    logger.error({ err: e?.message, sessionId }, "outbox_discard_failed");
+    return 0;
+  }
 }

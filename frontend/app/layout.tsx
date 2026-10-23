@@ -1,4 +1,5 @@
 import "./globals.css";
+import "./emoji-font.css";
 import type { Metadata, Viewport } from "next";
 import AuthGate from "@/components/AuthGate";
 import { AppShell } from "@/components/shell/AppShell";

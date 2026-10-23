@@ -33,13 +33,19 @@ import {
   Info,
   X,
   Plus,
+  Sparkles,
+  Loader2,
+  SpellCheck,
+  Briefcase,
 } from "lucide-react";
 import type { Chat, Message } from "@/lib/types";
+import { useSelfDigits } from "@/lib/company-session";
 import { linkify } from "@/lib/linkify";
 import { isNativeApp } from "@/lib/native/capacitor";
 import { toast } from "sonner";
 import { getJSON, postJSON, postForm, postFormWithProgress, mediaUrl, lazyMediaUrl } from "@/lib/api";
 import { notify } from "@/lib/notify";
+import { aiConfig, improveDraft, type AiStyle, type ImproveMode } from "@/lib/ai";
 import { useMessages } from "@/lib/hooks/useMessages";
 import {
   formatTypingLabel,
@@ -51,7 +57,7 @@ import {
   formatMessageTime,
   isValidTs,
 } from "@/lib/datetime";
-import { senderDisplayLabel, senderSingleLine, chatInitials, renderMentionedText, formatPhoneNumber, prettifyMediaMarker } from "@/lib/sender";
+import { senderDisplayLabel, senderSingleLine, chatInitials, renderMentionedText, formatPhoneNumber, prettifyMediaMarker, isSelfMention } from "@/lib/sender";
 import { useChatLock } from "@/lib/hooks/useChatLock";
 import {
   getActiveMentionQuery,
@@ -76,7 +82,7 @@ const SUPPORTED_TYPES = new Set(["text", "image", "document"]);
 // Shared typography/box metrics for the composer textarea AND its mention
 // highlight overlay. They MUST be byte-identical or the highlighted text drifts
 // out of alignment with the caret.
-const COMPOSER_TYPO = "px-3 sm:px-4 py-2 text-base md:text-[15px] leading-5";
+const COMPOSER_TYPO = "px-2 py-3 text-base md:text-[15px] leading-5";
 const COMPOSER_MENTION_LISTBOX = "composer-mentions";
 
 // Attach menu splits the picker in two (WhatsApp parity). "Photos & videos"
@@ -584,6 +590,49 @@ export default function ChatPanel({
     postJSON(`/api/wa/company/canned/${c.id}/use`, {}).catch(() => {});
   }
   const [sending, setSending] = useState(false);
+  // AI writing help (suggestion only; never sends). The refs let the async
+  // handler see the live draft/chat, so a late result never overwrites text
+  // typed meanwhile or lands in another chat.
+  const [aiEnabled, setAiEnabled] = useState(false);
+  const [aiStyles, setAiStyles] = useState<AiStyle[]>([]);
+  const [aiMenuOpen, setAiMenuOpen] = useState(false);
+  // Professional expands in place into the list of styles.
+  const [aiProOpen, setAiProOpen] = useState(false);
+  const [improving, setImproving] = useState<ImproveMode | null>(null);
+  const textRef = useRef(text);
+  useEffect(() => {
+    textRef.current = text;
+  }, [text]);
+  const chatIdRef = useRef(chat.id);
+  useEffect(() => {
+    chatIdRef.current = chat.id;
+  }, [chat.id]);
+  useEffect(() => {
+    aiConfig().then((c) => {
+      setAiEnabled(c.improve);
+      setAiStyles(c.styles);
+    });
+  }, []);
+  useEffect(() => {
+    if (!aiMenuOpen) {
+      setAiProOpen(false);
+      return;
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAiMenuOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [aiMenuOpen]);
+  // The last "professional" rewrite still sitting untouched in the box.
+  // While it is, picking another style rewrites the ORIGINAL draft (`base`)
+  // instead of the AI's own output, so switching styles never drifts away
+  // from what the agent wrote. `styleIndex` marks the applied style.
+  const proRef = useRef<{ chatId: string; base: string; styleIndex: number; result: string } | null>(null);
+  const proCurrent =
+    proRef.current && proRef.current.chatId === chat.id && proRef.current.result === text
+      ? proRef.current
+      : null;
   // Per-chat history-load state. Reset on chat.id change below so a
   // pending load in Chat A never leaks "Loading…" into Chat B if the
   // user navigates away mid-fetch.
@@ -1517,6 +1566,61 @@ export default function ChatPanel({
     sendText();
   }
 
+  // Rewrite the draft via /api/ai/improve and put the result in the composer
+  // silently (no success toast). Tracked @mentions go as `keep` so the backend masks
+  // them; reconcileMentions at send time needs them verbatim.
+  //   fix          — grammar only, keeps the agent's words.
+  //   professional — polished rewrite in the style the agent picks from the list.
+  async function runAi(mode: ImproveMode, styleIndex = 0) {
+    setAiMenuOpen(false);
+    const current = text;
+    if (!current.trim() || improving || sending) return;
+    const startedIn = chat.id;
+    let base = current;
+    let style: AiStyle | undefined;
+    if (mode === "professional") {
+      style = aiStyles[styleIndex];
+      if (!style) return;
+      if (proCurrent) base = proCurrent.base;
+    }
+    setImproving(mode);
+    try {
+      const keep = mentionTracked.map((m) => "@" + m.displayName);
+      const r = await improveDraft(base, keep, mode, style?.id);
+      // Chat switched or the agent kept typing: never overwrite newer text.
+      if (chatIdRef.current !== startedIn) return;
+      if (textRef.current !== current) {
+        toast("You kept typing, so the suggestion was not applied.");
+        return;
+      }
+      if (!r.changed && r.text === current) {
+        // Still record the style so it shows as applied in the list.
+        proRef.current = style ? { chatId: startedIn, base, styleIndex, result: current } : null;
+        toast(style ? `${style.label}: no change needed.` : "Looks good already.");
+        return;
+      }
+      proRef.current = style ? { chatId: startedIn, base, styleIndex, result: r.text } : null;
+      setText(r.text);
+      taRef.current?.focus();
+    } catch (e: unknown) {
+      // lib/api `handle()` throws an Error carrying `status` and the JSON `body`.
+      const status = e && typeof e === "object" && "status" in e ? e.status : undefined;
+      const body = e && typeof e === "object" && "body" in e ? e.body : undefined;
+      const code = body && typeof body === "object" && "code" in body ? body.code : undefined;
+      toast(
+        status === 429
+          ? "Too many requests. Try again in a few seconds."
+          : code === "ai_output_rejected"
+            ? "The AI changed a number, link or mention, so your draft was kept."
+            : code === "text_too_long"
+              ? "This message is too long to improve."
+              : "Couldn't improve the text. Your draft is unchanged."
+      );
+    } finally {
+      setImproving(null);
+    }
+  }
+
   const displayName = prettyName(chat.name || chat.id);
 
   return (
@@ -1915,72 +2019,57 @@ export default function ChatPanel({
             globals.css) so iOS doesn't auto-zoom on focus.
       */}
       {cannedMatch.length > 0 && (
-        <div className="bg-wa-panel border-t border-wa-divider max-h-48 overflow-y-auto">
-          {cannedMatch.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => applyCanned(c)}
-              className="w-full text-left px-3 py-2 hover:bg-wa-hover border-b border-wa-divider last:border-b-0"
-            >
-              <div className="text-[12px] font-mono text-text-accent">
-                /{c.shortcut}
-              </div>
-              <div className="text-[12.5px] text-wa-text-muted truncate">
-                {c.body.length > 100 ? c.body.slice(0, 100) + "…" : c.body}
-              </div>
-            </button>
-          ))}
+        <div className="wa-chat-bg px-2 sm:px-4 pt-2">
+          <div className="bg-wa-emoji-panel rounded-2xl shadow-xl max-h-48 overflow-y-auto p-1.5">
+            {cannedMatch.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => applyCanned(c)}
+                className="w-full text-left px-3 py-2 rounded-lg hover:bg-wa-emoji-line transition-colors"
+              >
+                <div className="text-[12px] font-mono text-text-accent">
+                  /{c.shortcut}
+                </div>
+                <div className="text-[13px] text-wa-text-muted truncate">
+                  {c.body.length > 100 ? c.body.slice(0, 100) + "…" : c.body}
+                </div>
+              </button>
+            ))}
+          </div>
         </div>
       )}
       {replyTo && (
-        <div className="bg-wa-header px-3 py-2 border-t border-wa-divider flex items-start gap-2">
-          <div className="flex-1 min-w-0 border-l-4 border-status-online pl-2 py-0.5">
-            <div className="text-[12px] font-semibold text-status-online truncate">
-              Replying to{" "}
-              {replyTo.fromMe
-                ? "yourself"
-                : replyTo.senderName || replyTo.pushName || replyTo.sender || "contact"}
+        <div className="wa-chat-bg px-2 sm:px-4 pt-2">
+          <div className="bg-wa-composer rounded-2xl shadow-[var(--wa-bubble-shadow)] p-1.5 flex items-start gap-1">
+            <div className="flex-1 min-w-0 rounded-lg bg-wa-hover border-l-4 border-status-online pl-2.5 pr-2 py-1.5">
+              <div className="text-[12.5px] font-semibold text-status-online truncate">
+                Replying to{" "}
+                {replyTo.fromMe
+                  ? "yourself"
+                  : replyTo.senderName || replyTo.pushName || replyTo.sender || "contact"}
+              </div>
+              <div className="text-[13px] text-wa-text-muted truncate">
+                {replyTo.text || replyTo.preview || `[${replyTo.type}]`}
+              </div>
             </div>
-            <div className="text-[12.5px] text-wa-text-muted truncate">
-              {replyTo.text || replyTo.preview || `[${replyTo.type}]`}
-            </div>
+            <button
+              type="button"
+              onClick={() => setReplyTo(null)}
+              className="w-9 h-9 shrink-0 inline-flex items-center justify-center rounded-full text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+              aria-label="cancel reply"
+              title="cancel reply"
+            >
+              <X size={18} />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setReplyTo(null)}
-            className="text-wa-text-muted hover:text-wa-text shrink-0 mt-0.5"
-            aria-label="cancel reply"
-            title="cancel reply"
-          >
-            ×
-          </button>
         </div>
       )}
-      <div className="bg-wa-header flex items-end gap-1.5 sm:gap-2 px-2 sm:px-4 pt-2.5 pb-[max(env(safe-area-inset-bottom),0.625rem)]">
+      {/* WhatsApp Web composer: the bar shows the wallpaper and holds one
+          rounded pill with attach, emoji, the text box, AI and mic/send. */}
+      <div className="wa-chat-bg flex items-end px-2 sm:px-4 pt-1.5 pb-[max(env(safe-area-inset-bottom),0.625rem)]">
+        <div className="relative flex-1 min-w-0 flex items-end gap-0.5 bg-wa-composer rounded-[26px] shadow-[var(--wa-bubble-shadow)] p-1">
         <div className="relative shrink-0">
-        {emojiOpen && (
-          <EmojiPicker
-            onPick={insertEmoji}
-            onClose={() => setEmojiOpen(false)}
-          />
-        )}
-        <button
-          onClick={() => setEmojiOpen((v) => !v)}
-          className={clsx(
-            "min-w-11 min-h-11 inline-flex items-center justify-center rounded-full transition-colors",
-            emojiOpen
-              ? "bg-wa-hover text-wa-text"
-              : "text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
-          )}
-          title="emoji"
-          aria-label="emoji"
-          type="button"
-        >
-          <Smile size={22} />
-        </button>
-        </div>
-        <div className="relative">
           <button
             onClick={() => setAttachMenuOpen((v) => !v)}
             className={clsx(
@@ -2001,16 +2090,16 @@ export default function ChatPanel({
                 className="fixed inset-0 z-30"
                 onClick={() => setAttachMenuOpen(false)}
               />
-              <div className="absolute z-40 bottom-12 left-0 bg-bg-surface border border-border-subtle rounded-lg shadow-lg py-1 min-w-[160px]">
+              <div className="absolute z-40 bottom-full mb-3 left-0 min-w-[200px] origin-bottom-left animate-[wa-menu-in_120ms_ease-out] rounded-2xl bg-wa-emoji-panel p-1.5 shadow-xl">
                 <button
                   type="button"
                   onClick={() => {
                     setAttachMenuOpen(false);
                     docRef.current?.click();
                   }}
-                  className="w-full text-left px-3 py-2 text-[13px] text-text-primary hover:bg-bg-elevated inline-flex items-center gap-2"
+                  className="w-full h-10 px-3 rounded-lg flex items-center gap-3 text-left text-[14.5px] text-wa-text hover:bg-wa-emoji-line transition-colors"
                 >
-                  <FileText size={14} className="text-text-accent" /> Document
+                  <FileText size={20} className="text-[var(--wa-attach-doc)] shrink-0" /> Document
                 </button>
                 <button
                   type="button"
@@ -2018,10 +2107,9 @@ export default function ChatPanel({
                     setAttachMenuOpen(false);
                     fileRef.current?.click();
                   }}
-                  className="w-full text-left px-3 py-2 text-[13px] text-text-primary hover:bg-bg-elevated inline-flex items-center gap-2"
+                  className="w-full h-10 px-3 rounded-lg flex items-center gap-3 text-left text-[14.5px] text-wa-text hover:bg-wa-emoji-line transition-colors"
                 >
-                  <ImageIcon size={14} className="text-wa-link" /> Photos &amp;
-                  videos
+                  <ImageIcon size={20} className="text-[var(--wa-attach-media)] shrink-0" /> Photos &amp; videos
                 </button>
                 <button
                   type="button"
@@ -2029,13 +2117,35 @@ export default function ChatPanel({
                     setAttachMenuOpen(false);
                     audioRef.current?.click();
                   }}
-                  className="w-full text-left px-3 py-2 text-[13px] text-text-primary hover:bg-bg-elevated inline-flex items-center gap-2"
+                  className="w-full h-10 px-3 rounded-lg flex items-center gap-3 text-left text-[14.5px] text-wa-text hover:bg-wa-emoji-line transition-colors"
                 >
-                  <Music size={14} className="text-status-online" /> Audio
+                  <Music size={20} className="text-[var(--wa-attach-audio)] shrink-0" /> Audio
                 </button>
               </div>
             </>
           )}
+        </div>
+        <div className="relative shrink-0">
+          {emojiOpen && (
+            <EmojiPicker
+              onPick={insertEmoji}
+              onClose={() => setEmojiOpen(false)}
+            />
+          )}
+          <button
+            onClick={() => setEmojiOpen((v) => !v)}
+            className={clsx(
+              "min-w-11 min-h-11 inline-flex items-center justify-center rounded-full transition-colors",
+              emojiOpen
+                ? "bg-wa-hover text-wa-text"
+                : "text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+            )}
+            title="emoji"
+            aria-label="emoji"
+            type="button"
+          >
+            <Smile size={22} />
+          </button>
         </div>
         <input
           ref={fileRef}
@@ -2084,7 +2194,7 @@ export default function ChatPanel({
           // capturing audio. Pulsing red dot + MM:SS timer + cancel (discard)
           // + send (stop & upload). Text input intentionally hidden so the
           // user can't type-then-send while a recording is in flight.
-          <div className="flex-1 flex items-center gap-2 sm:gap-3 bg-wa-panel rounded-lg px-3 py-2 min-h-11 border border-wa-divider">
+          <div className="flex-1 min-w-0 flex items-center gap-2 sm:gap-3 px-2 min-h-11">
             <span
               className={clsx(
                 "w-2.5 h-2.5 rounded-full bg-status-error shrink-0",
@@ -2110,17 +2220,14 @@ export default function ChatPanel({
             </button>
           </div>
         ) : (
-          // Box now wraps the textarea + a mention-highlight overlay. The
-          // visible chrome (bg / border / radius) lives on the wrapper so the
-          // overlay shows through the transparent-text textarea; the textarea
-          // keeps its exact value/onChange/send contract.
-          // Focus ring belongs to the composer PILL, not the bare textarea.
-          // globals.css rings every focused textarea with
-          // `box-shadow: var(--focus-ring)` at `border-radius: 4px`, which drew
-          // a hard-cornered gold rectangle inset inside this rounded-lg pill.
-          // `focus-within` hoists the same token onto the wrapper so the ring
-          // follows the real control's shape — matching the search bar.
-          <div className="relative flex-1 min-w-0 bg-wa-panel rounded-lg border border-wa-divider focus-within:border-wa-out focus-within:shadow-[var(--focus-ring)] transition-shadow">
+          // Wraps the textarea + a mention-highlight overlay; the overlay
+          // shows through the transparent-text textarea, which keeps its
+          // exact value/onChange/send contract. The visible chrome is the
+          // composer pill around it. globals.css rings every focused textarea
+          // with a hard-cornered box-shadow, so the textarea cancels it
+          // (`focus-visible:shadow-none`); like WhatsApp, the caret is the
+          // focus cue.
+          <div className="relative flex-1 min-w-0">
             <MentionInputOverlay
               ref={overlayRef}
               text={text}
@@ -2239,10 +2346,10 @@ export default function ChatPanel({
             onClick={toggleRecording}
             disabled={recState === "uploading"}
             className={clsx(
-              "w-11 h-11 shrink-0 rounded-full flex items-center justify-center transition-opacity",
+              "w-11 h-11 shrink-0 rounded-full flex items-center justify-center transition-colors disabled:opacity-40",
               recState === "recording"
                 ? "bg-status-error text-text-primary animate-pulse"
-                : "bg-[var(--wa-primary)] text-[var(--wa-primary-fg)] hover:opacity-90 disabled:opacity-40"
+                : "text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
             )}
             title={
               recState === "recording"
@@ -2254,9 +2361,98 @@ export default function ChatPanel({
             aria-label="voice message"
             type="button"
           >
-            {recState === "recording" ? <Send size={18} /> : recState === "uploading" ? <Mic size={22} /> : <Mic size={22} />}
+            {recState === "recording" ? <Send size={18} /> : <Mic size={22} />}
           </button>
         ) : null}
+        {aiEnabled && recState === "idle" && text.trim().length > 0 && cannedMatch.length === 0 && (
+          <div className="relative shrink-0">
+            <button
+              onClick={() => setAiMenuOpen((v) => !v)}
+              disabled={!!improving || sending}
+              className={clsx(
+                "min-w-11 min-h-11 inline-flex items-center justify-center rounded-full transition-colors disabled:opacity-40",
+                aiMenuOpen
+                  ? "bg-wa-hover text-wa-text"
+                  : "text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+              )}
+              title="AI writing help"
+              aria-label="AI writing help"
+              aria-haspopup="menu"
+              aria-expanded={aiMenuOpen}
+              aria-busy={!!improving}
+              type="button"
+            >
+              {improving ? <Loader2 size={20} className="animate-spin" /> : <Sparkles size={20} />}
+            </button>
+            {aiMenuOpen && (
+              <>
+                <div className="fixed inset-0 z-30" onClick={() => setAiMenuOpen(false)} />
+                {/* WhatsApp Web menu look: its popover surface (wa-emoji-panel),
+                    16px card, inset rounded rows, grey icons, green selection. */}
+                <div
+                  role="menu"
+                  aria-label="AI writing help"
+                  className="absolute z-40 bottom-full mb-3 right-0 min-w-[200px] origin-bottom-right animate-[wa-menu-in_120ms_ease-out] rounded-2xl bg-wa-emoji-panel p-1.5 shadow-xl"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => runAi("fix")}
+                    className="w-full h-10 px-3 rounded-lg flex items-center gap-3 text-left text-[14.5px] text-wa-text hover:bg-wa-emoji-line transition-colors touch-manipulation"
+                  >
+                    <SpellCheck size={20} strokeWidth={1.75} className="text-wa-text-muted shrink-0" />
+                    Fix
+                  </button>
+                  {aiStyles.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        aria-haspopup="menu"
+                        aria-expanded={aiProOpen}
+                        onClick={() => setAiProOpen((v) => !v)}
+                        className={clsx(
+                          "w-full h-10 px-3 rounded-lg flex items-center gap-3 text-left text-[14.5px] text-wa-text hover:bg-wa-emoji-line transition-colors touch-manipulation",
+                          aiProOpen && "bg-wa-emoji-line"
+                        )}
+                      >
+                        <Briefcase size={20} strokeWidth={1.75} className="text-wa-text-muted shrink-0" />
+                        <span className="flex-1 whitespace-nowrap">Professional</span>
+                        <ChevronDown
+                          size={18}
+                          className={clsx("text-wa-text-muted shrink-0 transition-transform duration-150", aiProOpen && "rotate-180")}
+                        />
+                      </button>
+                      {aiProOpen && (
+                        <div role="menu" aria-label="Professional styles" className="pt-0.5">
+                          {aiStyles.map((s, i) => {
+                            const applied = proCurrent?.styleIndex === i;
+                            return (
+                              <button
+                                key={s.id}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={applied}
+                                onClick={() => runAi("professional", i)}
+                                className={clsx(
+                                  "w-full h-9 pl-11 pr-3 rounded-lg flex items-center gap-3 text-left text-[14px] hover:bg-wa-emoji-line hover:text-wa-text transition-colors touch-manipulation",
+                                  applied ? "text-wa-text" : "text-wa-text-muted"
+                                )}
+                              >
+                                <span className="flex-1 whitespace-nowrap">{s.label}</span>
+                                {applied && <Check size={18} className="text-[var(--wa-primary)] shrink-0" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
         {recState === "idle" && (text.trim().length > 0 || pastedAttachments.length > 0) && (
         <button
           onClick={sendComposer}
@@ -2273,6 +2469,7 @@ export default function ChatPanel({
           <Send size={18} />
         </button>
         )}
+        </div>
       </div>
       {forwardTarget && (
         <ForwardModal
@@ -2289,7 +2486,15 @@ export default function ChatPanel({
           chatId={chat.id}
           isGroup={!!chat.isGroup}
           message={infoTarget}
-          formatText={(t) => formatWhatsAppText(t, "msg-info")}
+          // Same renderer as the bubble: formatting, links and @mention names.
+          formatText={(t) => (
+            <MessageBodyText
+              text={t}
+              mentions={infoTarget.mentions}
+              teamNames={teamNameSet}
+              memberByDigits={memberByDigits}
+            />
+          )}
           onClose={() => setInfoTargetId(null)}
         />
       )}
@@ -3094,6 +3299,8 @@ function Bubble({
   // bubbles keep the roomier text padding. MediaSlot renders nothing for type
   // "text", so this also answers "is there a media card in this bubble?".
   const isMedia = m.type !== "text";
+  // WhatsApp shows a message of only 1–3 emoji large and keeps the bubble.
+  const jumbo = !isMedia && m.text ? jumboEmojiCount(m.text) : 0;
   // Incoming group bubbles get a "+<phone> ~<name>" header matching the
   // WhatsApp Web style. Outgoing bubbles never show a phone label —
   // portalSenderLabel still drives the operator badge below.
@@ -3159,7 +3366,8 @@ function Bubble({
           // Text bubbles keep the roomier text padding and looser cap.
           isMedia
             ? "p-1 w-fit max-w-[85%] md:max-w-[400px]"
-            : "px-2.5 py-1.5 max-w-[85%] md:max-w-[65%]",
+            : "pl-[9px] pr-[7px] pt-1.5 pb-2 max-w-[85%] md:max-w-[65%]",
+          "shadow-[var(--wa-bubble-shadow)]",
           me ? "bg-wa-out text-wa-text" : "bg-wa-in text-wa-text",
           grouped
             ? "rounded-bubble"
@@ -3423,8 +3631,11 @@ function Bubble({
               // Set explicitly on the text element itself (not just inherited
               // from the bubble) so wrapping is guaranteed. Display-only — the
               // DOM text is unchanged, so a copy stays byte-identical.
-              "pr-14 whitespace-pre-wrap [overflow-wrap:anywhere] [word-break:break-word]",
-              isMedia && "px-1.5 pb-0.5"
+              "whitespace-pre-wrap [overflow-wrap:anywhere] [word-break:break-word]",
+              isMedia && "px-1.5 pb-0.5",
+              jumbo === 1 && "text-[36px] leading-[44px]",
+              jumbo === 2 && "text-[30px] leading-[38px]",
+              jumbo === 3 && "text-[26px] leading-[34px]"
             )}
           >
             <MessageBodyText
@@ -3433,6 +3644,16 @@ function Bubble({
               teamNames={teamNames}
               memberByDigits={memberByDigits}
             />
+            {/* WhatsApp's trailing spacer: an invisible copy of the time/ticks
+                reserves room at the end of the last line, so the real meta
+                (absolute, bottom-right) sits beside short text instead of
+                forcing its own line. select-none keeps it out of copies. */}
+            <span
+              aria-hidden
+              className="invisible select-none inline-flex items-center gap-1 ml-2.5 text-[11px] leading-none"
+            >
+              <BubbleMeta m={m} me={me} time={time} onRetry={onRetry} />
+            </span>
           </div>
         )}
         {/* Caption-less media bubbles: render the meta row as a flex
@@ -3445,36 +3666,21 @@ function Bubble({
             the video while the timestamp still sits flush right. */}
         {isMedia && !m.text ? (
           <div className="flex justify-end items-center gap-1 px-1.5 pb-0.5 pt-0.5 text-[11px] text-wa-text-muted leading-none">
-            {m.editedAt ? <span className="italic">edited</span> : null}
-            {m.deletedForEveryoneAt ? (
-              <span
-                className="italic inline-flex items-center gap-0.5"
-                title="Deleted on WhatsApp — kept here for the team"
-              >
-                <Ban size={11} className="-mt-px" />
-                deleted
-              </span>
-            ) : null}
-            {me && m.failed && <RetryButton onRetry={onRetry} />}
-            <span>{time}</span>
-            <StatusTick status={m.status} me={me} failed={m.failed} />
+            <BubbleMeta m={m} me={me} time={time} onRetry={onRetry} />
+          </div>
+        ) : m.text ? (
+          <div
+            className={clsx(
+              "absolute flex items-center gap-1 text-[11px] text-wa-text-muted leading-none",
+              isMedia ? "bottom-[7px] right-[10px]" : "bottom-[5px] right-[7px]"
+            )}
+          >
+            <BubbleMeta m={m} me={me} time={time} onRetry={onRetry} />
           </div>
         ) : (
           <>
             <div className="float-right -mb-1 ml-2 mt-0.5 flex items-center gap-1 text-[11px] text-wa-text-muted leading-none">
-              {m.editedAt ? <span className="italic">edited</span> : null}
-              {m.deletedForEveryoneAt ? (
-                <span
-                  className="italic inline-flex items-center gap-0.5"
-                  title="Deleted on WhatsApp — kept here for the team"
-                >
-                  <Ban size={11} className="-mt-px" />
-                  deleted
-                </span>
-              ) : null}
-              {me && m.failed && <RetryButton onRetry={onRetry} />}
-              <span>{time}</span>
-              <StatusTick status={m.status} me={me} failed={m.failed} />
+              <BubbleMeta m={m} me={me} time={time} onRetry={onRetry} />
             </div>
             <div className="clear-both" />
           </>
@@ -3622,6 +3828,54 @@ function renderTextSegment(
   return out;
 }
 
+/** Edited / deleted labels, retry, time and ticks shown in a bubble corner. */
+function BubbleMeta({
+  m,
+  me,
+  time,
+  onRetry,
+}: {
+  m: Message;
+  me: boolean;
+  time: string;
+  onRetry?: () => void;
+}) {
+  return (
+    <>
+      {m.editedAt ? <span className="italic">edited</span> : null}
+      {m.deletedForEveryoneAt ? (
+        <span
+          className="italic inline-flex items-center gap-0.5"
+          title="Deleted on WhatsApp — kept here for the team"
+        >
+          <Ban size={11} className="-mt-px" />
+          deleted
+        </span>
+      ) : null}
+      {me && m.failed && <RetryButton onRetry={onRetry} />}
+      <span>{time}</span>
+      <StatusTick status={m.status} me={me} failed={m.failed} />
+    </>
+  );
+}
+
+const graphemes =
+  typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+const EMOJI_GRAPHEME_RE = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3/u;
+
+/** 1–3 when the text is only that many emoji (spaces ignored), else 0. */
+function jumboEmojiCount(text: string): number {
+  const t = text.replace(/\s+/g, "");
+  if (!t || t.length > 48 || !graphemes) return 0;
+  let n = 0;
+  for (const { segment } of graphemes.segment(t)) {
+    if (!EMOJI_GRAPHEME_RE.test(segment) || ++n > 3) return 0;
+  }
+  return n;
+}
+
 function MessageBodyText({
   text,
   mentions,
@@ -3635,6 +3889,8 @@ function MessageBodyText({
    *  names so a mention never renders as a raw phone number. Display-only. */
   memberByDigits?: Map<string, string>;
 }) {
+  // Company number: a tag of it reads "@You", as WhatsApp labels yourself.
+  const selfDigits = useSelfDigits();
   if (!text) return null;
   const nodes: React.ReactNode[] = [];
   const re = /@(\d{8,15})\b/g;
@@ -3651,12 +3907,13 @@ function MessageBodyText({
       const resolved = mentions?.find((x) => x.digits === digits);
       // Name first (contact/participant via REST, then group-member map), then
       // phone forms — so a real name always wins over a raw number.
-      const display =
-        resolved?.name ||
-        memberByDigits?.get(digits) ||
-        resolved?.phone ||
-        formatPhoneNumber(digits) ||
-        `+${digits}`;
+      const display = isSelfMention(digits, resolved?.phone, selfDigits)
+        ? "You"
+        : resolved?.name ||
+          memberByDigits?.get(digits) ||
+          resolved?.phone ||
+          formatPhoneNumber(digits) ||
+          `+${digits}`;
       nodes.push(
         <span key={`mention-${key++}`} className="font-semibold text-wa-out-tick">
           @{display}
@@ -3683,7 +3940,8 @@ function QuotedBlock({
   /** digits -> display name, harvested from the thread (see ChatPanel). */
   senderNameByDigits?: Map<string, string>;
 }) {
-  const previewText = renderMentionedText(quoted.preview, quoted.mentions);
+  const selfDigits = useSelfDigits();
+  const previewText = renderMentionedText(quoted.preview, quoted.mentions, selfDigits);
   const typeMarker = quoted.type !== "text" ? `[${quoted.type}]` : "";
   const body = prettifyMediaMarker(previewText || typeMarker);
   // Suppress the entire block when there is nothing to display below the
@@ -4452,7 +4710,7 @@ function TypingIndicatorRow({
   return (
     <div
       aria-live="polite"
-      className="px-4 pt-1 pb-0.5 bg-wa-header text-[12px] text-wa-text-muted flex items-center gap-2 select-none"
+      className="px-4 sm:px-6 pt-1 pb-0.5 wa-chat-bg text-[12px] text-wa-text-muted flex items-center gap-2 select-none"
     >
       <span className="inline-flex items-center gap-0.5" aria-hidden>
         <Dot delay="0ms" />

@@ -71,6 +71,7 @@ import issuesRouter from "./src/issues/routes.js";
 import { initNewsSchema } from "./src/news/db.js";
 import newsRouter from "./src/news/routes.js";
 import { runNewsScrape, runSessionBroadcasts, checkNewsTimezone } from "./src/news/service.js";
+import aiRouter from "./src/ai/routes.js";
 import pushRouter from "./src/notifications/push-routes.js";
 import { initPushSchema, validatePushBootEnv } from "./src/notifications/push.js";
 import { initFcmSchema, initFcm, validateFcmBootEnv } from "./src/notifications/fcm.js";
@@ -342,6 +343,10 @@ app.use("/api/issues", issuesRouter);
 // groups via sessionManager.sendText (no second send path). Owns only its
 // news_* tables; never touches the chat/messages/media write paths.
 app.use("/api/news", newsRouter);
+
+// AI writing help — suggestion only; never sends. Own module, no WhatsApp,
+// notification or presence imports. Off unless ANTHROPIC_API_KEY is set.
+app.use("/api/ai", aiRouter);
 
 // Convenience: the user's "active" session is whichever one they choose in
 // the UI — the server doesn't pick one for them. The client sends sessionId

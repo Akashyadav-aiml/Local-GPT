@@ -67,7 +67,7 @@ export default function MessageInfoDialog({
   isGroup: boolean;
   /** Live row from the thread, so the header tick follows status updates. */
   message: Message;
-  /** The thread's WhatsApp *bold* / _italic_ renderer, so the preview matches the bubble. */
+  /** The bubble's text renderer (formatting, links, @mention names), so the preview matches the bubble. */
   formatText: (text: string) => ReactNode;
   onClose: () => void;
 }) {

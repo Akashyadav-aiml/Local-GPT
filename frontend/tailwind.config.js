@@ -100,6 +100,7 @@ module.exports = {
           chat:      "var(--wa-wallpaper)",
           "emoji-panel": "var(--wa-emoji-panel)",
           "emoji-line":  "var(--wa-emoji-line)",
+          composer:      "var(--wa-composer)",
         },
       },
       fontFamily: {
@@ -111,6 +112,7 @@ module.exports = {
           "Roboto",
           "Arial",
           "sans-serif",
+          "WA Emoji",
         ],
       },
       boxShadow: {

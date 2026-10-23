@@ -30,7 +30,7 @@ import { useAuth } from "./AuthGate";
 import { useChats } from "@/lib/hooks/useChats";
 import { useSyncState } from "@/lib/hooks/useSyncState";
 import { useConnectionState, useRealtime } from "@/lib/realtime";
-import { useCompanySession } from "@/lib/company-session";
+import { useCompanySession, useSelfDigits } from "@/lib/company-session";
 import { useNotification } from "@/lib/notification-context";
 import { useBackInterceptor } from "@/lib/native/back-button";
 import { chatInitials, formatMessagePreview } from "@/lib/sender";
@@ -60,6 +60,7 @@ export default function WhatsAppWidget() {
   const connection = useConnectionState();
   const rt = useRealtime();
   const { state: company, connect, refreshQR, initialized: companyInitialized } = useCompanySession();
+  const selfDigits = useSelfDigits();
   const isAdmin = user?.role === "admin";
 
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
@@ -604,7 +605,7 @@ export default function WhatsAppWidget() {
                         </div>
                         {activeChat.isGroup && (
                           <div className="text-[12px] text-wa-text-muted truncate">
-                            {formatMessagePreview(activeChat)}
+                            {formatMessagePreview(activeChat, selfDigits)}
                           </div>
                         )}
                       </div>

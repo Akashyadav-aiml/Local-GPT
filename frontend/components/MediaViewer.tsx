@@ -16,6 +16,7 @@ import {
   ZoomOut,
   FileText,
 } from "lucide-react";
+import { createPortal } from "react-dom";
 import type { Message } from "@/lib/types";
 import { mediaUrl, lazyMediaUrl } from "@/lib/api";
 
@@ -25,7 +26,13 @@ import { mediaUrl, lazyMediaUrl } from "@/lib/api";
 // MediaSlot / ImageMedia / InlineMedia can open the viewer without prop
 // drilling through 4 levels of components.
 
-type Ctx = { open: (m: Message) => void };
+/** What the viewer needs from a row; a full chat Message satisfies it. */
+export type ViewerItem = Pick<
+  Message,
+  "id" | "chatId" | "type" | "mediaUrl" | "mediaDownloaded" | "filename" | "mimetype"
+>;
+
+type Ctx = { open: (m: ViewerItem) => void };
 const MediaCtx = createContext<Ctx | null>(null);
 export function useMediaViewer() {
   return useContext(MediaCtx);
@@ -42,10 +49,10 @@ export function MediaViewerProvider({
   children,
 }: {
   sessionId: string;
-  messages: Message[];
+  messages: ViewerItem[];
   children: React.ReactNode;
 }) {
-  const [active, setActive] = useState<Message | null>(null);
+  const [active, setActive] = useState<ViewerItem | null>(null);
 
   const navList = useMemo(
     () => messages.filter((m) => NAVIGABLE.has(m.type)),
@@ -78,8 +85,13 @@ export function MediaViewerProvider({
   useEffect(() => {
     if (!active) return;
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") close();
-      else if (e.key === "ArrowLeft") go(-1);
+      // Mark Escape consumed: the widget's window-level Esc handler treats an
+      // unclaimed Escape as "go back", which would also close the chat or the
+      // Contact info panel behind the viewer.
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close();
+      } else if (e.key === "ArrowLeft") go(-1);
       else if (e.key === "ArrowRight") go(1);
     }
     document.addEventListener("keydown", onKey);
@@ -99,30 +111,35 @@ export function MediaViewerProvider({
   return (
     <MediaCtx.Provider value={ctx}>
       {children}
-      {active && (
-        <Viewer
-          key={active.id}
-          sessionId={sessionId}
-          m={active}
-          hasPrev={hasPrev}
-          hasNext={hasNext}
-          onPrev={() => go(-1)}
-          onNext={() => go(1)}
-          onClose={close}
-        />
-      )}
+      {/* Portaled to <body>: a fixed overlay inside a transformed ancestor
+          (the sliding Contact info panel) would be trapped inside it. */}
+      {active &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <Viewer
+            key={active.id}
+            sessionId={sessionId}
+            m={active}
+            hasPrev={hasPrev}
+            hasNext={hasNext}
+            onPrev={() => go(-1)}
+            onNext={() => go(1)}
+            onClose={close}
+          />,
+          document.body
+        )}
     </MediaCtx.Provider>
   );
 }
 
-function resolveSrc(sessionId: string, m: Message, download = false): string {
+function resolveSrc(sessionId: string, m: ViewerItem, download = false): string {
   if (m.mediaUrl && m.mediaDownloaded !== false) {
     return mediaUrl(m.mediaUrl);
   }
   return lazyMediaUrl(sessionId, m.chatId, m.id, download);
 }
 
-function titleFor(m: Message): string {
+function titleFor(m: ViewerItem): string {
   if (m.filename) return m.filename;
   if (m.type === "image") return "Photo";
   if (m.type === "video") return "Video";
@@ -141,7 +158,7 @@ function Viewer({
   onClose,
 }: {
   sessionId: string;
-  m: Message;
+  m: ViewerItem;
   hasPrev: boolean;
   hasNext: boolean;
   onPrev: () => void;

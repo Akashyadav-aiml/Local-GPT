@@ -77,6 +77,7 @@ import {
   updateSessionStatus,
   setSessionPhone,
   setSessionDeviceName,
+  purgePriorAccountState,
   startSyncLog,
   finishSyncLog,
   upsertGroupMetadata,
@@ -90,12 +91,13 @@ import {
   recordConnectionEvent,
   closeOpenEvent,
 } from "./events.js";
-import { writeToDlq } from "./dlq.js";
+import { writeToDlq, discardSessionDlq } from "./dlq.js";
 import {
   enqueueOutbox,
   drainOutbox,
   writeOutboxMedia,
   outboxMediaPath,
+  discardSessionOutbox,
 } from "./outbox.js";
 import {
   consumePendingAttribution,
@@ -534,6 +536,27 @@ class WhatsAppSession {
     // sync start; cleared on completion or destroy.
     this._currentSyncLogId = null;
     this._manualSyncRunning = false;
+  }
+
+  /**
+   * Forget every in-memory map that belongs to the previously paired WhatsApp
+   * account (names, LID↔phone mappings, group members, message secrets,
+   * buffered edits, presence). Called on an identity change, after the DB
+   * purge, so nothing from the old number can resurface in live pushes.
+   */
+  _resetAccountCaches() {
+    this.savedNames.clear();
+    this.contactNames.clear();
+    this.lidToPn.clear();
+    this._groupParticipantPn.clear();
+    this._customNames.clear();
+    this._lidPhonePersisted.clear();
+    this.pendingEdits.clear();
+    this._messageSecrets.clear();
+    this._secretEditSeen.clear();
+    this._presenceNames.clear();
+    this._presenceSubs.clear();
+    this.groupCache.flushAll();
   }
 
   /**
@@ -1569,23 +1592,30 @@ class WhatsAppSession {
       const phone = this.sock?.user?.id?.split("@")?.[0] || null;
 
       // Identity-change guard. If a different phone re-paired to the same
-      // session ID, the old chats/messages belong to the prior account and
-      // must NOT leak into the new pairing's view. Compare normalized phones
-      // (strip suffix after ':' which is Baileys' device suffix).
+      // session ID, everything the old account left behind must NOT leak into
+      // the new pairing's view or be sent from the new number. Compare
+      // normalized phones (strip suffix after ':' which is Baileys' device
+      // suffix). Business data (notes, tags, customer profiles, Forex News
+      // targets) is kept; see purgePriorAccountState.
       try {
         const row = await getSession(this.id);
         const stored = (row?.phoneNumber || "").split(":")[0] || null;
         const incoming = (phone || "").split(":")[0] || null;
-        if (stored && incoming && stored !== incoming) {
+        const identityChanged = !!stored && !!incoming && stored !== incoming;
+        if (identityChanged) {
           this.log.warn(
             { stored, incoming },
             "wa_identity_change_purging_prior_data"
           );
-          await purgeSessionData(this.id).catch(() => {});
-          this.savedNames.clear();
-          this.contactNames.clear();
-          this.groupCache.flushAll();
-          this.emit("reset", { sessionId: this.id, reason: "identity_change" });
+          await purgeSessionData(this.id).catch((e) =>
+            this.log.error({ err: e?.message }, "identity_change_purge_failed")
+          );
+          const failed = await purgePriorAccountState(this.id);
+          if (failed.length) this.log.error({ failed }, "identity_change_state_purge_failed");
+          // Archive, never send/replay, the old account's queued work.
+          await discardSessionOutbox(this.id);
+          await discardSessionDlq(this.id);
+          this._resetAccountCaches();
         }
         if (incoming && stored !== incoming) {
           await setSessionPhone(this.id, phone).catch(() => {});
@@ -1595,12 +1625,18 @@ class WhatsAppSession {
         // of just the phone number. Baileys exposes this on
         // `sock.user.name` once the handshake completes — falls back to
         // `verifiedName` (WA Business) when the personal name is null.
+        // A new account always overwrites (even with null) so the old
+        // account's name never sticks.
         const deviceName =
           this.sock?.user?.name ||
           this.sock?.user?.verifiedName ||
           null;
-        if (deviceName) {
+        if (deviceName || identityChanged) {
           await setSessionDeviceName(this.id, deviceName).catch(() => {});
+        }
+        // Last, so clients that refetch on `reset` read the new phone + name.
+        if (identityChanged) {
+          this.emit("reset", { sessionId: this.id, reason: "identity_change" });
         }
       } catch (e) {
         this.log.error({ err: e?.message }, "identity_check_failed");
@@ -4594,6 +4630,25 @@ class SessionManager {
     if (!origin) {
       throw Object.assign(new Error("source message not found"), { status: 404 });
     }
+    // A forwarded text keeps its tags, as on WhatsApp: the stored text holds
+    // the wire form ("@<digits>"), so re-attach the mentioned JIDs or the
+    // recipient sees a bare number instead of a tag. Same resolver as edits.
+    const fwdText = origin.type === "text" ? origin.text || "" : "";
+    const fwdMentions = [];
+    if (fwdText.includes("@")) {
+      const resolved = await resolveMentionsForText(sessionId, fwdText, sourceChatId).catch((e) => {
+        sess.log.warn({ err: e?.message, msgId: sourceMsgId }, "wa_forward_mention_resolve_failed");
+        return [];
+      });
+      const byDigits = new Map((resolved || []).map((r) => [r.digits, r.jid]));
+      for (const [, d] of fwdText.matchAll(/@(\d{8,15})\b/g)) {
+        if (d.startsWith("120363")) continue;
+        // Unresolved token: a known privacy LID stays @lid, anything else is a phone.
+        const jid =
+          byDigits.get(d) || (sess.lidToPn.has(`${d}@lid`) ? `${d}@lid` : `${d}@s.whatsapp.net`);
+        if (!fwdMentions.includes(jid)) fwdMentions.push(jid);
+      }
+    }
     const results = [];
     for (const target of targetChatIds) {
       try {
@@ -4606,7 +4661,10 @@ class SessionManager {
         // the text + text-fallback paths must do it explicitly.
         const fwdCtx = { isForwarded: true, forwardingScore: 1 };
         if (origin.type === "text") {
-          body = { text: origin.text || "", contextInfo: fwdCtx };
+          body = {
+            text: fwdText,
+            contextInfo: fwdMentions.length ? { ...fwdCtx, mentionedJid: fwdMentions } : fwdCtx,
+          };
         } else if (origin.rawMessage) {
           // Baileys supports forwarding by passing the original message
           // wrapped in { forward: WAMessage }. We reconstruct a minimal

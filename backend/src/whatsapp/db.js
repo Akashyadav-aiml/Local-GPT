@@ -307,6 +307,34 @@ export async function setSessionDeviceName(sessionId, deviceName) {
 }
 
 /**
+ * Clear the per-chat technical state a previous WhatsApp account left on this
+ * session: group member lists, message secrets (edit decryption keys), chat
+ * locks, and per-user pin/archive/mute rows. Run only when a DIFFERENT phone
+ * pairs onto the session, alongside purgeSessionData (chats/messages/contacts).
+ * Business data — internal notes, chat tags, customer profiles, Forex News
+ * targets — is deliberately kept. Each table is cleared independently so one
+ * failure cannot leave the others behind; returns the tables that failed so the
+ * caller can log them.
+ */
+export async function purgePriorAccountState(sessionId) {
+  if (SKIP_DB || !sessionId) return [];
+  const failed = [];
+  for (const table of [
+    "group_metadata",
+    "wa_message_secrets",
+    "conversation_locks",
+    "chat_user_prefs",
+  ]) {
+    try {
+      await pool.query(`DELETE FROM ${table} WHERE session_id = $1`, [sessionId]);
+    } catch (e) {
+      failed.push({ table, err: e?.message });
+    }
+  }
+  return failed;
+}
+
+/**
  * Return the company default session, creating one owned by the given
  * admin if no row carries the flag yet. Caller passes `null` when the
  * acting user is not an admin — in that case we return the existing

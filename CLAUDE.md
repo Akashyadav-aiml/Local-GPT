@@ -19,6 +19,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `ARCHITECTURE.md` is the full system writeup. Its section numbers (§N) are cited below.
   - Product and runbook docs: `project.md` (product), `FCM_PUSH.md`, `ANDROID_CAPACITOR.md`, `desktop/README.md`, `docs/{deploy,backup-restore,runbook,notification-testing}.md`, `docs/PROJECT_OVERVIEW.md` (implementation writeup).
   - `docs/PROJECT_AND_RATE_LIMITING.md` lists every limiter in one table. `SECURITY_AUDIT.md` is the Phase 0 audit.
+  - `docs/ai-improve-text.md` is the design/rollout plan behind the AI "Improve" button (§12.9); its §8 deploy and §9 rollback steps are the runbook.
   - `Meet Scheduler/CLAUDE.md` covers the scheduler app.
   - `AGENTS.md` is a condensed summary of this file; this file wins on conflict. Its commit-attribution rule applies here too: AI commits end with a `Co-Authored-By: Claude <model> <noreply@anthropic.com>` trailer naming the model that made the commit.
 
@@ -28,7 +29,7 @@ This repo is checked out on **two very different kinds of machine**, and most of
 
 | | Windows dev box | Linux VPS (`/root/4xbo-chat`, `srv*`) |
 |---|---|---|
-| What it is | scratch checkout (`Desktop\Whatapp CRM chat 4.5`; the sibling `Desktop\4xbo-chat 4.5 Camp` is a separate history with a campaigns module, so don't port edits between them blindly) | **the live deployment serving `chat.4xbo.com`** |
+| What it is | scratch checkout (`Desktop\Whatapp CRM chat 4.5`; the sibling `Desktop\4xbo-chat 4.5 Camp` is a separate history with a campaigns module, so don't port edits between them blindly). Local DB is `wa_portal`; `wa` on the same Postgres belongs to Camp, and sharing it leaked Camp's `campaign:*` tags into this inbox | **the live deployment serving `chat.4xbo.com`** |
 | Runs via | `npm run dev` | PM2 — `whatsapp-backend` (cwd `backend/`) + `portal-frontend` (`next start`, cwd `frontend/`); `ecosystem.config.cjs` also defines `meet-scheduler` (needs Node ≥ 22.13) |
 | Editing files | harmless | **edits the running product**; a restart drops every agent's socket + the WhatsApp connection |
 
@@ -85,13 +86,13 @@ start.bat                # Windows launcher: seeds backend/.env + frontend/.env.
 stop.bat                 # stops PM2 whatsapp-backend + portal-frontend only (meet-scheduler and :3100 keep running: `pm2 stop meet-scheduler`), taskkill /F on :3000/:4000, stops `wa-postgres`; flags --keep-db | --nuke (pm2 delete)
 pm2 start ecosystem.config.cjs   # prod: apps whatsapp-backend, portal-frontend (next start, needs a prior build), meet-scheduler; fork, instances 1
 npm --prefix frontend run build | start | dev   # next build / next start -p 3000 / next dev -p 3000
-npm --prefix backend run dev     # node --watch-path=server.js --watch-path=db.js --watch-path=src (a bare --watch also reacted to AUTH_DIR/MEDIA_DIR writes and rebooted on every inbound media file)
+npm --prefix backend run dev     # node --watch-path=server.js --watch-path=db.js --watch-path=src (a bare --watch also reacted to AUTH_DIR/MEDIA_DIR writes and rebooted on every inbound media file). backend/.env is NOT watched: restart after editing it
 npm --prefix frontend run cap:sync | cap:open | cap:icons | android:apk:debug | android:apk:release   # Capacitor Android; see ANDROID_CAPACITOR.md
 npm --prefix desktop run dev | build | icon   # Tauri desktop (own package.json; npm install inside desktop/ first)
 npm run media:cleanup            # sweeps $UPLOAD_DIR (fallback <repo-root>/uploads, NOT server.js's backend/uploads)/{images,videos,audio,documents} by age (UPLOADS_TTL_DAYS); allow-listed extensions only. With UPLOAD_DIR unset it scans the wrong tree
 node --env-file=.env scripts/media-sweep.js [--dry]   # from backend/: manual run of the weekend large-media sweep
 ENV_FILE=/srv/4xbo/backend/.env scripts/backup.sh    # DB + AUTH_DIR + DLQ_DIR + git bundle, + MEDIA_DIR unless BACKUP_INCLUDE_MEDIA=0. NOT `Meet Scheduler/data/` (back it up separately; useless without MEET_TOKEN_KEY)
-psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE='C' LC_CTYPE='C';"   # dev DB (UTF8 required)
+psql -U postgres -c "CREATE DATABASE wa_portal WITH ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE='C' LC_CTYPE='C';"   # dev DB (UTF8 required). `wa_portal`, not `wa`: `wa` on the same Postgres is Camp's (README/runbook/ARCHITECTURE still say `wa`)
 ```
 
 - **`npm exec` keeps the cwd at the repo root.** There is no `tsconfig.json` there, so a bare `tsc --noEmit` only prints help. `-p frontend` is required.
@@ -131,7 +132,7 @@ psql -U postgres -c "CREATE DATABASE wa WITH ENCODING 'UTF8' TEMPLATE template0 
   - `presence:update` goes to every socket.
 - **Auth** (§10): bcryptjs (`bcrypt` is in package.json but unused) + `AUTH_PEPPER`, httpOnly `portal_session` cookie, CSRF double-submit. Sessions effectively never expire on idle: TTL ~10 years, cookie 400 days.
 - **Frontend** (§12): `frontend/app` App Router pages, `components/` (ChatPanel is the big one), and `lib/` with providers `RealtimeProvider` / `CompanySessionProvider` / `NotificationProvider` / `ThemeProvider` plus `hooks/`. The chat-UI behaviours (linkify, formatting, action menu, paste/album, search/jump) are in §12.8.
-- **Feature modules:** WhatsApp routers §7, native shells §13, Issues §14, Forex News §15, Meetings §16, full log-key table §17, full env-var list §18.6.
+- **Feature modules:** WhatsApp routers §7, AI "Improve" §12.9, native shells §13, Issues §14, Forex News §15, Meetings §16, full log-key table §17, full env-var list §18.6.
 
 ## Meetings (Meet Scheduler)
 
@@ -173,7 +174,7 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
   - `send`: 20 burst + 5/s per agent, not per number. N agents get N× that.
   - `wa-maint`: 1 token / `WA_MAINT_COOLDOWN_S` (default 900 s), one bucket shared by resync and recover; both are admin-only + CSRF.
   - `wa-name-repair`: 1 / 120 s. `wa-search`: 6, 1/s. `wa-chat-search`: 20, 4/s.
-  - `news-refresh`: 3, 1/min.
+  - `news-refresh`: 3, 1/min. `ai-improve`: 10, then 1 per 5 s (each call is a paid Claude API request).
   - Inventory: `docs/PROJECT_AND_RATE_LIMITING.md`.
 - **Inbox JID filter:**
   - Only `@s.whatsapp.net` and `@g.us` become chats.
@@ -210,6 +211,11 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 - **Profile photos:** user pictures go through `queryUserPictureUrl` (`avatars.js`), not `sock.profilePictureUrl`. Baileys rc13 misplaces the privacy token and WhatsApp never answers, so every contact photo silently timed out. Remove the workaround when Baileys is upgraded to rc14+. Picture changes arrive as `contacts.update` with `imgUrl: "changed" | "removed"` and are fetched with `force`; a 404 clears the photo. Details: ARCHITECTURE.md §6.5.
 - **Group members' phone numbers** come from Baileys 7's `participant.phoneNumber` (`normalizeGroupMeta` in `src/whatsapp/db.js`). Baileys 7 has no `participant.jid`; reading it left every LID member nameless ("WhatsApp user ####"). Raw Baileys metadata is `{ id, phoneNumber }` and the stored rows are `{ jid, pn }`; `_indexGroupMetaParticipants` takes both.
 - **News module never imports Baileys or server.js.** Its only outbound path is `sessionManager.sendText`, and all of its routes are admin-only.
+- **AI is suggestion-only and never sends.** `/api/ai/improve` (`backend/src/ai/`) only returns rewritten text for the composer; the agent's Send is the only send path. It imports nothing from WhatsApp/notifications/presence, never logs the draft or result, and is off (button hidden) while `ANTHROPIC_API_KEY` is empty.
+  - Routes: `GET /api/ai/config` (`{ improve, styles }`, auth only) and `POST /api/ai/improve` (`{ text, keep[], mode: "fix"|"professional", style? }`, auth + CSRF + `ai-improve` limiter, any role). `fix` corrects English and keeps length; `professional` rewrites in one of `PRO_STYLES` (ids `concise|medium|detailed|formal|friendly|structured`; array order is the menu order, missing `style` means `formal`), picked from the list under **Professional** in the composer menu. Frontend client: `frontend/lib/ai.ts`.
+  - Links and tracked `@Name` mentions are masked as `[[n]]`. A changed placeholder or number gets one retry, then the backend rejects the rewrite (422 `ai_output_rejected`; also on `stop_reason: max_tokens`). Keep those guards if you touch the prompt.
+  - Defaults `claude-haiku-5-5`, effort `low`, 15 s timeout, 2000-char drafts; override with `AI_IMPROVE_{MODEL,EFFORT,TIMEOUT_MS,MAX_CHARS}`. `max_tokens` is fixed at 4096 because adaptive thinking counts toward it; don't shrink it.
+- **Chat look follows WhatsApp Web** (ARCHITECTURE.md §12.8 *WhatsApp look*): emoji come from the vendored `"WA Emoji"` font (`app/emoji-font.css`), which must stay **last** in every font stack or digits render as emoji keycaps; bubble time/ticks go through `BubbleMeta` with its invisible trailing spacer; the composer is one pill on the wallpaper. Colours stay tokens (`--wa-composer`, `--wa-bubble-shadow`, `--wa-attach-*`).
 - **Native shells load the live site.** A VPS deploy updates the APK and the desktop app. Only native-config or native-code changes need a rebuild. On native Android, Enter inserts a newline (an `isNativeApp()` branch); don't unify it with web.
   - The WebView ignores `<a download>`: `frontend/android/.../MainActivity.java` registers a `DownloadListener` that hands http(s) URLs to `DownloadManager` with the WebView cookie (so auth-gated `/media` works). `blob:`/`data:` downloads (e.g. the CSV export) only show a "save from a browser" toast.
 
@@ -238,9 +244,10 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 - **`/api/whatsapp/repair` is destructive** (admin + CSRF). For `credsless_connected` / `logged_out_pending_repair` it calls `sessionManager.destroy()`, which wipes creds, chats, messages and contacts, and forces a fresh QR.
 - **The auto-backfill fires 12 s after *every* successful connect**, including reconnects and boot resume: `runManualSync` (7-day cutoff, 200-message pages, up to 10 pages per chat) over all anchored chats.
 - **`<cwd>/logs/edit-debug.jsonl` (`backend/logs/` under PM2 and `npm run dev`) is an opt-in Baileys event firehose** (`WA_EDIT_DEBUG=1`). It appends synchronously (`appendFileSync`) on the hot event path for every event, so enable it only while diagnosing edits, then turn it off.
-- **`releases/` holds tracked binaries:** `4XBO-Support-1.0.1-release.apk` (versionCode 2, the download listener; rebuilt 2026-10-15 and signed with the same `4xbo-release.keystore` certificate as 1.0.0, SHA-256 `a9269727…f9393`) and `4XBO-Support_1.0.0_x64-setup.exe` (no desktop change since). Rebuild and replace after a native change; one file per platform, don't add more binaries casually.
+- **`releases/` holds tracked binaries:** `4XBO-Support-1.0.2-release.apk` (versionCode 3; signed with the same `4xbo-release.keystore` certificate as 1.0.0/1.0.1, SHA-256 `a9269727…f9393`) and `4XBO-Support_1.0.0_x64-setup.exe`. Rebuild and replace after a native change; one file per platform, don't add more binaries casually. Bump `versionCode`/`versionName` in `frontend/android/app/build.gradle`, and the desktop version in all of `desktop/package.json`, `desktop/src-tauri/{Cargo.toml,tauri.conf.json}` (+ both lockfiles).
+  - **Desktop version lag:** `desktop/package.json` / `Cargo.toml` / `tauri.conf.json` already say `1.0.1`, but no 1.0.1 installer was ever built — `desktop/src-tauri/target/release/bundle/` and `releases/` still hold the 2026-09-19 `1.0.0` exe, and `desktop/src/` + `src-tauri/` sources are unchanged since. Either build and publish 1.0.1 or don't bump further on top of it.
   - APK build on this box: `JAVA_HOME` points to a JDK that is no longer installed, so pass the installed one for the command (`JAVA_HOME='C:\Program Files\Microsoft\jdk-21.0.12.8-hotspot' ./gradlew.bat assembleRelease --no-daemon` from `frontend/android/`, after `npm --prefix frontend run cap:sync`). `apksigner.bat` breaks on the space in the user folder; run `java -jar <build-tools>/lib/apksigner.jar verify --print-certs` instead and check the certificate matches before replacing the APK.
-  - Desktop build on this box: Git's `C:\Program Files\Git\usr\bin\link.exe` comes first on `PATH` and shadows the MSVC linker, so `npm --prefix desktop run build` fails to link from a plain shell. Run it from a shell that first calls `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"` (cmd.exe), then `npm run build` in `desktop/`. Installers land in `desktop/src-tauri/target/release/bundle/{msi,nsis}/`.
+  - Desktop build on this box: Git's `C:\Program Files\Git\usr\bin\link.exe` comes first on `PATH` and shadows the MSVC linker, so `npm --prefix desktop run build` fails to link from a plain shell. Run it from a shell that first calls `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"` (cmd.exe), then `npm run build` in `desktop/`. `desktop\_build_msvc.cmd` (untracked helper) does exactly that. Installers land in `desktop/src-tauri/target/release/bundle/{msi,nsis}/`.
 - **`/media/*` requires auth.** `<img src="/media/…">` works only through the cookie-forwarding rewrite; hot-links get 401.
 - **The upload cap is `UPLOAD_MAX_BYTES`, and the whole file is buffered in RAM per send.** The code default is 200 MiB, but `.env.example` pins 25 MiB (`26214400`), so a `.env` copied from it gets 25 MiB; check the real `.env`. The company send route has no file-type allow-list: anything sends, and non-media goes as a document. The legacy server.js `/send/media` route still returns 415 for non-image/non-allow-listed docs.
 - **`voice_transcode_failed` does not abort the send.** The raw WebM bytes go out labelled Ogg, which risks WhatsApp's corrupt-audio error.
@@ -274,7 +281,7 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 **Backend routers**
 - `company-routes.js` (primary inbox REST) plus `{collab,support,canned,profile,export,maintenance}-routes.js` and `routes.js` (legacy) under `backend/src/whatsapp/`. See §7.
 - `backend/src/routes/{system,agent-performance}.js`.
-- `backend/src/issues/*`, `backend/src/news/*`.
+- `backend/src/issues/*`, `backend/src/news/*`, `backend/src/ai/{improve,routes}.js` (AI Improve).
 
 **Backend notifications, auth, realtime**
 - `backend/src/notifications/{service,push,push-routes,fcm,db,routes}.js`: `fanOutWebPush` / `fanOutFcm` are private to `service.js`, and `fcm.js` holds the FCM sender and schema.

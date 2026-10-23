@@ -150,6 +150,17 @@ export function useChats(opts: { sessionId: string | null; enabled: boolean }) {
     [sessionId, refetch]
   );
 
+  // `reset` = the session's data was wiped (a different number paired, or
+  // the phone logged the device out). Reload so the old account's chats go.
+  useSocketEvent<{ sessionId?: string; reason?: string }>(
+    "reset",
+    () => {
+      if (!sessionRef.current) return;
+      refetch();
+    },
+    [sessionId, refetch]
+  );
+
   // Avatar update lands when avatars.js downloads a fresh profile
   // picture (first sight, 24h refresh, lazy on-open, or admin re-sync).
   // Patch the chat row in place so the sidebar swaps from initials to

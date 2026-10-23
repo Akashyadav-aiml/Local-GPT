@@ -197,6 +197,21 @@ export function chatInitials(label: string | null | undefined): string {
 }
 
 /**
+ * True when a mention token is the company's own number: either the token is
+ * the phone digits, or the server resolved it (e.g. from the company's LID)
+ * to that phone. WhatsApp shows such a tag as "@You".
+ */
+export function isSelfMention(
+  digits: string,
+  resolvedPhone: string | null | undefined,
+  selfDigits: string | null | undefined,
+): boolean {
+  if (!selfDigits) return false;
+  if (digits === selfDigits) return true;
+  return !!resolvedPhone && resolvedPhone.replace(/\D/g, "") === selfDigits;
+}
+
+/**
  * Pure-string pass that rewrites WhatsApp mention tokens ("@<digits>")
  * into a display form. When the optional `mentions` array is supplied
  * (server-resolved contact rows keyed by digit string), the resolved
@@ -205,6 +220,7 @@ export function chatInitials(label: string | null | undefined): string {
  * phone-only behavior unchanged.
  *
  * Per-token priority (mirrors db.js getMessages.mentions COALESCE):
+ *   0. the company's own number (`selfDigits`) → "@You"
  *   1. mentions[digits].name             → "@<Name>"
  *      (custom_name → saved → push_name → verified_name → notify)
  *   2. mentions[digits].phone            → "@+<real phone>"
@@ -218,11 +234,13 @@ export function chatInitials(label: string | null | undefined): string {
 export function renderMentionedText(
   text: string | null | undefined,
   mentions?: Array<{ digits: string; name: string | null; phone?: string | null }>,
+  selfDigits?: string | null,
 ): string {
   if (!text) return "";
   return text.replace(/@(\d{8,15})\b/g, (raw, digits) => {
     if (digits.startsWith("120363")) return raw;
     const resolved = mentions?.find((x) => x.digits === digits);
+    if (isSelfMention(digits, resolved?.phone, selfDigits)) return "@You";
     if (resolved?.name) return `@${resolved.name}`;
     if (resolved?.phone) return `@${resolved.phone}`;
     const formatted = formatPhoneNumber(digits);
@@ -308,14 +326,17 @@ export function prettifyMediaMarker(text: string): string {
  *
  * Empty input → empty string. Pure function. No state, no fetch.
  */
-export function formatMessagePreview(opts: {
-  lastMessage?: string | null;
-  lastMentions?: Array<{ digits: string; name: string | null }>;
-  lastFromMe?: boolean;
-  isGroup?: boolean;
-  lastSenderName?: string | null;
-}): string {
-  const withMentions = renderMentionedText(opts.lastMessage || "", opts.lastMentions);
+export function formatMessagePreview(
+  opts: {
+    lastMessage?: string | null;
+    lastMentions?: Array<{ digits: string; name: string | null; phone?: string | null }>;
+    lastFromMe?: boolean;
+    isGroup?: boolean;
+    lastSenderName?: string | null;
+  },
+  selfDigits?: string | null,
+): string {
+  const withMentions = renderMentionedText(opts.lastMessage || "", opts.lastMentions, selfDigits);
   const body = prettifyMediaMarker(withMentions);
   if (!body) return "";
   if (opts.lastFromMe) return `You: ${body}`;

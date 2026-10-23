@@ -943,9 +943,136 @@ router.get(
 
 const GROUP_REFRESH_MS = 6 * 60 * 60 * 1000;
 
-// Mention-able members for a group — sourced from the chat's actual message
-// senders (reliable name + JID), used to populate the composer @mention picker.
-// Additive + read-only; does NOT touch the /groups/:groupId/info drawer route.
+// Resolve a group's metadata participants to display rows: saved/push names,
+// LID→PN via the Signal store, phone, avatar, admin flags. Shared by the info
+// drawer and the composer @mention picker so both name members the same way.
+// Returns the participants plus any LID→PN pairs the Signal store just taught
+// us (the info route persists those).
+async function resolveGroupParticipants(sess, groupId, meta) {
+  // Resolve each member with the SAME priority used across the app
+  // (custom_name -> saved name -> pushName -> verified_name -> notify ->
+  // phone). Group metadata now carries the participant's phone JID (p.pn) and
+  // self-reported WA names (p.name/p.notify/p.verifiedName) straight from
+  // Baileys, so we look up the contacts table by BOTH the phone JID and the
+  // (possibly @lid) participant JID, then fall back to the names Baileys gave
+  // us, then to the real phone. The live lidToPn cache is only a last-resort
+  // mapping for metadata that predates the p.pn field. No new resolver logic.
+  const lidToPn = sessionManager.get(sess.id)?.lidToPn;
+
+  // Ask Baileys' Signal LID<->PN store for every participant that group
+  // metadata left without a phone. This is what turns a privacy-LID member
+  // from "no number at all" into a real +number: `p.pn` is null for anyone
+  // who has never messaged us, and the Signal store is the only source that
+  // knows the mapping. Best-effort and batched; unresolved LIDs simply stay
+  // numberless, exactly as before.
+  const unmappedLids = meta.participants
+    .filter((p) => !p.pn && p.jid && p.jid.endsWith("@lid"))
+    .map((p) => p.jid);
+  let resolvedLidPn = new Map();
+  if (unmappedLids.length) {
+    resolvedLidPn = await sessionManager
+      .resolveLidsToPns(sess.id, unmappedLids)
+      .catch(() => new Map());
+  }
+
+  const pnJidOf = (p) =>
+    p.pn || resolvedLidPn.get(p.jid) || (lidToPn && lidToPn.get(p.jid)) || null;
+
+  const lookup = new Set();
+  for (const p of meta.participants) {
+    if (p.jid) lookup.add(p.jid);
+    const pn = pnJidOf(p);
+    if (pn) lookup.add(pn);
+  }
+  const jids = [...lookup];
+  let contactsByJid = new Map();
+  if (jids.length && pool) {
+    const placeholders = jids.map((_, i) => `$${i + 2}`).join(",");
+    const { rows } = await pool.query(
+      `SELECT jid, custom_name, name, push_name, verified_name, notify, phone, avatar_url
+         FROM contacts
+        WHERE session_id = $1 AND jid IN (${placeholders})`,
+      [sess.id, ...jids]
+    );
+    contactsByJid = new Map(rows.map((r) => [r.jid, r]));
+  }
+
+  // Most-recent WhatsApp pushName per participant, harvested from this group's
+  // messages. This is where the real names live for LID-only participants that
+  // have no saved contact row — without it they resolve to "Unknown". Read-only;
+  // does not change membership, schema, or the response shape.
+  let pushNameByJid = new Map();
+  if (jids.length && pool) {
+    const placeholders = jids.map((_, i) => `$${i + 3}`).join(",");
+    const { rows } = await pool.query(
+      `SELECT DISTINCT ON (sender) sender AS jid, push_name
+         FROM messages
+        WHERE session_id = $1 AND chat_id = $2
+          AND sender IN (${placeholders})
+          AND push_name IS NOT NULL AND push_name <> ''
+        ORDER BY sender, ts DESC`,
+      [sess.id, groupId, ...jids]
+    );
+    pushNameByJid = new Map(rows.map((r) => [r.jid, r.push_name]));
+  }
+
+  // The company number itself is a member too; WhatsApp labels it "You".
+  const selfDigits = String(sess.phoneNumber || "").split(/[:@]/)[0] || null;
+  const participants = meta.participants.map((p) => {
+    const pnJid = pnJidOf(p);
+    const c =
+      contactsByJid.get(p.jid) || (pnJid ? contactsByJid.get(pnJid) : null) || {};
+    // Only derive a phone local-part from a real PN JID (s.whatsapp.net).
+    // The `@lid` namespace carries WhatsApp's privacy aliases — those
+    // digits are NOT a phone number and surfacing them as one paints a
+    // fake `+<lid-digits>` under the member name (see Contact Info
+    // drawer regression). When no PN mapping is known, leave the field
+    // null so the UI just shows the saved/push name without a phone
+    // line; the member still has the LID-keyed contact row for any
+    // future PN backfill.
+    // `.split(":")` is load-bearing: a PN JID can carry a device suffix
+    // (`919670674595:0@s.whatsapp.net`). Keeping it turns a 12-digit number
+    // into a 13-digit one, and formatPhoneNumber strips the colon rather
+    // than the device, silently rendering somebody else's number.
+    const phoneLocal = pnJid
+      ? String(pnJid).split("@")[0].split(":")[0]
+      : null;
+    // Latest pushName this participant used in the group (either JID form).
+    const msgPushName =
+      pushNameByJid.get(p.jid) || (pnJid ? pushNameByJid.get(pnJid) : null);
+    return {
+      jid: p.jid,
+      phoneNumber: c.phone || phoneLocal,
+      // Resolution order: saved contact name -> contact pushName -> message
+      // pushName (the reliable source for LID-only members) -> verified/notify
+      // -> Baileys-attached member names -> null (UI then falls back to phone,
+      // and only "Unknown" when there is genuinely no identity at all).
+      displayName:
+        c.custom_name || c.push_name || msgPushName || c.name ||
+        c.verified_name || c.notify ||
+        p.name || p.notify || p.verifiedName || null,
+      profilePhotoUrl: c.avatar_url || null,
+      // Additive: the @s.whatsapp.net JID to rename this member by (their PN
+      // form; null when only a privacy LID is known — the UI then hides the
+      // rename control). Consumed by the admin per-member custom-name control
+      // via the EXISTING PUT /contacts/:jid/name route; custom_name already
+      // wins in this list and in chat bubbles, so no resolver logic changes.
+      pnJid:
+        p.jid && p.jid.endsWith("@s.whatsapp.net") ? p.jid : pnJid || null,
+      isAdmin: !!p.isAdmin,
+      isSuperAdmin: !!p.isSuperAdmin,
+      isSelf: !!selfDigits && phoneLocal === selfDigits,
+    };
+  });
+  return { participants, resolvedLidPn };
+}
+
+// Mention-able members for a group, for the composer @mention picker:
+// people who have sent messages here first (their JID + name are proven by
+// real traffic), then every other current participant from group metadata,
+// resolved like the info drawer. Without the second part a member who has
+// never posted could not be tagged at all. The company number is excluded,
+// as is a member with neither a name nor a phone. Read-only.
 router.get(
   "/groups/:groupId/mention-members",
   requireAuth(),
@@ -956,16 +1083,54 @@ router.get(
     // Mentions only make sense in groups → empty for 1-to-1 chats.
     if (!groupId.endsWith("@g.us")) return res.json([]);
     const senders = await getChatWaSenders(sess.id, groupId);
-    res.json(
-      senders
-        .filter((s) => s.jid && s.displayName)
-        .map((s) => ({
-          jid: s.jid,
-          displayName: s.displayName,
-          phoneNumber: s.phone || (s.jid.includes("@s.whatsapp.net") ? s.jid.split("@")[0] : null),
-          profilePhotoUrl: s.avatarUrl,
-        }))
-    );
+    const out = [];
+    const seen = new Set();
+    const digitsOf = (jid) => String(jid || "").split("@")[0].split(":")[0];
+    for (const s of senders) {
+      if (!s.jid || !s.displayName) continue;
+      const phoneNumber =
+        s.phone || (s.jid.includes("@s.whatsapp.net") ? digitsOf(s.jid) : null);
+      out.push({
+        jid: s.jid,
+        displayName: s.displayName,
+        phoneNumber,
+        profilePhotoUrl: s.avatarUrl,
+      });
+      seen.add(s.jid);
+      if (phoneNumber) seen.add(phoneNumber);
+    }
+
+    // Cached metadata only; a missing row is fetched once. The info drawer
+    // owns the 6h staleness refresh, and live group events keep it current.
+    let meta = await getGroupMetadata(sess.id, groupId);
+    if (!meta) {
+      meta = await sessionManager.refreshGroupMetadata(sess.id, groupId).catch(() => null);
+    }
+    if (meta?.participants?.length) {
+      const { participants } = await resolveGroupParticipants(sess, groupId, meta);
+      const extra = [];
+      for (const p of participants) {
+        if (p.isSelf) continue;
+        // Tag by the phone JID when known (what the sender list uses); a
+        // privacy-LID member keeps the LID, which WhatsApp also accepts.
+        const jid = p.pnJid || p.jid;
+        if (!jid || !(p.displayName || p.phoneNumber)) continue;
+        if (seen.has(jid) || seen.has(p.jid) || (p.phoneNumber && seen.has(p.phoneNumber))) continue;
+        seen.add(jid);
+        if (p.phoneNumber) seen.add(p.phoneNumber);
+        extra.push({
+          jid,
+          displayName: p.displayName,
+          phoneNumber: p.phoneNumber,
+          profilePhotoUrl: p.profilePhotoUrl,
+        });
+      }
+      extra.sort((a, b) =>
+        (a.displayName || `+${a.phoneNumber}`).localeCompare(b.displayName || `+${b.phoneNumber}`)
+      );
+      out.push(...extra);
+    }
+    res.json(out);
   })
 );
 
@@ -998,123 +1163,9 @@ router.get(
       return res.status(404).json({ error: "group metadata unavailable" });
     }
 
-    // Enrich each participant with contact name + avatar from contacts
-    // table. Single query keyed on the participant JIDs.
-    // Resolve each member with the SAME priority used across the app
-    // (custom_name -> saved name -> pushName -> verified_name -> notify ->
-    // phone). Group metadata now carries the participant's phone JID (p.pn) and
-    // self-reported WA names (p.name/p.notify/p.verifiedName) straight from
-    // Baileys, so we look up the contacts table by BOTH the phone JID and the
-    // (possibly @lid) participant JID, then fall back to the names Baileys gave
-    // us, then to the real phone. The live lidToPn cache is only a last-resort
-    // mapping for metadata that predates the p.pn field. No new resolver logic.
-    const lidToPn = sessionManager.get(sess.id)?.lidToPn;
-
-    // Ask Baileys' Signal LID<->PN store for every participant that group
-    // metadata left without a phone. This is what turns a privacy-LID member
-    // from "no number at all" into a real +number: `p.pn` is null for anyone
-    // who has never messaged us, and the Signal store is the only source that
-    // knows the mapping. Best-effort and batched; unresolved LIDs simply stay
-    // numberless, exactly as before.
-    const unmappedLids = meta.participants
-      .filter((p) => !p.pn && p.jid && p.jid.endsWith("@lid"))
-      .map((p) => p.jid);
-    let resolvedLidPn = new Map();
-    if (unmappedLids.length) {
-      resolvedLidPn = await sessionManager
-        .resolveLidsToPns(sess.id, unmappedLids)
-        .catch(() => new Map());
-    }
-
-    const pnJidOf = (p) =>
-      p.pn || resolvedLidPn.get(p.jid) || (lidToPn && lidToPn.get(p.jid)) || null;
-
-    const lookup = new Set();
-    for (const p of meta.participants) {
-      if (p.jid) lookup.add(p.jid);
-      const pn = pnJidOf(p);
-      if (pn) lookup.add(pn);
-    }
-    const jids = [...lookup];
-    let contactsByJid = new Map();
-    if (jids.length && pool) {
-      const placeholders = jids.map((_, i) => `$${i + 2}`).join(",");
-      const { rows } = await pool.query(
-        `SELECT jid, custom_name, name, push_name, verified_name, notify, phone, avatar_url
-           FROM contacts
-          WHERE session_id = $1 AND jid IN (${placeholders})`,
-        [sess.id, ...jids]
-      );
-      contactsByJid = new Map(rows.map((r) => [r.jid, r]));
-    }
-
-    // Most-recent WhatsApp pushName per participant, harvested from this group's
-    // messages. This is where the real names live for LID-only participants that
-    // have no saved contact row — without it they resolve to "Unknown". Read-only;
-    // does not change membership, schema, or the response shape.
-    let pushNameByJid = new Map();
-    if (jids.length && pool) {
-      const placeholders = jids.map((_, i) => `$${i + 3}`).join(",");
-      const { rows } = await pool.query(
-        `SELECT DISTINCT ON (sender) sender AS jid, push_name
-           FROM messages
-          WHERE session_id = $1 AND chat_id = $2
-            AND sender IN (${placeholders})
-            AND push_name IS NOT NULL AND push_name <> ''
-          ORDER BY sender, ts DESC`,
-        [sess.id, groupId, ...jids]
-      );
-      pushNameByJid = new Map(rows.map((r) => [r.jid, r.push_name]));
-    }
-
-    // The company number itself is a member too; WhatsApp labels it "You".
-    const selfDigits = String(sess.phoneNumber || "").split(/[:@]/)[0] || null;
-    const participants = meta.participants.map((p) => {
-      const pnJid = pnJidOf(p);
-      const c =
-        contactsByJid.get(p.jid) || (pnJid ? contactsByJid.get(pnJid) : null) || {};
-      // Only derive a phone local-part from a real PN JID (s.whatsapp.net).
-      // The `@lid` namespace carries WhatsApp's privacy aliases — those
-      // digits are NOT a phone number and surfacing them as one paints a
-      // fake `+<lid-digits>` under the member name (see Contact Info
-      // drawer regression). When no PN mapping is known, leave the field
-      // null so the UI just shows the saved/push name without a phone
-      // line; the member still has the LID-keyed contact row for any
-      // future PN backfill.
-      // `.split(":")` is load-bearing: a PN JID can carry a device suffix
-      // (`919670674595:0@s.whatsapp.net`). Keeping it turns a 12-digit number
-      // into a 13-digit one, and formatPhoneNumber strips the colon rather
-      // than the device, silently rendering somebody else's number.
-      const phoneLocal = pnJid
-        ? String(pnJid).split("@")[0].split(":")[0]
-        : null;
-      // Latest pushName this participant used in the group (either JID form).
-      const msgPushName =
-        pushNameByJid.get(p.jid) || (pnJid ? pushNameByJid.get(pnJid) : null);
-      return {
-        jid: p.jid,
-        phoneNumber: c.phone || phoneLocal,
-        // Resolution order: saved contact name -> contact pushName -> message
-        // pushName (the reliable source for LID-only members) -> verified/notify
-        // -> Baileys-attached member names -> null (UI then falls back to phone,
-        // and only "Unknown" when there is genuinely no identity at all).
-        displayName:
-          c.custom_name || c.push_name || msgPushName || c.name ||
-          c.verified_name || c.notify ||
-          p.name || p.notify || p.verifiedName || null,
-        profilePhotoUrl: c.avatar_url || null,
-        // Additive: the @s.whatsapp.net JID to rename this member by (their PN
-        // form; null when only a privacy LID is known — the UI then hides the
-        // rename control). Consumed by the admin per-member custom-name control
-        // via the EXISTING PUT /contacts/:jid/name route; custom_name already
-        // wins in this list and in chat bubbles, so no resolver logic changes.
-        pnJid:
-          p.jid && p.jid.endsWith("@s.whatsapp.net") ? p.jid : pnJid || null,
-        isAdmin: !!p.isAdmin,
-        isSuperAdmin: !!p.isSuperAdmin,
-        isSelf: !!selfDigits && phoneLocal === selfDigits,
-      };
-    });
+    // Enrich each participant with contact name, phone and avatar
+    // (resolution order documented on resolveGroupParticipants).
+    const { participants, resolvedLidPn } = await resolveGroupParticipants(sess, groupId, meta);
 
     // Chat-level stats so the drawer can show "X messages", first message
     // ts, last activity. Cheap two-row query.

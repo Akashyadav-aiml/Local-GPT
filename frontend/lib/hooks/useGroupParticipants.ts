@@ -1,11 +1,10 @@
 // WhatsApp-style group mentions: supplies the composer @mention picker with the
-// real members of the current WhatsApp group — the people who have actually
-// sent messages in it, with their resolved names + valid participant JIDs.
+// members of the current WhatsApp group, with resolved names + valid JIDs.
 //
-// Source = GET /api/wa/company/groups/:groupId/mention-members (message senders).
-// We deliberately do NOT use group_metadata.participants: in practice it is
-// frequently incomplete and LID-only with unresolved names, so it can't offer a
-// named, JID-bearing "Akash Yadav". For 1-to-1 chats (not "@g.us") the picker is
+// Source = GET /api/wa/company/groups/:groupId/mention-members: people who have
+// sent messages in the group first, then every other participant from group
+// metadata (resolved like the group-info drawer), so a member who has never
+// posted can still be tagged. For 1-to-1 chats (not "@g.us") the picker is
 // empty by design — mentions only make sense inside groups.
 
 import { useCallback, useEffect, useMemo, useState } from "react";

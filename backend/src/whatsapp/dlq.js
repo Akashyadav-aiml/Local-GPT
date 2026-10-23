@@ -50,6 +50,18 @@ async function ensureDir() {
   await initPromise;
 }
 
+// Session id -> cutoff (ms). A session's entries written at or before its
+// cutoff came from a WhatsApp account that is no longer paired (a DIFFERENT
+// number took over the session); replaying them would put the old account's
+// messages into the new account's inbox. Checked by replayDlq too, so a replay
+// that read the file before discardSessionDlq rewrote it still archives them.
+const _discardBefore = new Map();
+
+function writtenBeforeAccountChange(entry) {
+  const cutoff = _discardBefore.get(entry.sessionId);
+  return cutoff != null && (Number(entry.createdAt) || Number(entry.firstSeenAt) || 0) <= cutoff;
+}
+
 /**
  * Append one entry to the DLQ. Never throws back to the caller — DLQ
  * write itself failing is logged as `dlq_write_failed_critical` but the
@@ -157,6 +169,13 @@ export async function replayDlq(sessionManager) {
     if (typeof entry.attemptCount !== "number") {
       entry.attemptCount = 0;
     }
+    if (writtenBeforeAccountChange(entry)) {
+      deadLines.push(
+        JSON.stringify({ ...entry, archivedAt: now, archivedReason: "account_changed" })
+      );
+      archived++;
+      continue;
+    }
     // Retire entries that have either exhausted the retry budget or sat
     // in the DLQ longer than DLQ_MAX_AGE_MS. Both conditions catch the
     // permanently-unreplayable case (session row deleted, message format
@@ -249,4 +268,52 @@ export async function replayDlq(sessionManager) {
     archived,
     remaining: stillFailed.length,
   };
+}
+
+/**
+ * Archive every queued entry of `sessionId` to inbound.dead.jsonl (reason
+ * "account_changed"). Called when a different phone number pairs onto the
+ * session. Never throws; returns how many entries were archived.
+ */
+export async function discardSessionDlq(sessionId) {
+  const now = Date.now();
+  _discardBefore.set(sessionId, now);
+  try {
+    let text;
+    try {
+      text = await fsp.readFile(DLQ_FILE, "utf8");
+    } catch (e) {
+      if (e.code === "ENOENT") return 0;
+      throw e;
+    }
+    const keep = [];
+    const dropped = [];
+    for (const raw of text.split("\n").filter(Boolean)) {
+      let entry;
+      try {
+        entry = JSON.parse(raw);
+      } catch {
+        keep.push(raw); // replayDlq owns corrupt-line handling
+        continue;
+      }
+      if (entry.sessionId === sessionId && writtenBeforeAccountChange(entry)) dropped.push(entry);
+      else keep.push(raw);
+    }
+    if (!dropped.length) return 0;
+    const tmp = DLQ_FILE + ".tmp";
+    await fsp.writeFile(tmp, keep.length ? keep.join("\n") + "\n" : "", "utf8");
+    await fsp.rename(tmp, DLQ_FILE);
+    await fsp.appendFile(
+      DLQ_DEAD_FILE,
+      dropped
+        .map((e) => JSON.stringify({ ...e, archivedAt: now, archivedReason: "account_changed" }))
+        .join("\n") + "\n",
+      "utf8"
+    );
+    logger.warn({ sessionId, archived: dropped.length }, "dlq_discarded_account_changed");
+    return dropped.length;
+  } catch (e) {
+    logger.error({ err: e?.message, sessionId }, "dlq_discard_failed");
+    return 0;
+  }
 }

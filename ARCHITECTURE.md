@@ -159,6 +159,7 @@ Frontend libraries already vendored (prefer before adding new): `sonner` (toasts
 │       ├── notifications/       # service (shouldNotify/evaluatePushPolicy/maybeEmitNotification), db, routes, push, push-routes, fcm
 │       ├── issues/              # Issues board (db, routes) — §14
 │       ├── news/                # Forex News (db, routes, service) — §15
+│       ├── ai/                  # AI "Improve" writing help (improve, routes) — §12.9
 │       └── whatsapp/            # the WhatsApp engine + all wa/* routers (see §6, §7)
 │
 ├── frontend/                    # Next.js 14 App Router
@@ -280,7 +281,11 @@ One `sessionManager` is shared by every WA router. It is **multi-tenant by `sess
 - **Group metadata:** `NodeCache` (5 min TTL), refreshed on `groups.update` / `group-participants.update`.
 - **Message retry / poll decrypt:** `getMessage` callback backed by `getMessageRaw(sessionId, jid, id)`.
 - **Reconnect:** exponential backoff 2 s → 60 s with jitter (`wa_reconnect_scheduled/_firing/_failed`).
-- **Identity change:** on `connection.open`, if `sock.user.id` ≠ stored phone → `purgeSessionData` before persisting the new number (handles phone swap).
+- **Identity change** (a different number pairs onto the company session): on `connection.open`, if `sock.user.id` ≠ stored phone, in order:
+  - `purgeSessionData` (chats, messages → receipts, contacts) + `purgePriorAccountState` (`group_metadata`, `wa_message_secrets`, `conversation_locks`, `chat_user_prefs`) + `_resetAccountCaches()` (all in-memory name / LID↔PN / group / secret maps).
+  - `discardSessionOutbox` / `discardSessionDlq` archive the old account's queued sends and inbound retries to the `.dead.jsonl` files with `archivedReason: "account_changed"`; a per-session cutoff makes a concurrently running drain/replay archive them too, so nothing is sent from (or written into) the new number.
+  - Store the new phone and profile name (`device_name` is overwritten even with null), then emit `reset`; `CompanySessionProvider` refetches on `reset` and on every `status` connect, `useChats` refetches on `reset`.
+  - **Kept on purpose:** internal notes, chat tags, customer profiles and Forex News target groups (business data; re-point News groups by hand).
 - **Anti-ban / privacy:**
   - `markOnlineOnConnect: true`. It is required so WhatsApp streams contact typing presence for `wa:typing`, and it means the number shows as online to contacts.
   - `sock.rejectCall` on every call offer.
@@ -699,7 +704,7 @@ Branded route loading is centralized in `RouteLoader` (anti-flicker delay) via p
   - `ChatList`, `ChatPanel`, `ChatHeaderMenu` (admin-only chat rename).
   - `ContactInfoPanel`, including a tabbed **Media / Docs / Links** panel (`MediaLinksDocs`). It is fed by `GET /api/wa/company/contacts/:chatId/info` (`recentMedia`, `recentDocs`, `recentLinks`, `mediaCount`, `docCount`).
     - **Group members:** tapping a member opens a WhatsApp-style **Message / View** menu (not for "You", nor for members whose number WhatsApp hides). Both call the widget's `openMemberChat`, which hits `POST /api/wa/company/chats/:chatId/open`: a bare `ensureChat` (no WhatsApp traffic) that also copies a cached contact photo onto the new chat row. The widget keeps the returned row as `openedChat`, because 1:1 chats with no message are not listed (`getAllChats`, and `applyDelta` in `useChats` applies the same rule to `chat:update`, so an opened-but-empty chat never appears in other agents' lists). "View" also reopens Contact info for that person via `showInfoAfterSwitchRef`. The chat joins the list with its first message.
-  - `MessageSearchPanel` (in-chat search) and `MediaViewer` (lightbox).
+  - `MessageSearchPanel` (in-chat search) and `MediaViewer` (lightbox). The viewer portals to `<body>`, takes any `ViewerItem` (a `Message` subset), and claims Escape (`preventDefault`) so closing it never also closes the chat or panel behind it. Contact info's Media tab wraps its grid in its own `MediaViewerProvider`, so tiles open in-app (←/→ across that tab) instead of a new browser tab.
   - `EmojiPicker`: custom, with data from `@emoji-mart/data`. `@emoji-mart/react`'s `<Picker>` is still a dependency but no longer rendered.
   - `mentions/{MentionDropdown, MentionInputOverlay, MentionRenderer}`, `inbox/{FilterBar, BulkActionBar}`, `QRLogin`.
 - **Presence/notifications:** `PresenceCard`, `PresenceIndicator`, `NotificationSettings` (holds the "Mobile push" / "Enable notifications" UI), `Avatar`.
@@ -810,6 +815,20 @@ Four surfaces that landed together (`ea8e328` + `fbca29a`); all are UI/route add
 - **Contact typing indicator** — `useWaTyping` (`frontend/lib/hooks/useWaTyping.ts`) subscribes **once, chat-list-wide** (the sidebar must show "X is typing…" for chats that aren't open) to the `wa:typing` socket event, and sweeps on a 1s tick against each entry's `until` so a lost "paused" packet, a closed socket, or a backend restart clears the bubble on its own. Purely ephemeral — nothing persisted. Sibling of `useTypingIndicator` (teammates, `AGENT_TYPING`); don't merge them.
 - **The pairing splash is keyed on `paired`, not `connected`.** Reads are DB-backed (`/chats` and `/messages` carry no `requireCompanyConnected`), so a two-second socket drop must leave the inbox up — keying it on `connected` blanked the whole inbox and falsely told the user an admin had to re-scan a QR. `ConnectionBanner` covers the gap.
 
+#### WhatsApp look (bubbles, emoji, composer)
+- **Emoji font:** `app/emoji-font.css` declares `"WA Emoji"` — Noto Color Emoji (SIL OFL, vendored in `public/fonts/noto-color-emoji/`, 11 `unicode-range` chunks, ~2 MB total, the browser fetches only the chunks in use). It is the **last** family in the body and Tailwind `sans` stacks, so text and digits never come from it; emoji do instead of Windows' Segoe UI Emoji, whose side bearings put a gap between every emoji. `size-adjust: 118%` draws inline emoji a size above the text; `tech(color-COLRv1)` makes Safari skip the face and keep Apple's emoji. The picker (`EmojiPicker`) renders `e.native` with the same stack, so it matches the bubbles.
+- **Jumbo emoji:** `jumboEmojiCount` (grapheme count via `Intl.Segmenter`, every grapheme must hold `\p{Extended_Pictographic}` / a regional indicator / a keycap) — a text bubble of only 1/2/3 emoji renders at 36/30/26 px.
+- **Bubble meta:** the time + ticks (`BubbleMeta`) sit absolute in the bubble's bottom-right; an `invisible select-none` copy at the end of the text reserves its width, so short messages keep time on the last text line (WhatsApp's trailing-spacer trick). Caption-less media keep the flex row under the media. Padding `6/7/8/9` px and `--wa-bubble-shadow` match WhatsApp Web. `formatMessageTime` uppercases the day period whatever the locale prints ("5:09 PM").
+- **Composer:** the bar is `wa-chat-bg` (wallpaper) holding one rounded pill (`--wa-composer`: white light / `#2A3942` dark) with attach → emoji → text box → AI → mic (plain icon) or green send. Reply preview and canned matches are cards on the same wallpaper; the attach menu uses the AI menu's card style with WhatsApp's document/media/audio colours (`--wa-attach-*`).
+
+### 12.9 AI "Improve" (composer writing help)
+An agent can turn a rough draft into clear, professional English before sending it. **Suggestion only**: nothing in this path sends a WhatsApp message; the result replaces the composer `text` and the agent presses Send as usual. Plan and rationale: `docs/ai-improve-text.md`.
+
+- **Backend** — `backend/src/ai/{improve,routes}.js`, mounted at `/api/ai`. Self-contained: imports nothing from WhatsApp, notifications or presence, owns no tables. `GET /config` (any authed user) → `{ improve, styles: [{ id, label }] }`; `POST /improve` (any authed user, CSRF, limiter `ai-improve` 10 burst / 0.2 per s per user) `{ text, keep[], mode?: "fix"|"professional", style? }` → `{ text, changed, mode, style }`. A changed placeholder or number gets one retry before the 422. Calls the Claude Messages API with Node `fetch` (`AI_IMPROVE_MODEL`, default `claude-haiku-5-5`; `output_config.effort` `AI_IMPROVE_EFFORT`, default `low`; `max_tokens` 4096 because adaptive thinking counts toward it; `AI_IMPROVE_TIMEOUT_MS` 15 s).
+- **On/off** — `ANTHROPIC_API_KEY` present or not. No key: `/config` says `false`, the button never renders, `/improve` returns 503 `ai_not_configured`. Read at boot from `backend/.env`.
+- **Guards** — links and the tracked `@DisplayName` mentions (`keep`) are swapped for `[[n]]` placeholders before the call and restored after. The rewrite is rejected (422 `ai_output_rejected`) if any placeholder count changes, any number differs (multiset compare), the output is empty, more than ~2× longer, or cut off at `max_tokens`. Drafts over `AI_IMPROVE_MAX_CHARS` (2000) → 400 `text_too_long`; a draft that itself contains `[[n]]` → 400 `unsupported_text`. Upstream errors → 502 `ai_upstream_failed`, timeout → 504 `ai_timeout`. The draft and result are **never logged**: only lengths, timing, model and reason.
+- **Frontend** — `frontend/lib/ai.ts` (`aiConfig()` caches `/config` — `{ improve, styles }` — per tab, not on failure; `improveDraft()`), and in `ChatPanel.tsx` a Sparkles button between the composer and Send, shown when the key is on, the recorder is idle, the draft is non-empty and no canned-reply match is open. It opens a menu: **Fix**, and **Professional**, which expands in place into every style from `/config` in `PRO_STYLES` order (Short, Medium, Long, Formal, Friendly, Points); the applied style shows a check. While the last professional result is still untouched in the box, picking another style rewrites the agent's original draft, not the AI output. The handler drops the result if the chat changed (`chatIdRef`) or the agent kept typing (`textRef`), shows "Looks good already" / "<Style>: no change needed" for `changed: false`, and otherwise replaces the draft silently (no success toast, no Undo). Errors leave the draft untouched and branch on `e.body.code` / status 429. Native shells get it with no rebuild.
+
 ---
 
 ## 13. Native shells (Android + Windows)
@@ -830,7 +849,7 @@ Four surfaces that landed together (`ea8e328` + `fbca29a`); all are UI/route add
 - Auto-updater is **not** enabled (needs signing keys + a release endpoint); `desktop/README.md` documents the opt-in steps.
 
 ### 13.3 Prebuilt binaries (`releases/`)
-`releases/4XBO-Support-1.0.1-release.apk` (versionCode 2, rebuilt 2026-10-15 with the same signing certificate) and `releases/4XBO-Support_1.0.0_x64-setup.exe` are **tracked in git** (the installer since commit `c40449f`; there is no `.gitignore` rule for them). Both shells load the live site, so they only need rebuilding, and replacing here, after a native-config change.
+`releases/4XBO-Support-1.0.2-release.apk` (versionCode 3, signed with the same certificate as 1.0.0/1.0.1) and `releases/4XBO-Support_1.0.0_x64-setup.exe` are **tracked in git** (the installer since commit `c40449f`; there is no `.gitignore` rule for them). Both shells load the live site, so they only need rebuilding, and replacing here, after a native-config change.
 
 ---
 
@@ -986,6 +1005,9 @@ Full key table:
 | `media_sweep_would_delete` | INFO | dry-run candidate (nothing unlinked) | `relUrl`, `bytes` |
 | `media_sweep_skip_no_dir` / `_skip_unreadable` / `_skip_outside_root` / `_unlink_failed` / `_db_reset_failed` / `media_sweep_failed` | WARN/ERROR | one candidate skipped, or the whole pass aborted (never rethrown) | `trigger` (no_dir/unreadable), `rel` (outside_root), `err` |
 | `LONG_DISCONNECT` | WARN | no Baileys event for `WA_LONG_DISCONNECT_MS`, regardless of connected state; fires the `wa_alert` admin banner | `idleMs`, `connected` |
+| `ai_improve_ok` | INFO | `/api/ai/improve` returned a rewrite (§12.9) | `ms`, `inLen`, `outLen`, `model` |
+| `ai_improve_failed` | WARN | Claude API non-2xx, network error or timeout | `status` / `errName` / `timeoutMs`, `model` |
+| `ai_improve_rejected` | WARN | rewrite failed a guard, so the draft was kept | `reason` (`empty`/`too_long`/`placeholder_changed`/`numbers_changed`/`max_tokens`), `model` |
 
 Other boot/ops keys:
 - `boot_resume_failed`, `boot_resume_scan_failed`
@@ -1094,6 +1116,7 @@ Beyond the obvious (`DATABASE_URL`, `AUTH_PEPPER`, `FRONTEND_ORIGIN`, `BOOTSTRAP
 - `AUTH_COOKIE_NAME` — overrides the `portal_session` cookie name.
 - Frontend: `BACKEND_URL` (proxy target; empty means no proxy), `MEET_URL` (`http://127.0.0.1:3100`; empty disables `/meet`), `NEXT_PUBLIC_DISABLE_AUTH`.
 - Meet Scheduler (`MEET_`-prefixed keys in `backend/.env`; this backend ignores them): `MEET_PUBLIC_BASE_URL` (portal origin + `/meet`), `MEET_CLIENT_BASE_URL` (the clients' own address for booking/cancel links; blank = `MEET_PUBLIC_BASE_URL`), `MEET_CRM_API_URL` (portal mode), `MEET_SESSION_SECRET`, `MEET_TOKEN_KEY`, the `MEET_GOOGLE_*` OAuth client vars, `MEET_DB_PATH`. Template: `backend/.env.example`; meanings: `Meet Scheduler/.env.example`.
+- AI Improve (§12.9): `ANTHROPIC_API_KEY` (empty = feature off), `AI_IMPROVE_MODEL` (`claude-haiku-5-5`), `AI_IMPROVE_EFFORT` (`low`), `AI_IMPROVE_TIMEOUT_MS` (15_000), `AI_IMPROVE_MAX_CHARS` (2000).
 - Forex News knobs: §15.
 
 ---
@@ -1156,6 +1179,7 @@ These are the load-bearing rules that keep the system correct under failure and 
 11. **No hardcoded hex** in frontend components — design tokens only.
 12. **Tag colors are app-validated** (`TAG_COLORS`, no DB CHECK). Extend the constant and the frontend palette together.
 13. **Boot order is load-bearing** — Phase 2 schema init order, Phase 4 auto-resume, `jsonErrorFallback` registered last, `HOST=::` dual-stack.
+14. **AI is suggestion-only** — `/api/ai` never sends; the agent's Send button is the only send path for an improved draft, and the draft/result are never logged.
 
 ---
 

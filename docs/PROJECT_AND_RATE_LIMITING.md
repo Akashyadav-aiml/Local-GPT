@@ -117,6 +117,7 @@ fine, because the Baileys constraint forbids a second instance anyway.
 | `wa-name-repair` | **1** | **1/120s** | 1 per 2 minutes | historical sender-name backfill |
 | `wa-maint` | **1** | **1/120s** | 1 per 2 minutes | `/api/whatsapp/{resync,recover}` |
 | `news-refresh` | **3** | **1/60s** | 3 burst, then 1/min | `POST /api/news/refresh` (manual calendar scrape) |
+| `ai-improve` | 10 | 0.2/s | 10 burst, then 1 per 5 s | `POST /api/ai/improve` (paid Claude API call; also capped at 2000 chars / 4096 output tokens / 15 s) |
 
 **`send` covers** (`company-routes.js`): `POST /send/text`, `/send/media`,
 `/send/retry`, `/send/voice`, `/send/contact`, `/send/location`,
@@ -279,6 +280,9 @@ Sorted that way:
 **Protecting someone else's service** (politeness, and staying unblocked)
 The persisted calendar-feed cooldown and the `news-refresh` bucket.
 
+**Protecting the AI bill** (every call is paid)
+The `ai-improve` bucket plus the draft-length, output-token and timeout caps.
+
 **Protecting the WhatsApp account** (ban risk — the existential one)
 `send` bucket · maintenance limiters · news send spacing · media/avatar
 concurrency · presence subscription cap · outbox backoff.
@@ -319,4 +323,5 @@ Login lockout · CSRF · notification throttle.
 | Media / avatar concurrency | `backend/src/whatsapp/{media,avatars}.js` |
 | Client-side 429 handling | `frontend/components/ChatPanel.tsx` (`uploadOneFile`) |
 | News outbound throttle + `news-refresh` bucket | `backend/src/news/{service,routes,db}.js` |
+| `ai-improve` bucket and AI caps | `backend/src/ai/{routes,improve}.js` |
 | Body and upload size | `backend/server.js`, `backend/src/whatsapp/company-routes.js` |

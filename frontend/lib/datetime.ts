@@ -28,11 +28,15 @@ export function formatMessageTime(ts: unknown): string {
   if (!isValidTs(ts)) return "";
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString([], {
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-  });
+  // Uppercase the day period whatever the locale prints ("pm", "p.m.") —
+  // WhatsApp shows "5:09 PM".
+  return d
+    .toLocaleTimeString([], {
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    })
+    .replace(/\b([ap])\.?\s?m\.?/i, (_, p: string) => `${p.toUpperCase()}M`);
 }
 
 /**

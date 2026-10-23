@@ -57,6 +57,8 @@ import Avatar from "./Avatar";
 import MentionDropdown from "./mentions/MentionDropdown";
 import MentionRenderer from "./mentions/MentionRenderer";
 import { Skeleton } from "./ui/Skeleton";
+import { MediaViewerProvider, useMediaViewer, type ViewerItem } from "./MediaViewer";
+import { useCompanySession } from "@/lib/company-session";
 
 type InternalNote = {
   id: number;
@@ -1331,6 +1333,7 @@ function MediaLinksDocs({
   error?: string | null;
 }) {
   const [tab, setTab] = useState<"media" | "docs" | "links">("media");
+  const companySessionId = useCompanySession().state.sessionId || "";
 
   // Each list arrives pre-scoped from the backend with its OWN limit — the
   // filters that used to live here were slicing one shared LIMIT 12, so a
@@ -1341,6 +1344,16 @@ function MediaLinksDocs({
   const media = (info?.recentMedia || []).filter(
     (m) => m.type === "image" || m.type === "video" || m.type === "sticker"
   );
+  // The grid opens the same in-app viewer as the chat (← / → through these
+  // items, Esc closes) instead of sending the file to a new browser tab.
+  const viewerItems: ViewerItem[] = media.map((m) => ({
+    id: m.id,
+    chatId: info?.chatId || "",
+    type: m.type as ViewerItem["type"],
+    mediaUrl: m.mediaUrl,
+    mimetype: m.mimetype,
+    filename: m.filename,
+  }));
   const docs = info?.recentDocs || [];
   const links = info?.recentLinks || [];
 
@@ -1407,40 +1420,39 @@ function MediaLinksDocs({
             // Bucketed by period ("THIS MONTH", "JULY", "MARCH 2025") the way
             // WhatsApp does — an undated wall of thumbnails gives no sense of
             // when anything was shared.
-            <div className="space-y-3">
-              {groupByPeriod(media).map((bucket) => (
-                <div key={bucket.label}>
-                  <div className="text-[11px] font-medium tracking-wide text-wa-text-muted mb-1.5">
-                    {bucket.label}
+            <MediaViewerProvider sessionId={companySessionId} messages={viewerItems}>
+              <div className="space-y-3">
+                {groupByPeriod(media).map((bucket) => (
+                  <div key={bucket.label}>
+                    <div className="text-[11px] font-medium tracking-wide text-wa-text-muted mb-1.5">
+                      {bucket.label}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {bucket.items.map((m) => (
+                        <MediaGridTile
+                          key={m.id}
+                          item={viewerItems.find((v) => v.id === m.id)!}
+                        >
+                          {m.mediaUrl ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={mediaUrl(m.mediaUrl)}
+                              alt=""
+                              loading="lazy"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            // Not cached on disk yet — a placeholder beats a
+                            // broken <img>; the viewer still fetches the file.
+                            <ImageIcon size={20} />
+                          )}
+                        </MediaGridTile>
+                      ))}
+                    </div>
                   </div>
-                  <div className="grid grid-cols-3 gap-1">
-                    {bucket.items.map((m) => (
-                      <a
-                        key={m.id}
-                        href={fileHref(m)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="aspect-square bg-wa-header rounded-md overflow-hidden flex items-center justify-center text-wa-text-muted hover:opacity-90 transition-opacity"
-                      >
-                        {m.mediaUrl ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            src={mediaUrl(m.mediaUrl)}
-                            alt=""
-                            loading="lazy"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          // Not cached on disk yet — a placeholder beats a
-                          // broken <img>, and the tile still opens the file.
-                          <ImageIcon size={20} />
-                        )}
-                      </a>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            </MediaViewerProvider>
           ))}
 
         {tab === "docs" &&
@@ -1499,6 +1511,21 @@ function MediaLinksDocs({
           ))}
       </div>
     </section>
+  );
+}
+
+/** One Media-tab tile: opens the shared in-app viewer, not a new tab. */
+function MediaGridTile({ item, children }: { item: ViewerItem; children: React.ReactNode }) {
+  const viewer = useMediaViewer();
+  return (
+    <button
+      type="button"
+      onClick={() => viewer?.open(item)}
+      aria-label={item.type === "video" ? "Open video" : "Open photo"}
+      className="aspect-square bg-wa-header rounded-md overflow-hidden flex items-center justify-center text-wa-text-muted hover:opacity-90 transition-opacity"
+    >
+      {children}
+    </button>
   );
 }
 

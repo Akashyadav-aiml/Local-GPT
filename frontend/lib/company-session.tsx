@@ -119,8 +119,12 @@ export function CompanySessionProvider({
           ? {}
           : { paired: !!cur.sessionId || !!p?.connected || cur.paired }),
       }));
+      // A (re)connect may be a newly paired number: reload the phone + profile
+      // name the backend stored on connection.open, so everything that shows
+      // or keys on the company number (header, "@You") follows the new one.
+      if (p?.connected) refresh();
     },
-    []
+    [refresh]
   );
 
   useSocketEvent<{ sessionId?: string }>(
@@ -187,4 +191,14 @@ export function useCompanySession(): Ctx {
     };
   }
   return ctx;
+}
+
+/**
+ * Digits of the company WhatsApp number ("919890848294" from
+ * "919890848294:7"), or null before pairing. Mention renderers use it to show
+ * a tag of the company number as "@You", the way WhatsApp labels yourself.
+ */
+export function useSelfDigits(): string | null {
+  const { state } = useCompanySession();
+  return state.phoneNumber ? String(state.phoneNumber).split(/[:@]/)[0] || null : null;
 }

@@ -8,6 +8,7 @@ import { useViewingByChat } from "@/lib/hooks/useViewingByChat";
 import { useWaTyping } from "@/lib/hooks/useWaTyping";
 import { useNotifications } from "@/lib/hooks/useNotifications";
 import Avatar from "./Avatar";
+import { useSelfDigits } from "@/lib/company-session";
 
 function PreviewTick({ status }: { status?: number }) {
   if (status === undefined) return null;
@@ -81,6 +82,8 @@ export default function ChatList({
   // Per-employee unread (from NotificationProvider). Replaces the shared
   // chats.unread for the badge so each agent sees their own count.
   const { unreadByChat } = useNotifications();
+  // Company number, so a tag of it previews as "@You".
+  const selfDigits = useSelfDigits();
   return (
     <div className="flex-1 overflow-y-auto overflow-x-hidden bg-wa-panel">
       {chats.length === 0 && (
@@ -185,7 +188,7 @@ export default function ChatList({
                         <>
                           {c.lastFromMe && <PreviewTick status={c.lastStatus} />}
                           <span className="truncate">
-                            {formatMessagePreview(c)}
+                            {formatMessagePreview(c, selfDigits)}
                           </span>
                         </>
                       )}

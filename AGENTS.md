@@ -59,6 +59,7 @@ Lead non-trivial changes with PLAN / ROOT CAUSE / RISKS / EDGE CASES / ROLLBACK.
 - **Design tokens only:** no hex in components. Use `text-text-*` / `bg-bg-*`.
 - **Schema:** there is no migration tool. Tables are created via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema`. The DB must be UTF8; `safeText` now strips only NUL bytes and lone surrogates.
 - **News module:** never imports Baileys. Its only outbound path is `sessionManager.sendText`, and its routes are admin-only.
+- **AI "Improve" (`backend/src/ai/`):** suggestion-only, never sends, imports no WhatsApp/notification/presence code, never logs the draft. Off while `ANTHROPIC_API_KEY` is empty. Keep the `[[n]]` placeholder and number guards (422 on mismatch).
 
 ## Gotchas (see `CLAUDE.md` → Gotchas)
 - **`backend/server.js` and `backend/db.js` are not valid UTF-8.** grep tools silently return nothing for them. Use `read` with line ranges (`:raw` for db.js), or `grep -a`.
