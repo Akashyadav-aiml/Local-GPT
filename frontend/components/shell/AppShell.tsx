@@ -30,8 +30,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return <>{children}</>;
   }
 
-  const isAdmin = user.role === "admin";
-
   return (
     // `h-[100dvh]` accounts for iOS Safari's URL-bar height swing. Without
     // it, the composer sits below the visible viewport when the bar
@@ -40,7 +38,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     // never bubble its scroll up to the document.
     <div className="app-safe-top flex h-[100dvh] overflow-hidden bg-bg-base">
       <Sidebar
-        isAdmin={isAdmin}
+        role={user.role}
         mobileOpen={mobileOpen}
         onMobileClose={() => setMobileOpen(false)}
       />

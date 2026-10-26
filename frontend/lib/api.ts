@@ -120,6 +120,23 @@ export async function deleteJSON<T>(path: string): Promise<T> {
   return handle<T>(r);
 }
 
+/**
+ * POST JSON, expect a file back (e.g. a PDF). Errors keep handle()'s shape:
+ * a JSON error body becomes the thrown Error with `status` and `body`.
+ */
+export async function postForBlob(path: string, body: unknown): Promise<{ blob: Blob; filename: string | null }> {
+  const r = await fetch(`${API}${path}`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json", ...csrfHeader() },
+    body: JSON.stringify(body ?? {}),
+  });
+  if (!r.ok) return handle<never>(r);
+  const disposition = r.headers.get("content-disposition") || "";
+  const filename = /filename="([^"]+)"/.exec(disposition)?.[1] ?? null;
+  return { blob: await r.blob(), filename };
+}
+
 export async function postForm<T>(path: string, form: FormData): Promise<T> {
   const r = await fetch(`${API}${path}`, {
     method: "POST",

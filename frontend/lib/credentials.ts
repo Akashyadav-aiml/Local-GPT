@@ -1,0 +1,325 @@
+import { deleteJSON, getJSON, patchJSON, postForBlob, postJSON, putJSON } from "./api";
+import type { Role } from "./auth";
+
+// Client credentials (RDP, MT5 manager, CRM logins) grouped by project.
+// The backend re-checks the role on every call; this only shapes the UI.
+export const CREDENTIAL_ROLES: readonly Role[] = ["admin", "operator"];
+
+export function canAccessCredentials(role: Role | undefined): boolean {
+  return !!role && CREDENTIAL_ROLES.includes(role);
+}
+
+// Mirrors backend/src/credentials/validate.js.
+export const CREDENTIAL_LIMITS = {
+  projectName: 120,
+  summary: 200,
+  fieldName: 100,
+  fieldValue: 5000,
+  fields: 50,
+  tag: 40,
+  tags: 10,
+} as const;
+export const SECRET_NAME_RE = /pass|pin|secret|key|token/i;
+
+export type ProjectStatus = "active" | "inactive";
+/** A project without its credential count (what the detail endpoints return). */
+export type ProjectDetails = {
+  id: number;
+  name: string;
+  status: ProjectStatus;
+  tags: string[];
+};
+
+export type CredentialProject = ProjectDetails & { credentialCount: number };
+
+export type ProjectInput = Omit<ProjectDetails, "id">;
+
+export type CredentialSummary = {
+  id: number;
+  summary: string;
+  fieldCount: number;
+  updatedAt: number;
+};
+
+export type CredentialField = { id: number; name: string; value: string; isSecret: boolean };
+
+export type Credential = {
+  id: number;
+  projectId: number;
+  summary: string;
+  fields: CredentialField[];
+  updatedAt: number;
+};
+
+export type DeletedCredential = {
+  id: number;
+  summary: string;
+  fieldCount: number;
+  deletedAt: number;
+  deletedBy: string | null;
+};
+
+export type CredentialInput = {
+  summary: string;
+  fields: { name: string; value: string; isSecret: boolean }[];
+};
+
+const BASE = "/api/credentials";
+const noStore = { noStore: true };
+
+export function credentialCountLabel(n: number): string {
+  return `${n} ${n === 1 ? "credential" : "credentials"}`;
+}
+
+/** HTTP status on errors thrown by lib/api.ts, if any. */
+export function apiErrorStatus(e: unknown): number | undefined {
+  if (typeof e === "object" && e !== null && "status" in e && typeof e.status === "number") {
+    return e.status;
+  }
+  return undefined;
+}
+
+/** The server's `code` on errors thrown by lib/api.ts, if any. */
+export function apiErrorCode(e: unknown): string | undefined {
+  if (typeof e !== "object" || e === null || !("body" in e)) return undefined;
+  const body = e.body;
+  return typeof body === "object" && body !== null && "code" in body && typeof body.code === "string"
+    ? body.code
+    : undefined;
+}
+
+// Fired when the server says the vault session is gone (expired, locked,
+// revoked). VaultProvider listens and puts the sign-in screen back.
+export const VAULT_LOCKED_EVENT = "credentials:vault-locked";
+
+async function guarded<T>(p: Promise<T>): Promise<T> {
+  try {
+    return await p;
+  } catch (e) {
+    if (apiErrorCode(e) === "vault_locked" && typeof window !== "undefined") {
+      window.dispatchEvent(new Event(VAULT_LOCKED_EVENT));
+    }
+    throw e;
+  }
+}
+
+// Summaries and counts only: no list call ever carries a value.
+export const listCredentialProjects = () => guarded(getJSON<CredentialProject[]>(`${BASE}/projects`, noStore));
+
+export const createCredentialProject = (input: ProjectInput) =>
+  guarded(postJSON<CredentialProject>(`${BASE}/projects`, input));
+
+export const updateCredentialProject = (id: number, patch: Partial<ProjectInput>) =>
+  guarded(patchJSON<ProjectDetails>(`${BASE}/projects/${id}`, patch));
+
+export const getCredentialProject = (id: number) =>
+  guarded(
+    getJSON<{ project: ProjectDetails; credentials: CredentialSummary[] }>(`${BASE}/projects/${id}`, noStore),
+  );
+
+export const listDeletedCredentials = (projectId: number) =>
+  guarded(getJSON<DeletedCredential[]>(`${BASE}/projects/${projectId}/deleted`, noStore));
+
+/** Decrypted values. The server records a `view` for every call. */
+export const getCredential = (id: number) => guarded(getJSON<Credential>(`${BASE}/${id}`, noStore));
+
+export const createCredential = (projectId: number, input: CredentialInput) =>
+  guarded(postJSON<CredentialSummary>(`${BASE}/projects/${projectId}`, input));
+
+export const updateCredential = (id: number, input: CredentialInput) =>
+  guarded(putJSON<CredentialSummary>(`${BASE}/${id}`, input));
+
+export const deleteCredential = (id: number) => guarded(deleteJSON<void>(`${BASE}/${id}`));
+
+export const restoreCredential = (id: number) => guarded(postJSON<{ id: number }>(`${BASE}/${id}/restore`, {}));
+
+/**
+ * Reveal and copy happen in the browser, so the browser reports them. Never
+ * blocks the action: a failed report is dropped.
+ */
+export function reportCredentialEvent(id: number, action: "reveal" | "copy", fieldName?: string) {
+  void guarded(postJSON<void>(`${BASE}/${id}/audit`, { action, fieldName })).catch(() => {});
+}
+
+// ---------- vault sign-in ----------
+
+// Credentials role of a vault login (separate from the portal role).
+export type VaultRole = "admin" | "user";
+
+export type VaultStatus = {
+  hasAccount: boolean;
+  // The login email.
+  username: string | null;
+  role: VaultRole | null;
+  enrolled: boolean;
+  // false = unlocking only needs the authenticator code.
+  needsPassword: boolean;
+  disabled: boolean;
+  lockedUntil: number | null;
+  unlocked: boolean;
+  expiresAt: number | null;
+  ttlMs: number;
+  // Admin-granted: may download credentials as a PDF.
+  canExport: boolean;
+  // May open the Access page (portal admin, or a Credentials admin).
+  canManageAccess: boolean;
+};
+
+export type VaultLoginStep =
+  | { step: "totp"; challengeId: string }
+  | { step: "enroll"; challengeId: string; qr: string; secret: string; issuer: string; account: string };
+
+export const getVaultStatus = () => getJSON<VaultStatus>(`${BASE}/vault/status`, noStore);
+export const vaultLogin = (username: string, password: string) =>
+  postJSON<VaultLoginStep>(`${BASE}/vault/login`, { username, password });
+export const vaultVerify = (challengeId: string, code: string) =>
+  postJSON<{ unlocked: true; expiresAt: number }>(`${BASE}/vault/verify`, { challengeId, code });
+export const vaultQuickUnlock = (code: string) =>
+  postJSON<{ unlocked: true; expiresAt: number }>(`${BASE}/vault/unlock`, { code });
+export const vaultLock = () => postJSON<void>(`${BASE}/vault/lock`, {});
+
+// ---------- admin: Access ----------
+
+export type VaultAccessRow = {
+  userId: number;
+  portalUsername: string;
+  role: Role;
+  portalEnabled: boolean;
+  vault: {
+    username: string;
+    enrolled: boolean;
+    disabled: boolean;
+    lockedUntil: number | null;
+    lastUnlockAt: number | null;
+    createdAt: number;
+    canExport: boolean;
+    role: VaultRole;
+    // Must sign in with email + password before a code-only unlock works.
+    needsPassword: boolean;
+  } | null;
+};
+
+export type VaultAccessPatch = {
+  username?: string;
+  password?: string;
+  disabled?: boolean;
+  resetAuthenticator?: true;
+  unlock?: true;
+  canExport?: boolean;
+  role?: VaultRole;
+};
+
+export const listVaultAccess = () => getJSON<VaultAccessRow[]>(`${BASE}/vault/accounts`, noStore);
+export const createVaultAccess = (
+  userId: number,
+  input: { username: string; password: string; role: VaultRole; canExport: boolean },
+) => postJSON<{ ok: true }>(`${BASE}/vault/accounts`, { userId, ...input });
+export const updateVaultAccess = (userId: number, patch: VaultAccessPatch) =>
+  patchJSON<{ ok: true }>(`${BASE}/vault/accounts/${userId}`, patch);
+export const deleteVaultAccess = (userId: number) => deleteJSON<void>(`${BASE}/vault/accounts/${userId}`);
+
+// ---------- PDF export ----------
+
+export type ExportRequest =
+  | { scope: "all"; includeInactive: boolean; code: string; pdfPassword: string }
+  | { scope: "project"; projectId: number; code: string; pdfPassword: string };
+
+/**
+ * Downloads an AES-256 encrypted PDF. Needs the export permission and a
+ * fresh authenticator code; the server records it in Activity.
+ */
+export async function exportCredentialsPdf(req: ExportRequest): Promise<string> {
+  const { blob, filename } = await guarded(postForBlob(`${BASE}/export`, req));
+  const name = filename ?? "credentials.pdf";
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  // Give the browser a moment to start the download before freeing the bytes.
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  return name;
+}
+
+// ---------- admin: Activity ----------
+
+export const ACTIVITY_ACTIONS = [
+  "view",
+  "reveal",
+  "copy",
+  "create",
+  "update",
+  "delete",
+  "restore",
+  "project_create",
+  "project_update",
+  "vault_unlock",
+  "vault_failed",
+  "vault_enroll",
+  "vault_lock",
+  "vault_account_create",
+  "vault_account_update",
+  "vault_account_delete",
+  "export",
+] as const;
+export type ActivityAction = (typeof ACTIVITY_ACTIONS)[number];
+
+export type ActivityItem = {
+  id: number;
+  at: number;
+  user: { id: number | null; username: string | null } | null;
+  action: ActivityAction;
+  project: { id: number; name: string | null } | null;
+  credential: { id: number; summary: string | null } | null;
+  detail: Record<string, unknown> | null;
+  ip: string | null;
+};
+
+export type ActivityQuery = { before?: number; action?: ActivityAction; userId?: number; limit?: number };
+
+export function listActivity(q: ActivityQuery) {
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(q)) if (v !== undefined) params.set(k, String(v));
+  return guarded(getJSON<{ items: ActivityItem[]; nextBefore: number | null }>(`${BASE}/activity?${params}`, noStore));
+}
+
+export const listActivityUsers = () =>
+  guarded(getJSON<{ id: number; username: string }[]>(`${BASE}/activity/users`, noStore));
+
+export function formatCredentialForCopy(c: Pick<Credential, "summary" | "fields">): string {
+  return [c.summary, ...c.fields.map((f) => `${f.name}: ${f.value}`)].join("\n");
+}
+
+const CLIPBOARD_CLEAR_MS = 60_000;
+/** Toast text for the copy confirmation; keep in step with CLIPBOARD_CLEAR_MS. */
+export const CLIPBOARD_CLEAR_LABEL = "Clears in 1 minute";
+let clearTimer: number | undefined;
+
+/**
+ * Copies `text` and blanks the clipboard 1 minute later. Browsers only allow the
+ * write while the tab has focus, so the clear is skipped if the user has
+ * switched away (it would fail anyway).
+ */
+export async function copySecret(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    if (!ok) return false;
+  }
+  window.clearTimeout(clearTimer);
+  clearTimer = window.setTimeout(() => {
+    if (document.hasFocus()) void navigator.clipboard?.writeText("").catch(() => {});
+  }, CLIPBOARD_CLEAR_MS);
+  return true;
+}

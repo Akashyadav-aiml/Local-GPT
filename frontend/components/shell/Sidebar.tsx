@@ -5,6 +5,8 @@ import { usePathname } from "next/navigation";
 import clsx from "clsx";
 import { motion, AnimatePresence } from "framer-motion";
 import { useNotifications } from "@/lib/hooks/useNotifications";
+import type { Role } from "@/lib/auth";
+import { canAccessCredentials } from "@/lib/credentials";
 import {
   Users,
   MessageSquare,
@@ -23,6 +25,7 @@ import {
   RefreshCw,
   CalendarClock,
   Download,
+  Lock,
 } from "lucide-react";
 
 type NavItem = {
@@ -31,6 +34,8 @@ type NavItem = {
   icon: typeof Users;
   match?: (path: string) => boolean;
   adminOnly?: boolean;
+  // Shown only when it returns true for the signed-in role.
+  visible?: (role: Role) => boolean;
 };
 
 // Nav stripped for WhatsApp-only demo. Restore the full nav from git history
@@ -56,22 +61,25 @@ const NAV: NavItem[] = [];
 const ADMIN_NAV: NavItem[] = [];
 // Pinned to the bottom of the sidebar, under the main menu. Meetings is the
 // Google Meet scheduler (/meetings frames Meet Scheduler at /meet); every user
-// has their own dashboard there, so it is not adminOnly.
+// has their own dashboard there, so it is not adminOnly. Credentials holds
+// client logins, so viewers don't get the link (the API refuses them too).
 const BOTTOM_NAV: NavItem[] = [
+  { href: "/credentials", label: "Credentials", icon: Lock, visible: canAccessCredentials },
   { href: "/meetings", label: "Meetings", icon: CalendarClock },
 ];
 
 const STORAGE_KEY = "portal-sidebar-collapsed";
 
 export function Sidebar({
-  isAdmin,
+  role,
   mobileOpen,
   onMobileClose,
 }: {
-  isAdmin: boolean;
+  role: Role;
   mobileOpen: boolean;
   onMobileClose: () => void;
 }) {
+  const isAdmin = role === "admin";
   const path = usePathname() || "";
   const [collapsed, setCollapsed] = useState(false);
   const { unreadTotal } = useNotifications();
@@ -181,7 +189,7 @@ export function Sidebar({
 
   const renderBottom = (
     <div className="shrink-0 px-2 py-3 space-y-1 border-t border-border-subtle">
-      {BOTTOM_NAV.map(navLink)}
+      {BOTTOM_NAV.filter((it) => !it.visible || it.visible(role)).map(navLink)}
     </div>
   );
 
