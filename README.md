@@ -188,6 +188,62 @@ POST   /api/departments/:id/archive  admin
 
 ---
 
+## Credentials
+
+`/credentials` keeps client logins (RDP, MT5 manager, CRM…) per project, so nobody pastes master passwords into WhatsApp. Separate from planner.4xbo.com: data lives only in this portal's Postgres.
+
+**Env (backend/.env):** `CREDENTIALS_ENC_KEY`, 32 random bytes as base64. Generate once:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+```
+
+Without it the API answers 503 and the page shows "Credentials are not configured". **Never change or lose it** once values are stored: every value becomes unreadable. Keep a copy outside the server; `scripts/backup.sh` does not back up `.env`.
+
+**Migrations:** none to run. `initCredentialsSchema()` + `initVaultSchema()` create `credential_projects`, `credentials`, `credential_fields`, `credential_audit_logs`, `credential_vault_accounts` and `credential_vault_sessions` on boot. To reverse: `psql "$DATABASE_URL" -f backend/src/credentials/down.sql` (destroys all stored credentials) and remove the `/api/credentials` mount.
+
+**Credentials login:** the whole section sits behind a second login. On **Credentials → Access**, an admin creates a login per person: **login email**, **password**, **role in Credentials** (Admin or User) and optionally PDF download. The person's first sign-in is email + password, then they scan a QR code into an authenticator app (Google/Microsoft Authenticator, Authy) and type its 6-digit code. After that, each time the hour (`CREDENTIALS_VAULT_TTL_MS`) runs out they only type the code. An admin's **Reset password** (or a new login email) means email + password again (the authenticator stays); **Reset authenticator** means email + password and a new QR. Five wrong passwords or codes lock the login for 15 minutes; an admin can unlock it, disable or remove it. The session is an httpOnly cookie bound to the portal session. **First setup:** a portal admin opens Access (it needs no Credentials login for portal admins), creates their own login as Admin, then the team's.
+
+**Access:**
+
+| Role in Credentials | Projects | Credentials | Also |
+|---|---|---|---|
+| Admin | create, edit, active/inactive | view, reveal, copy, add, edit, delete, restore | **Activity** (who did what) and **Access** (create logins, reset password, reset authenticator) |
+| User | browse | view, reveal, copy, add, edit | — |
+
+The Credentials role is set on Access and is separate from the portal role: an operator can be a Credentials Admin. Portal viewers get no link and no login. Portal admins can always open Access, even before they have a login of their own.
+
+**Download as PDF:** only vault logins an admin has ticked **Can download credentials as PDF** (Access page, at creation or via the row's ⋮ → Allow PDF download) see a **Download PDF** button: on Credentials for all active projects (optionally inactive too), and on a project page for that project. Each download asks for a password to lock the file and a new authenticator code; the server builds the PDF (pdfkit), encrypts it with AES-256 under that password, stamps "CONFIDENTIAL · Exported by … · time" on every page and records it in Activity. Limited to 5, then 1 per minute per user. Values with characters outside Latin-1 print as `?` with a note. On the Android app the download needs a browser (the WebView can't save `blob:` files).
+
+**Security:** values are AES-256-GCM encrypted at rest with a fresh IV per value, bound to their credential; authenticator secrets are encrypted the same way. List endpoints return summaries and counts only. Only `GET /api/credentials/:id` (limited to 30 burst, then 1 per 2 s per user) and the PDF export decrypt, and both write their audit row first. Every view, reveal, copy, create, update, delete, restore, export and vault sign-in (success, failure, enrolment, lock) lands in `credential_audit_logs` (user, credential, project, IP, time), shown on **Activity**. Responses are `Cache-Control: no-store`.
+
+```
+GET    /api/credentials/projects                 projects + credential counts
+POST   /api/credentials/projects                 admin: create project
+PATCH  /api/credentials/projects/:projectId      admin: rename / status
+GET    /api/credentials/projects/:projectId      project + summaries (no values)
+GET    /api/credentials/projects/:projectId/deleted   admin
+POST   /api/credentials/projects/:projectId      create credential
+GET    /api/credentials/:id                      decrypted values (audited, rate-limited)
+PUT    /api/credentials/:id                      replace summary + fields
+DELETE /api/credentials/:id                      admin: soft delete
+POST   /api/credentials/:id/restore              admin
+POST   /api/credentials/:id/audit                browser-reported reveal / copy
+GET    /api/credentials/activity                 admin: audit feed (?before, limit, action, userId)
+GET    /api/credentials/vault/status             this user's vault state
+POST   /api/credentials/vault/login              { username: email, password } → totp | enroll (QR)
+POST   /api/credentials/vault/verify             { challengeId, code } → vault cookie
+POST   /api/credentials/vault/unlock             { code } → vault cookie (after the first full sign-in)
+POST   /api/credentials/vault/lock
+POST   /api/credentials/export                   { scope: all|project, projectId?, includeInactive?, code, pdfPassword } → encrypted PDF (export permission)
+GET|POST /api/credentials/vault/accounts         admin: list / create vault logins
+PATCH|DELETE /api/credentials/vault/accounts/:userId   admin: password, reset authenticator, unlock, disable, PDF permission (canExport), remove
+```
+
+Tests: `npm --prefix backend test` (needs a Postgres where the `DATABASE_URL` user may `CREATE DATABASE`; it uses a throwaway database and drops it).
+
+---
+
 ## Database
 
 Auto-created on boot (`initSchema()`, `initAuthSchema()`, `initWhatsAppSessionSchema()` etc.) — no migrations to run.
@@ -228,6 +284,7 @@ The frontend's `RealtimeProvider` + `CompanySessionProvider` own the socket life
 |---|---|
 | `npm run install:all` | root + backend + frontend + Meet Scheduler |
 | `npm run dev` | concurrently runs `dev:backend` + `dev:frontend` + `dev:meet` |
+| `npm --prefix backend test` | backend tests (`node:test`; the Credentials module) |
 | `npm run dev:backend` | `node --watch-path=server.js --watch-path=db.js --watch-path=src server.js` |
 | `npm run dev:frontend` | `next dev -p 3000` |
 | `npm run dev:meet` | Meet Scheduler on :3100 (`node --watch src/server.js`) |

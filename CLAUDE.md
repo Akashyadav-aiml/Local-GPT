@@ -8,10 +8,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - **First: check which host you're on** (see *Host context*). On the live VPS the dev instructions are wrong.
 - **Run it (dev box only):** `npm run install:all`, then `npm run dev`, which starts three processes: backend :4000, frontend :3000 and Meet Scheduler :3100. Use `npm run dev` locally rather than `start.bat`/PM2. With PM2 installed they launch the prod profile (see Gotchas); start.bat's no-PM2 fallback runs dev but skips Meet Scheduler.
+  - **:3000 is often taken by the sibling Camp portal's `next dev`.** Don't kill it; run this frontend on :3001 instead (`node node_modules/next/dist/bin/next dev -p 3001` from `frontend/`; the dev `FRONTEND_ORIGIN` already allows :3001). Start it with node directly: killing an `npx`/`cmd` wrapper on Windows can leave the real `next dev` alive, and a second dev server then shares `frontend/.next`, corrupting it (`ENOENT … .next/static/chunks/app/…` then exit 1). Recover by killing every `next dev` for this folder and deleting `frontend/.next` (it holds no prod build unless `.next/BUILD_ID` exists). Always use cwd `frontend/`: `tailwind.config.js` content globs are cwd-relative, so `npm exec -- next dev frontend` from the root serves unstyled pages and caches that CSS in `.next/cache/webpack/*-development`.
   - `frontend/.env.local` must set `BACKEND_URL=http://localhost:4000` (template: `frontend/.env.example`). Without it `next.config.js` proxies only `/meet`, and `lib/api.ts` (empty `NEXT_PUBLIC_API`) sends every `/api` call to Next, where it 404s.
 - **Verify a change:**
   - Frontend: `npm --prefix frontend exec -- tsc -p frontend --noEmit`. Not `next lint`: there is no ESLint config, so it prompts or hangs.
-  - Backend: `node --check backend/path/to/file.js`. This checks syntax only; the backend has no test framework and no lint.
+  - Backend: `node --check backend/path/to/file.js` (syntax only; no backend lint). `npm --prefix backend test` runs the `node:test` suites in `backend/test/` (Credentials only so far); the API suite creates and drops a throwaway database, so `DATABASE_URL`'s user needs `CREATEDB`.
   - Meet Scheduler: `npm --prefix "Meet Scheduler" test`. One file or test, from inside `Meet Scheduler/`: `node --disable-warning=ExperimentalWarning --test --test-name-pattern="<name>" test/booking.test.js`.
   - In every case, also drive the actual flow to confirm behaviour.
 - **Schema:** there is no migration tool. Every table auto-creates on boot via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema`.
@@ -47,8 +48,8 @@ This repo is checked out on **two very different kinds of machine**, and most of
 - **`backend/.env` says `NODE_ENV=development`, but the running backend is `production`.** PM2's `ecosystem.config.cjs` injects `NODE_ENV=production` into the process env, and `import "dotenv/config"` (first line of `server.js`) never overrides a variable that is already set — so the `.env` line is dead, and every boot logs `boot_start {"env":"production"}`. Consequence: the prod gates (`validateBootEnv`, `validatePushBootEnv`, the `SKIP_DB` refusal, the demo-auth bypass guard) **are active on the live host**. Cookies are `SameSite=None; Secure` via the explicit `COOKIE_SAMESITE=None` + `COOKIE_SECURE=true` (the site is HTTPS). Running `node server.js` by hand from `backend/` *without* PM2 would pick up `development` from `.env` — check `boot_start` rather than assuming.
 - **A third PM2 app, `4x-backoffice`, shares this host** but lives in `/root/4XBO-WEBSITE` — unrelated project, don't touch it.
 - **Logs are rotated now** — `pm2-logrotate` is installed (`max_size 50M`, `retain 10`, `compress true`, daily). Before that, `logs/whatsapp-backend.out-0.log` had reached ~430 MB and `backend/logs/edit-debug.jsonl` ~46 MB; the latter is now opt-in and empty (see Gotchas). Still check `df -h /` before anything disk-heavy.
-- **Prod `.env` overrides that contradict the defaults documented below** — check the file, not this doc, before reasoning about timings: `LOG_LEVEL=debug` (so the log is a `wa_watchdog_tick` + news-tick firehose), `WA_WATCHDOG_STALE_MS=1800000` (30min, not the 10min default), `WA_RECONNECT_THROTTLED_MS=300000`, `PORT=4000`, and the `NODE_ENV`/cookie combination above.
-- **Backups**: nightly full snapshot at 02:00 UTC via `/etc/cron.d/4xbo-backup` → `/var/backups/4xbo`, log at `/var/log/4xbo-backup.log` **and** `/var/backups/4xbo/backup.log`. Nothing alerts when a run fails — check the log tail before assuming you have a restore point (2026-08-25: it had been failing silently for a day; see `docs/backup-restore.md` → *Incident*). `4xbo-…-preprune-keep.tar.gz` is pinned out of the retention sweep on purpose — it holds the only copy of the media purged on 2026-08-25.
+- **Prod `.env` overrides that contradict the defaults documented below** — check the file, not this doc, before reasoning about timings: `LOG_LEVEL=debug` (so the log is a `wa_watchdog_tick` + news-tick firehose), `WA_WATCHDOG_STALE_MS=1800000` (30min, not the 10min default), `PORT=4000`, and the `NODE_ENV`/cookie combination above. `WA_RECONNECT_THROTTLED_MS=300000` is also set but only pins the 5-min default.
+- **Backups**: per the `scripts/backup.sh` header, cron runs a nightly no-media snapshot (`BACKUP_INCLUDE_MEDIA=0`, DB + auth + DLQ + git bundle) at 02:00 UTC and a full snapshot with media at 03:00 on the 1st of each month, via `/etc/cron.d/4xbo-backup` → `/var/backups/4xbo` (retention 14 days no-media / 90 days full, at least 2 kept). Log at `/var/log/4xbo-backup.log` **and** `/var/backups/4xbo/backup.log`. Nothing alerts when a run fails — check the log tail before assuming you have a restore point (2026-08-25: it had been failing silently for a day; see `docs/backup-restore.md` → *Incident*). `4xbo-…-preprune-keep.tar.gz` is pinned out of the retention sweep on purpose — it holds the only copy of the media purged on 2026-08-25.
 - **`backend/.env.bak-*` / `backend/auth-backup-*.tar.gz` are deliberate, hand-made rollback points** from the Neon/local-Postgres migrations — untracked, unswept, and (for the auth tarball) a spare copy of the Baileys creds. They look like junk in `git status`. Leave them alone.
 - **`backend/media/` holds only what the live DB references** (~100 MB / 176 files after the 2026-08-25 orphan purge). If it balloons again, the cause is usually large document attachments (`.zip`/`.apk`), and the safe cleanup is the **orphan diff** in `docs/backup-restore.md`, never a plain `find -mtime +N -delete` — an age cutoff deletes referenced files whose media is past WhatsApp's ~14d CDN TTL and therefore gone for good.
 - The **CRLF / PowerShell notes** further down are Windows-dev-box-only; on this host git prints no line-ending warnings and the shell is bash.
@@ -91,8 +92,8 @@ npm --prefix frontend run cap:sync | cap:open | cap:icons | android:apk:debug | 
 npm --prefix desktop run dev | build | icon   # Tauri desktop (own package.json; npm install inside desktop/ first)
 npm run media:cleanup            # sweeps $UPLOAD_DIR (fallback <repo-root>/uploads, NOT server.js's backend/uploads)/{images,videos,audio,documents} by age (UPLOADS_TTL_DAYS); allow-listed extensions only. With UPLOAD_DIR unset it scans the wrong tree
 node --env-file=.env scripts/media-sweep.js [--dry]   # from backend/: manual run of the weekend large-media sweep
-ENV_FILE=/srv/4xbo/backend/.env scripts/backup.sh    # DB + AUTH_DIR + DLQ_DIR + git bundle, + MEDIA_DIR unless BACKUP_INCLUDE_MEDIA=0. NOT `Meet Scheduler/data/` (back it up separately; useless without MEET_TOKEN_KEY)
-psql -U postgres -c "CREATE DATABASE wa_portal WITH ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE='C' LC_CTYPE='C';"   # dev DB (UTF8 required). `wa_portal`, not `wa`: `wa` on the same Postgres is Camp's (README/runbook/ARCHITECTURE still say `wa`)
+scripts/backup.sh        # DB + AUTH_DIR + DLQ_DIR + git bundle, + MEDIA_DIR unless BACKUP_INCLUDE_MEDIA=0; exit 2 = partial snapshot. ENV_FILE defaults to <repo>/backend/.env (right for /root/4xbo-chat); set ENV_FILE only for a /srv/4xbo layout. NOT `Meet Scheduler/data/` (back it up separately; useless without MEET_TOKEN_KEY)
+psql -U postgres -c "CREATE DATABASE wa_portal WITH ENCODING 'UTF8' TEMPLATE template0 LC_COLLATE='C' LC_CTYPE='C';"   # dev DB (UTF8 required). `wa_portal`, not `wa`: `wa` on the same Postgres is Camp's (README/runbook/ARCHITECTURE and start.bat's `PG_DB=wa` Docker container still say `wa`)
 ```
 
 - **`npm exec` keeps the cwd at the repo root.** There is no `tsconfig.json` there, so a bare `tsc --noEmit` only prints help. `-p frontend` is required.
@@ -120,6 +121,7 @@ psql -U postgres -c "CREATE DATABASE wa_portal WITH ENCODING 'UTF8' TEMPLATE tem
   - All inbound goes through `_persistIncomingMessage` (`sessionManager.js`). `insertMessage` (`backend/db.js`) keys on the `messages` PK `(session_id, chat_id, id)` with `ON CONFLICT … DO UPDATE … WHERE text IS DISTINCT`: an exact duplicate is a no-op, but a same-id text row with different text is applied in place as an **edit** (`__edit` stamp, `message-update`, no notification). A pending/echo text mismatch therefore shows as a false "edited".
   - The post-insert `_persistInBackground` (scheduled via `setImmediate`) does eager media download and the notification emit.
   - Postgres is the truth; the socket is only a nudge. The frontend rehydrates from REST on mount, reconnect and `visibilitychange`.
+  - Code comments in `sessionManager.js`, `collab.js`, `company-routes.js` (and two passages in ARCHITECTURE.md) that call `insertMessage` `ON CONFLICT DO NOTHING` predate the edit upsert; trust the SQL in `db.js`.
 - **DLQ / outbox** (§6.7, §6.10):
   - Inbound persistence failures go to the `$DLQ_DIR/inbound.jsonl` DLQ, which replays every 5 min.
   - Outbound sends that can't reach the socket go to `outbox.jsonl` and replay with the **same message id**. They never share state.
@@ -132,7 +134,7 @@ psql -U postgres -c "CREATE DATABASE wa_portal WITH ENCODING 'UTF8' TEMPLATE tem
   - `presence:update` goes to every socket.
 - **Auth** (§10): bcryptjs (`bcrypt` is in package.json but unused) + `AUTH_PEPPER`, httpOnly `portal_session` cookie, CSRF double-submit. Sessions effectively never expire on idle: TTL ~10 years, cookie 400 days.
 - **Frontend** (§12): `frontend/app` App Router pages, `components/` (ChatPanel is the big one), and `lib/` with providers `RealtimeProvider` / `CompanySessionProvider` / `NotificationProvider` / `ThemeProvider` plus `hooks/`. The chat-UI behaviours (linkify, formatting, action menu, paste/album, search/jump) are in §12.8.
-- **Feature modules:** WhatsApp routers §7, AI "Improve" §12.9, native shells §13, Issues §14, Forex News §15, Meetings §16, full log-key table §17, full env-var list §18.6.
+- **Feature modules:** WhatsApp routers §7, AI "Improve" §12.9, native shells §13, Issues §14, Forex News §15, Meetings §16, Credentials §22, full log-key table §17, full env-var list §18.6.
 
 ## Meetings (Meet Scheduler)
 
@@ -175,7 +177,8 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
   - `wa-maint`: 1 token / `WA_MAINT_COOLDOWN_S` (default 900 s), one bucket shared by resync and recover; both are admin-only + CSRF.
   - `wa-name-repair`: 1 / 120 s. `wa-search`: 6, 1/s. `wa-chat-search`: 20, 4/s.
   - `news-refresh`: 3, 1/min. `ai-improve`: 10, then 1 per 5 s (each call is a paid Claude API request).
-  - Inventory: `docs/PROJECT_AND_RATE_LIMITING.md`.
+  - `send` and `news-refresh` read `SEND_RATE_{CAPACITY,REFILL_PER_SEC}` / `NEWS_REFRESH_RATE_{CAPACITY,REFILL_PER_SEC}`; check the `.env` before quoting those numbers.
+  - Inventory: `docs/PROJECT_AND_RATE_LIMITING.md` (its `wa-maint` row still says 1/120 s; the code is 900 s).
 - **Inbox JID filter:**
   - Only `@s.whatsapp.net` and `@g.us` become chats.
   - `@lid` chat ids are **remapped** to the PN JID (key alt fields, `senderPn` / `participantPn`, or the `lidToPn` cache) and dropped only when they can't be resolved.
@@ -183,7 +186,7 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
   - LID→name mappings stay in contacts for in-group display.
 - **Locks are advisory:**
   - Never block a send on another user's lock.
-  - TTL 90 s. The lock is acquired once via REST on chat open and refreshed only by `agent:typing{isTyping:true}` or `agent:lock op=refresh`. There is no periodic heartbeat, and viewing doesn't refresh it.
+  - TTL 90 s. The lock is acquired once via REST on chat open; in practice the client refreshes it only through `agent:typing{isTyping:true}`. The server also accepts `agent:lock op=refresh` and `POST …/collab/locks/:chatId/refresh` (410 `lock_expired`), but no client calls either. There is no periodic heartbeat, and viewing doesn't refresh it (code comments in `collab.js` / `collab-routes.js` / `useChatLock.ts` that say otherwise are stale).
   - **No `lock_override_send` row is written today**, despite the code comments and the UI renderer.
 - **Claim ≠ lock:** a claim is persistent ownership (`chats.claimed_by_user_id`); a lock is a transient typing lock. They live in different tables.
 - **Notifications gate:**
@@ -203,7 +206,7 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
   - Message actions reuse the existing `onReact` / `onReply` / `onEdit` / `onForward` / `onDelete` handlers.
   - `postFormWithProgress` stays XHR, with error shape compatible with `handle()`.
   - The pairing splash is keyed on `paired`, not `connected`.
-- **Re-confirm anything that signs someone out or cuts a connection** with the shared popup: `const [confirm, confirmDialog] = useConfirm()` from `frontend/components/ConfirmDialog.tsx`, `if (!(await confirm({ title, body, confirmLabel }))) return;`, and render `{confirmDialog}` once (it portals to `<body>`, because the Topbar's `backdrop-blur` would clip a fixed overlay). Current users: Sign out and Disconnect 4XBO (Topbar), going offline (Topbar switch and `/me` card share `GO_OFFLINE_CONFIRM` from `lib/presence.ts`; turning back on doesn't ask), push unregister/disable (`NotificationSettings`), repair/force reconnect (`/admin/whatsapp-status`), and role change, disable and password reset (`/admin/users`, all revoke the user's sessions), plus employee archive. Cancel has focus first; Escape and a scrim click cancel. Plain deletes (tags, canned replies, departments) still use native `confirm()`.
+- **Re-confirm anything that signs someone out or cuts a connection** with the shared popup: `const [confirm, confirmDialog] = useConfirm()` from `frontend/components/ConfirmDialog.tsx`, `if (!(await confirm({ title, body, confirmLabel }))) return;`, and render `{confirmDialog}` once (it portals to `<body>`, because the Topbar's `backdrop-blur` would clip a fixed overlay). Current users: Sign out and Disconnect 4XBO (Topbar), going offline from the `/me` card (`PresenceCard`, `GO_OFFLINE_CONFIRM` from `lib/presence.ts`; turning back on doesn't ask — the Topbar switch `PresenceIndicator` currently toggles without asking, despite the `lib/presence.ts` comment), push unregister/disable (`NotificationSettings`), repair/force reconnect (`/admin/whatsapp-status`), and role change, disable and password reset (`/admin/users`, all revoke the user's sessions), plus employee archive. Cancel has focus first; Escape and a scrim click cancel. Plain deletes (tags, canned replies, departments) still use native `confirm()`.
 - **Outbound edits:** only the portal user who sent a message may edit it. Admins are not exempt (403 on mismatch).
   - Mentions are re-derived backend-side and attached as Baileys `mentions`, never as a top-level `contextInfo`.
   - Optimistic mention bubbles store the **wire** text (`@<digits>`) so the echo dedups.
@@ -212,9 +215,15 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 - **Group members' phone numbers** come from Baileys 7's `participant.phoneNumber` (`normalizeGroupMeta` in `src/whatsapp/db.js`). Baileys 7 has no `participant.jid`; reading it left every LID member nameless ("WhatsApp user ####"). Raw Baileys metadata is `{ id, phoneNumber }` and the stored rows are `{ jid, pn }`; `_indexGroupMetaParticipants` takes both.
 - **News module never imports Baileys or server.js.** Its only outbound path is `sessionManager.sendText`, and all of its routes are admin-only.
 - **AI is suggestion-only and never sends.** `/api/ai/improve` (`backend/src/ai/`) only returns rewritten text for the composer; the agent's Send is the only send path. It imports nothing from WhatsApp/notifications/presence, never logs the draft or result, and is off (button hidden) while `ANTHROPIC_API_KEY` is empty.
-  - Routes: `GET /api/ai/config` (`{ improve, styles }`, auth only) and `POST /api/ai/improve` (`{ text, keep[], mode: "fix"|"professional", style? }`, auth + CSRF + `ai-improve` limiter, any role). `fix` corrects English and keeps length; `professional` rewrites in one of `PRO_STYLES` (ids `concise|medium|detailed|formal|friendly|structured`; array order is the menu order, missing `style` means `formal`), picked from the list under **Professional** in the composer menu. Frontend client: `frontend/lib/ai.ts`.
+  - Routes: `GET /api/ai/config` (`{ improve, styles }`, auth only) and `POST /api/ai/improve` (`{ text, keep[], mode?: "fix"|"professional", style? }`; missing `mode` means `fix`; auth + CSRF + `ai-improve` limiter, any role). `fix` corrects English and keeps length; `professional` rewrites in one of `PRO_STYLES` (ids `concise|medium|detailed|formal|friendly|structured`; array order is the menu order, missing `style` means `formal`), picked from the list under **Professional** in the composer menu. Frontend client: `frontend/lib/ai.ts`.
   - Links and tracked `@Name` mentions are masked as `[[n]]`. A changed placeholder or number gets one retry, then the backend rejects the rewrite (422 `ai_output_rejected`; also on `stop_reason: max_tokens`). Keep those guards if you touch the prompt.
   - Defaults `claude-haiku-5-5`, effort `low`, 15 s timeout, 2000-char drafts; override with `AI_IMPROVE_{MODEL,EFFORT,TIMEOUT_MS,MAX_CHARS}`. `max_tokens` is fixed at 4096 because adaptive thinking counts toward it; don't shrink it.
+- **Credentials values are decrypted in exactly two places** in `backend/src/credentials/db.js`: `getCredential()` (writes the `view` audit row first, fails closed) and `loadCredentialsForExport()` (only behind `POST /export`, which checks the admin-granted `can_export`, a fresh authenticator code, and writes the `export` audit row first). List endpoints return summaries and counts only; keep any new query off the `value_encrypted`/`iv`/`auth_tag` columns. Never log a request body or put a value in an error message or audit `detail` on this router. The PDF is pdfkit (backend dependency), AES-256 encrypted with the user's chosen password.
+  - `CREDENTIALS_ENC_KEY` (32 bytes base64) must never change once values exist; there is no rotation. Unset → 503 `credentials_not_configured`.
+  - Portal admins + operators only (viewers 403, link hidden). Inside, admin features (delete/restore, project create/rename/status, Activity) follow the **Credentials role** of the person's vault login (`admin|user`, set on Access, `requireVaultAdmin()`), not the portal role. Managing logins (`/vault/accounts`, `requireAccessAdmin()`) is portal admins always, or Credentials admins with an unlocked vault. Delete is soft (`deleted_at`).
+  - **Vault gate:** every data route sits behind `requireVault()`. First sign-in (and after an admin changes the email/password or resets the authenticator: `needs_password`) is login email + password, QR enrolment if needed, then an RFC 6238 code; after that `POST /vault/unlock` takes only the code. Sessions are bound to the portal session and expire after `CREDENTIALS_VAULT_TTL_MS` (1 h). Only `/vault/*` and, for portal admins, the Access page are outside it. Keep new data routes after the `router.use(requireVault())` line, and route new client calls through `guarded()` in `lib/credentials.ts`. Details: ARCHITECTURE.md §22.
+  - Secret-name pattern and length limits live in both `validate.js` and `frontend/lib/credentials.ts`.
+  - Separate from planner.4xbo.com (a Supabase app with plaintext credentials); nothing syncs.
 - **Chat look follows WhatsApp Web** (ARCHITECTURE.md §12.8 *WhatsApp look*): emoji come from the vendored `"WA Emoji"` font (`app/emoji-font.css`), which must stay **last** in every font stack or digits render as emoji keycaps; bubble time/ticks go through `BubbleMeta` with its invisible trailing spacer; the composer is one pill on the wallpaper. Colours stay tokens (`--wa-composer`, `--wa-bubble-shadow`, `--wa-attach-*`).
 - **Native shells load the live site.** A VPS deploy updates the APK and the desktop app. Only native-config or native-code changes need a rebuild. On native Android, Enter inserts a newline (an `isNativeApp()` branch); don't unify it with web.
   - The WebView ignores `<a download>`: `frontend/android/.../MainActivity.java` registers a `DownloadListener` that hands http(s) URLs to `DownloadManager` with the WebView cookie (so auth-gated `/media` works). `blob:`/`data:` downloads (e.g. the CSV export) only show a "save from a browser" toast.
@@ -239,8 +248,9 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
   - Without `DATABASE_URL` (or with `SKIP_DB=1`) `backend/db.js` has no pool and boot exits in Phase 1 (`boot_auth_hr_failed`: "auth requires DATABASE_URL"). The in-memory store in db.js is unreachable through server.js.
   - Missing VAPID keys are fatal in prod. Missing Firebase creds only make FCM a no-op.
 - **Repo-relative fallbacks still exist.**
-  - `health-detector.js` falls back to `process.cwd()/auth`. If `AUTH_DIR` is unset outside `backend/`, it reports `credsless_connected`, and `/api/whatsapp/repair` would then **wipe** the session.
-  - Set the env dirs explicitly.
+  - `health-detector.js` falls back to `process.cwd()/auth`, while `sessionManager.js` falls back to `backend/auth` (`__dirname`). If `AUTH_DIR` is unset and cwd isn't `backend/`, the detector reports `credsless_connected`, and `/api/whatsapp/repair` would then **wipe** the session.
+  - `dlq.js` / `outbox.js` fall back to `backend/dlq`, `media.js` to `backend/media`. Set `AUTH_DIR`/`MEDIA_DIR`/`UPLOAD_DIR`/`DLQ_DIR` explicitly.
+  - Exception: `company-routes.js` hard-codes its multer temp dir to `backend/uploads` and ignores `UPLOAD_DIR` (server.js and `outbox.js` honour it).
 - **`/api/whatsapp/repair` is destructive** (admin + CSRF). For `credsless_connected` / `logged_out_pending_repair` it calls `sessionManager.destroy()`, which wipes creds, chats, messages and contacts, and forces a fresh QR.
 - **The auto-backfill fires 12 s after *every* successful connect**, including reconnects and boot resume: `runManualSync` (7-day cutoff, 200-message pages, up to 10 pages per chat) over all anchored chats.
 - **`<cwd>/logs/edit-debug.jsonl` (`backend/logs/` under PM2 and `npm run dev`) is an opt-in Baileys event firehose** (`WA_EDIT_DEBUG=1`). It appends synchronously (`appendFileSync`) on the hot event path for every event, so enable it only while diagnosing edits, then turn it off.
@@ -279,13 +289,13 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 - `backend/src/whatsapp/receipts.js`: `message_receipts` schema + `recordReceipt` / `listReceipts` (Message info).
 
 **Backend routers**
-- `company-routes.js` (primary inbox REST) plus `{collab,support,canned,profile,export,maintenance}-routes.js` and `routes.js` (legacy) under `backend/src/whatsapp/`. See §7.
+- `company-routes.js` (primary inbox REST) plus `{collab,support,canned,profile,export,maintenance}-routes.js` and `routes.js` (legacy) under `backend/src/whatsapp/`. See §7. `collab.js` owns `conversation_locks`, `agent_activity`, `internal_notes`, `chat_user_prefs` and the outgoing-attribution map.
 - `backend/src/routes/{system,agent-performance}.js`.
-- `backend/src/issues/*`, `backend/src/news/*`, `backend/src/ai/{improve,routes}.js` (AI Improve).
+- `backend/src/issues/*`, `backend/src/news/*`, `backend/src/ai/{improve,routes}.js` (AI Improve), `backend/src/credentials/{crypto,validate,db,routes}.js` + `down.sql` (Credentials).
 
 **Backend notifications, auth, realtime**
 - `backend/src/notifications/{service,push,push-routes,fcm,db,routes}.js`: `fanOutWebPush` / `fanOutFcm` are private to `service.js`, and `fcm.js` holds the FCM sender and schema.
-- `backend/src/auth/*`: `config.js` (env validation and cookie defaults), sessions, CSRF, lockout, password, audit, bootstrap. `backend/src/middleware/*`: auth, CSRF, role, rateLimit, securityHeaders. `requireSessionOwner` lives in `whatsapp/routes.js`.
+- `backend/src/auth/*`: `config.js` (env validation and cookie defaults), sessions, `sessionCache.js`, CSRF, lockout, password, audit, bootstrap, `db.js` (the "auth requires DATABASE_URL" guard). `backend/src/middleware/*`: auth, CSRF, role, rateLimit, securityHeaders. `requireSessionOwner` lives in `whatsapp/routes.js`. `backend/src/util/{logger,httpError,clientIp}.js`.
 - Phase 1 mount modules: `backend/src/routes/{auth,users}.js`, `backend/src/hr/*` (employees, departments, activity, photos), `backend/src/presence/*`.
 - `backend/src/realtime/presence-bridge.js`.
 
@@ -296,8 +306,8 @@ Full details are in ARCHITECTURE.md §16. The scheduler's internals (sign-in bri
 
 **Frontend**
 - `frontend/app/*`: pages (§12.1). `frontend/app/meetings/page.tsx`: Meetings.
-- `frontend/components/ChatPanel.tsx`, `MessageInfoDialog.tsx`, `ContactInfoPanel.tsx`, `shell/{AppShell,Sidebar,Topbar}.tsx`, `news/ForexNewsConsole.tsx`, `issues/*`.
-- `frontend/lib/{api.ts,realtime.tsx,company-session.tsx,notification-context.tsx,push.ts,linkify.tsx,theme.tsx}`, `lib/hooks/*`, `lib/native/*`.
+- `frontend/components/ChatPanel.tsx`, `ChatList.tsx`, `MessageInfoDialog.tsx`, `ContactInfoPanel.tsx`, `MediaViewer.tsx`, `AuthGate.tsx` (reads `NEXT_PUBLIC_DISABLE_AUTH`), `QRLogin.tsx`, `WhatsAppWidget.tsx`, `mentions/*`, `inbox/*`, `shell/{AppShell,Sidebar,Topbar}.tsx`, `news/ForexNewsConsole.tsx`, `issues/*`.
+- `frontend/lib/{api.ts,socket.ts,realtime.tsx,company-session.tsx,notification-context.tsx,push.ts,linkify.tsx,theme.tsx,sender.ts,types.ts,auth.ts,presence.ts,mentions.ts}`, `lib/hooks/*`, `lib/native/*`.
 - `frontend/next.config.js`: rewrites (`/api`, `/media`, `/socket.io` only when `BACKEND_URL` is set; `/meet` unless `MEET_URL` is set empty — unset defaults to `http://127.0.0.1:3100`) and security headers. Keep `microphone=(self)`, or voice notes break. Keep `skipTrailingSlashRedirect: true` and both `/socket.io/` rewrites, or the polling handshake 404s and the UI sticks on "Reconnecting…".
 - `frontend/capacitor.config.ts` + `frontend/android/`; `desktop/src-tauri/`.
 
