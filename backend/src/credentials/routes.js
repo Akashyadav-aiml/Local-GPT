@@ -1,0 +1,315 @@
+// REST surface for Credentials. Mounted at /api/credentials.
+//
+//   GET    /projects                       projects + live credential counts
+//   POST   /projects                       admin: create a project
+//   PATCH  /projects/:projectId            admin: rename / set active|inactive
+//   GET    /projects/:projectId            project + credential summaries (no values)
+//   GET    /projects/:projectId/deleted    admin: soft-deleted credentials
+//   POST   /projects/:projectId            create a credential
+//   GET    /:id                            one credential WITH decrypted values (audited, rate-limited)
+//   PUT    /:id                            replace summary + fields
+//   DELETE /:id                            admin: soft delete
+//   POST   /:id/restore                    admin: undo a soft delete
+//   POST   /:id/audit                      browser-reported reveal / copy
+//   GET    /activity                       admin: audit feed (?before, limit, action, userId, projectId)
+//   GET    /activity/users                 admin: users who appear in the feed
+//   POST   /export                         download as an encrypted PDF (admin-granted permission + fresh authenticator code)
+//   /vault/*                                vault sign-in + Access admin (vault-routes.js)
+//
+// Portal admins and operators only; viewers get 403 on everything. Everything
+// except /vault needs an unlocked vault session (401 `vault_locked`). "admin"
+// above means the vault login's own role (Credentials admin), set on Access.
+// Mutations need CSRF. Responses are no-store so values never land in a
+// browser or proxy cache. Request bodies are never logged: they carry the
+// plaintext values.
+
+import express from "express";
+
+import { requireAuth } from "../middleware/requireAuth.js";
+import { requireCsrf } from "../middleware/requireCsrf.js";
+import { requireRole } from "../middleware/requireRole.js";
+import { rateLimit } from "../middleware/rateLimit.js";
+import { asyncRoute } from "../util/httpError.js";
+import { clientIp } from "../util/clientIp.js";
+
+import { credentialsKeyConfigured } from "./crypto.js";
+import { parseClientAudit, parseCredentialInput, parseExportInput, parseId, parseProjectInput } from "./validate.js";
+import {
+  AUDIT_ACTIONS,
+  createCredential,
+  createProject,
+  credentialProjectId,
+  getCredential,
+  getProject,
+  listActivity,
+  listActivityUsers,
+  listCredentials,
+  listDeletedCredentials,
+  listProjects,
+  loadCredentialsForExport,
+  recordAudit,
+  restoreCredential,
+  softDeleteCredential,
+  updateCredential,
+  updateProject,
+} from "./db.js";
+import { buildCredentialsPdf } from "./export-pdf.js";
+import { canExport, confirmFreshCode, requireVault, requireVaultAdmin } from "./vault.js";
+import vaultRouter from "./vault-routes.js";
+import { pool } from "../../db.js";
+
+const router = express.Router();
+
+router.use(requireAuth(), requireRole("admin", "operator"), (req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  if (!credentialsKeyConfigured()) {
+    return res
+      .status(503)
+      .json({ error: "Credentials are not configured on the server", code: "credentials_not_configured" });
+  }
+  next();
+});
+
+router.use("/vault", vaultRouter);
+router.use(requireVault());
+
+// Credentials admin = the vault login's role, not the portal role.
+const adminOnly = requireVaultAdmin();
+// Every GET /:id returns plaintext secrets: cap how fast one user can walk them.
+const revealLimit = rateLimit({ capacity: 30, refillPerSec: 0.5, scope: "cred-reveal" });
+const auditLimit = rateLimit({ capacity: 60, refillPerSec: 1, scope: "cred-audit" });
+// A full export is every password at once: a few tries (typos in the code
+// count), then 1 per minute.
+const exportLimit = rateLimit({ capacity: 5, refillPerSec: 1 / 60, scope: "cred-export" });
+
+function notFound(what) {
+  const e = new Error(`${what} not found`);
+  e.status = 404;
+  e.code = "not_found";
+  return e;
+}
+
+const ctx = (req) => ({ actor: { id: req.user.id, username: req.user.username }, ip: clientIp(req) });
+
+router.get(
+  "/activity",
+  adminOnly,
+  asyncRoute(async (req, res) => {
+    const q = req.query;
+    const action = typeof q.action === "string" && AUDIT_ACTIONS.includes(q.action) ? q.action : null;
+    const limit = Math.min(200, Math.max(1, Number(q.limit) || 50));
+    const idOrNull = (v, what) => (v === undefined || v === "" ? null : parseId(v, what));
+    res.json(
+      await listActivity({
+        before: idOrNull(q.before, "cursor"),
+        limit,
+        action,
+        userId: idOrNull(q.userId, "user id"),
+        projectId: idOrNull(q.projectId, "project id"),
+      })
+    );
+  })
+);
+
+router.get(
+  "/activity/users",
+  adminOnly,
+  asyncRoute(async (_req, res) => {
+    res.json(await listActivityUsers());
+  })
+);
+
+router.get(
+  "/projects",
+  asyncRoute(async (_req, res) => {
+    res.json(await listProjects());
+  })
+);
+
+router.post(
+  "/projects",
+  requireCsrf(),
+  adminOnly,
+  asyncRoute(async (req, res) => {
+    const { actor, ip } = ctx(req);
+    res.status(201).json(await createProject(actor, ip, parseProjectInput(req.body)));
+  })
+);
+
+router.patch(
+  "/projects/:projectId",
+  requireCsrf(),
+  adminOnly,
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.projectId, "project id");
+    const { actor, ip } = ctx(req);
+    const project = await updateProject(actor, ip, id, parseProjectInput(req.body, { partial: true }));
+    if (!project) throw notFound("Project");
+    res.json(project);
+  })
+);
+
+router.get(
+  "/projects/:projectId",
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.projectId, "project id");
+    const project = await getProject(id);
+    if (!project) throw notFound("Project");
+    res.json({ project, credentials: await listCredentials(id) });
+  })
+);
+
+router.get(
+  "/projects/:projectId/deleted",
+  adminOnly,
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.projectId, "project id");
+    if (!(await getProject(id))) throw notFound("Project");
+    res.json(await listDeletedCredentials(id));
+  })
+);
+
+router.post(
+  "/projects/:projectId",
+  requireCsrf(),
+  asyncRoute(async (req, res) => {
+    const projectId = parseId(req.params.projectId, "project id");
+    const input = parseCredentialInput(req.body);
+    const { actor, ip } = ctx(req);
+    const created = await createCredential(actor, ip, projectId, input);
+    if (!created) throw notFound("Project");
+    res.status(201).json(created);
+  })
+);
+
+router.get(
+  "/:id",
+  revealLimit,
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.id, "credential id");
+    const { actor, ip } = ctx(req);
+    const credential = await getCredential(actor, ip, id);
+    if (!credential) throw notFound("Credential");
+    res.json(credential);
+  })
+);
+
+router.put(
+  "/:id",
+  requireCsrf(),
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.id, "credential id");
+    const input = parseCredentialInput(req.body);
+    const { actor, ip } = ctx(req);
+    const updated = await updateCredential(actor, ip, id, input);
+    if (!updated) throw notFound("Credential");
+    res.json(updated);
+  })
+);
+
+router.delete(
+  "/:id",
+  requireCsrf(),
+  adminOnly,
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.id, "credential id");
+    const { actor, ip } = ctx(req);
+    if (!(await softDeleteCredential(actor, ip, id))) throw notFound("Credential");
+    res.status(204).end();
+  })
+);
+
+router.post(
+  "/:id/restore",
+  requireCsrf(),
+  adminOnly,
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.id, "credential id");
+    const { actor, ip } = ctx(req);
+    const restored = await restoreCredential(actor, ip, id);
+    if (!restored) throw notFound("Deleted credential");
+    res.json(restored);
+  })
+);
+
+router.post(
+  "/:id/audit",
+  requireCsrf(),
+  auditLimit,
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.id, "credential id");
+    const { action, fieldName } = parseClientAudit(req.body);
+    const projectId = await credentialProjectId(id);
+    if (projectId == null) throw notFound("Credential");
+    const { actor, ip } = ctx(req);
+    await recordAudit(pool, {
+      actor,
+      ip,
+      action,
+      credentialId: id,
+      projectId,
+      detail: fieldName ? { fieldName } : { allFields: true },
+    });
+    res.status(204).end();
+  })
+);
+
+/**
+ * Download credentials as a PDF, AES-256 encrypted with a password the user
+ * picks. Needs the admin-granted export permission and a fresh authenticator
+ * code on top of the vault session; the `export` audit row is written before
+ * a single byte leaves (fail closed).
+ */
+router.post(
+  "/export",
+  requireCsrf(),
+  exportLimit,
+  asyncRoute(async (req, res) => {
+    if (!(await canExport(req.user.id))) {
+      const e = new Error("You don't have permission to download credentials. Ask an admin.");
+      e.status = 403;
+      e.code = "export_not_allowed";
+      throw e;
+    }
+    const input = parseExportInput(req.body);
+    const { actor, ip } = ctx(req);
+    await confirmFreshCode({ actor, ip }, input.code);
+
+    const groups = await loadCredentialsForExport(input);
+    if (input.projectId && groups.length === 0) throw notFound("Project");
+    const credentialCount = groups.reduce((n, g) => n + g.credentials.length, 0);
+    await recordAudit(pool, {
+      actor,
+      ip,
+      action: "export",
+      projectId: input.projectId,
+      detail: {
+        scope: input.projectId ? "project" : "all",
+        includeInactive: input.includeInactive,
+        projectCount: groups.length,
+        credentialCount,
+      },
+    });
+
+    const scopeLabel = input.projectId
+      ? `Project: ${groups[0].project.name}`
+      : input.includeInactive
+        ? "All projects (active and inactive)"
+        : "All active projects";
+    const pdf = await buildCredentialsPdf({
+      groups,
+      scopeLabel,
+      exportedBy: actor.username,
+      password: input.pdfPassword,
+    });
+    const slug = input.projectId
+      ? groups[0].project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project"
+      : "all";
+    res.set("Content-Type", "application/pdf");
+    res.set("Content-Disposition", `attachment; filename="credentials-${slug}-${new Date().toISOString().slice(0, 10)}.pdf"`);
+    res.set("Content-Length", String(pdf.length));
+    res.end(pdf);
+  })
+);
+
+export default router;

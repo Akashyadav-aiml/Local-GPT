@@ -72,6 +72,10 @@ import { initNewsSchema } from "./src/news/db.js";
 import newsRouter from "./src/news/routes.js";
 import { runNewsScrape, runSessionBroadcasts, checkNewsTimezone } from "./src/news/service.js";
 import aiRouter from "./src/ai/routes.js";
+import { initCredentialsSchema } from "./src/credentials/db.js";
+import { initVaultSchema } from "./src/credentials/vault.js";
+import { credentialsKeyConfigured } from "./src/credentials/crypto.js";
+import credentialsRouter from "./src/credentials/routes.js";
 import pushRouter from "./src/notifications/push-routes.js";
 import { initPushSchema, validatePushBootEnv } from "./src/notifications/push.js";
 import { initFcmSchema, initFcm, validateFcmBootEnv } from "./src/notifications/fcm.js";
@@ -347,6 +351,11 @@ app.use("/api/news", newsRouter);
 // AI writing help — suggestion only; never sends. Own module, no WhatsApp,
 // notification or presence imports. Off unless ANTHROPIC_API_KEY is set.
 app.use("/api/ai", aiRouter);
+
+// Credentials — client logins per project, values AES-256-GCM encrypted at
+// rest (CREDENTIALS_ENC_KEY). Own tables only; admin + operator; every reveal
+// is audited and rate-limited. Answers 503 while the key is unset.
+app.use("/api/credentials", credentialsRouter);
 
 // Convenience: the user's "active" session is whichever one they choose in
 // the UI — the server doesn't pick one for them. The client sends sessionId
@@ -1097,6 +1106,12 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     logger.info("boot_issues_schema_ready");
     await initNewsSchema();
     logger.info("boot_news_schema_ready");
+    await initCredentialsSchema();
+    // Vault logins + sessions for the Credentials section (FKs auth_users).
+    await initVaultSchema();
+    logger.info("boot_credentials_schema_ready");
+    if (credentialsKeyConfigured()) logger.info("credentials_configured");
+    else logger.warn("credentials_not_configured");
     // Validate the Forex-News scheduler clock now that the schema is ready. Logs
     // news_timezone_ok, or news_timezone_unresolved (loud) and switches the
     // auto-broadcast gate to a fixed UTC+4 fallback so a degraded Node/ICU on the
