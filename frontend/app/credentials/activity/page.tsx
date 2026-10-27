@@ -53,6 +53,8 @@ const ACTION: Record<ActivityAction, { label: string; icon: LucideIcon; tone: To
   restore: { label: "Restored credential", icon: RotateCcw, tone: "ok" },
   project_create: { label: "Created project", icon: FolderPen, tone: "ok" },
   project_update: { label: "Edited project", icon: FolderPen, tone: "muted" },
+  project_delete: { label: "Deleted project", icon: Trash2, tone: "bad" },
+  project_restore: { label: "Restored project", icon: RotateCcw, tone: "ok" },
   vault_unlock: { label: "Unlocked vault", icon: LockOpen, tone: "ok" },
   vault_failed: { label: "Failed sign-in", icon: ShieldAlert, tone: "bad" },
   vault_enroll: { label: "Set up authenticator", icon: QrCode, tone: "ok" },
@@ -106,6 +108,10 @@ function describe(item: ActivityItem, names: Map<number, string>): string {
   if (item.action === "project_update") {
     const changed = Object.keys(d).filter((k) => k !== "name" || item.project?.name !== d.name);
     if (changed.length) parts.push(`changed ${changed.join(", ")}`);
+  }
+  if (item.action === "project_delete") {
+    const n = num(d.credentialCount);
+    if (n !== null) parts.push(`with ${n} ${n === 1 ? "credential" : "credentials"}`);
   }
   if (item.action === "export") {
     parts.push(d.scope === "project" ? "one project" : d.includeInactive === true ? "all projects incl. inactive" : "all active projects");

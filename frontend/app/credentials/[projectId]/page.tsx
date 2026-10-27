@@ -8,7 +8,18 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { AlertTriangle, ArrowLeft, ChevronRight, FileLock2, KeyRound, Pencil, Plus, RefreshCw, RotateCcw } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ChevronRight,
+  FileLock2,
+  KeyRound,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+} from "lucide-react";
 import clsx from "clsx";
 import { useAuth } from "@/components/AuthGate";
 import { useConfirm } from "@/components/ConfirmDialog";
@@ -24,7 +35,9 @@ import {
   apiErrorStatus,
   canAccessCredentials,
   createCredential,
+  credentialCountLabel,
   deleteCredential,
+  deleteCredentialProject,
   getCredential,
   getCredentialProject,
   listDeletedCredentials,
@@ -163,6 +176,25 @@ export default function CredentialProjectPage() {
     await load();
   }
 
+  async function removeProject(project: ProjectDetails, credentialCount: number) {
+    const ok = await confirm({
+      title: `Delete ‘${project.name}’?`,
+      body:
+        credentialCount > 0
+          ? `Its ${credentialCountLabel(credentialCount)} disappear for everyone too. An admin can restore the project from Recently deleted on the Projects page.`
+          : "It disappears for everyone. An admin can restore it from Recently deleted on the Projects page.",
+      confirmLabel: "Delete",
+    });
+    if (!ok) return;
+    try {
+      await deleteCredentialProject(project.id);
+      notify.success(`Deleted ${project.name}`);
+      router.push("/credentials/projects");
+    } catch (e) {
+      notify.error("Couldn’t delete project", { description: e instanceof Error ? e.message : undefined });
+    }
+  }
+
   if (!allowed || (state.kind === "error" && state.status === 403)) {
     return (
       <Shell>
@@ -223,15 +255,24 @@ export default function CredentialProjectPage() {
             {ready && <ProjectTags tags={ready.project.tags} className="mt-2" />}
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           {canExport && ready && (
             <button type="button" onClick={() => setExporting(true)} className={secondaryButton}>
               <FileLock2 size={14} aria-hidden /> Download PDF
             </button>
           )}
-          {isAdmin && ready && (
+          {ready && (
             <button type="button" onClick={() => setProjectFormOpen(true)} className={secondaryButton}>
               <Pencil size={14} aria-hidden /> Edit project
+            </button>
+          )}
+          {ready && (
+            <button
+              type="button"
+              onClick={() => void removeProject(ready.project, ready.credentials.length)}
+              className={secondaryButton}
+            >
+              <Trash2 size={14} aria-hidden /> Delete project
             </button>
           )}
           <button

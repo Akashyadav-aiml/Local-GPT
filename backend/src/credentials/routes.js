@@ -2,7 +2,10 @@
 //
 //   GET    /projects                       projects + live credential counts
 //   POST   /projects                       create a project (any role)
-//   PATCH  /projects/:projectId            admin: rename / set active|inactive
+//   PATCH  /projects/:projectId            rename / set active|inactive / tags (any role)
+//   DELETE /projects/:projectId            soft delete, with its credentials (any role; only admins restore)
+//   GET    /projects/deleted               admin: soft-deleted projects
+//   POST   /projects/:projectId/restore    admin: undo a project delete
 //   GET    /projects/:projectId            project + credential summaries (no values)
 //   GET    /projects/:projectId/deleted    admin: soft-deleted credentials
 //   POST   /projects/:projectId            create a credential
@@ -45,11 +48,14 @@ import {
   listActivityUsers,
   listCredentials,
   listDeletedCredentials,
+  listDeletedProjects,
   listProjects,
   loadCredentialsForExport,
   recordAudit,
   restoreCredential,
+  restoreProject,
   softDeleteCredential,
+  softDeleteProject,
   updateCredential,
   updateProject,
 } from "./db.js";
@@ -138,12 +144,44 @@ router.post(
 router.patch(
   "/projects/:projectId",
   requireCsrf(),
-  adminOnly,
   asyncRoute(async (req, res) => {
     const id = parseId(req.params.projectId, "project id");
     const { actor, ip } = ctx(req);
     const project = await updateProject(actor, ip, id, parseProjectInput(req.body, { partial: true }));
     if (!project) throw notFound("Project");
+    res.json(project);
+  })
+);
+
+router.delete(
+  "/projects/:projectId",
+  requireCsrf(),
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.projectId, "project id");
+    const { actor, ip } = ctx(req);
+    if (!(await softDeleteProject(actor, ip, id))) throw notFound("Project");
+    res.status(204).end();
+  })
+);
+
+// Before /projects/:projectId, which would read "deleted" as an id.
+router.get(
+  "/projects/deleted",
+  adminOnly,
+  asyncRoute(async (_req, res) => {
+    res.json(await listDeletedProjects());
+  })
+);
+
+router.post(
+  "/projects/:projectId/restore",
+  requireCsrf(),
+  adminOnly,
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.projectId, "project id");
+    const { actor, ip } = ctx(req);
+    const project = await restoreProject(actor, ip, id);
+    if (!project) throw notFound("Deleted project");
     res.json(project);
   })
 );

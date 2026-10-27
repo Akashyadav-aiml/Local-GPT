@@ -3,25 +3,30 @@
 /**
  * Credentials — pick a project to manage its client logins (RDP, MT5
  * manager, CRM…). This page only lists project names and credential counts;
- * values are fetched one credential at a time on the project page.
+ * values are fetched one credential at a time on the project page. A login
+ * for a new client starts here too: New Project creates it and opens it.
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import Link from "next/link";
-import { AlertTriangle, FileLock2, FolderKey, RefreshCw, Search } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { AlertTriangle, FileLock2, FolderKey, Plus, RefreshCw, Search } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
 import {
   CredentialProjectCard,
   CredentialProjectCardSkeleton,
 } from "@/components/credentials/CredentialProjectCard";
 import { ExportDialog } from "@/components/credentials/ExportDialog";
-import { secondaryButton } from "@/components/credentials/Modal";
+import { primaryButton, secondaryButton } from "@/components/credentials/Modal";
+import { ProjectFormModal } from "@/components/credentials/ProjectFormModal";
 import { useVault } from "@/components/credentials/VaultProvider";
+import { notify } from "@/lib/notify";
 import {
   apiErrorStatus,
   canAccessCredentials,
+  createCredentialProject,
   listCredentialProjects,
   type CredentialProject,
+  type ProjectInput,
 } from "@/lib/credentials";
 
 type LoadState =
@@ -35,7 +40,9 @@ export default function CredentialsPage() {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [query, setQuery] = useState("");
   const [exporting, setExporting] = useState(false);
+  const [creating, setCreating] = useState(false);
   const canExport = !!useVault().status?.canExport;
+  const router = useRouter();
 
   const load = useCallback(async () => {
     setState({ kind: "loading" });
@@ -55,17 +62,28 @@ export default function CredentialsPage() {
     if (allowed) void load();
   }, [allowed, load]);
 
-  const { active, inactive } = useMemo(() => {
+  const { active, inactive, tagPool } = useMemo(() => {
     const projects = state.kind === "ready" ? state.projects : [];
     const q = query.trim().toLowerCase();
     const shown = (q ? projects.filter((p) => p.name.toLowerCase().includes(q)) : [...projects]).sort(
       (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
     );
+    const pool = new Map<string, string>();
+    for (const p of projects) for (const t of p.tags) if (!pool.has(t.toLowerCase())) pool.set(t.toLowerCase(), t);
     return {
       active: shown.filter((p) => p.status !== "inactive"),
       inactive: shown.filter((p) => p.status === "inactive"),
+      tagPool: [...pool.values()].sort((a, b) => a.localeCompare(b)),
     };
   }, [state, query]);
+
+  // Errors (e.g. 409 name taken) surface inside the modal.
+  async function createProject(value: ProjectInput) {
+    const created = await createCredentialProject(value);
+    setCreating(false);
+    notify.success(`Created ${created.name}`, { description: "Add its credentials with Add Credential." });
+    router.push(`/credentials/${created.id}`);
+  }
 
   const total = state.kind === "ready" ? state.projects.length : 0;
 
@@ -93,6 +111,11 @@ export default function CredentialsPage() {
           {canExport && total > 0 && (
             <button type="button" onClick={() => setExporting(true)} className={`${secondaryButton} h-10 shrink-0`}>
               <FileLock2 size={15} aria-hidden /> Download PDF
+            </button>
+          )}
+          {state.kind === "ready" && (
+            <button type="button" onClick={() => setCreating(true)} className={`${primaryButton} h-10 shrink-0`}>
+              <Plus size={15} aria-hidden /> New Project
             </button>
           )}
         </div>
@@ -123,11 +146,11 @@ export default function CredentialsPage() {
       ) : total === 0 ? (
         <Notice
           title="No projects yet"
-          body="Create a project on the Projects page, then add its credentials."
+          body="Create a project for the client, then add its credentials."
           action={
-            <Link href="/credentials/projects" className={secondaryButton}>
-              Go to Projects
-            </Link>
+            <button type="button" onClick={() => setCreating(true)} className={secondaryButton}>
+              <Plus size={14} aria-hidden /> New Project
+            </button>
           }
         />
       ) : active.length === 0 && inactive.length === 0 ? (
@@ -151,6 +174,13 @@ export default function CredentialsPage() {
         </div>
       )}
       <ExportDialog open={exporting} project={null} onClose={() => setExporting(false)} />
+      <ProjectFormModal
+        open={creating}
+        initial={null}
+        suggestions={tagPool}
+        onClose={() => setCreating(false)}
+        onSubmit={createProject}
+      />
     </div>
   );
 }

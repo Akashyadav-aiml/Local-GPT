@@ -1,6 +1,6 @@
 // Credentials — client logins (RDP, MT5 manager, CRM…) grouped by project.
 //
-//   credential_projects     a client/project; active or inactive
+//   credential_projects     a client/project; active or inactive; soft-deleted via deleted_at
 //   credentials             one login set; soft-deleted via deleted_at
 //   credential_fields       name + AES-256-GCM value (own IV + tag per value)
 //   credential_audit_logs   who viewed / revealed / copied / changed what
@@ -27,6 +27,8 @@ export const AUDIT_ACTIONS = [
   "restore",
   "project_create",
   "project_update",
+  "project_delete",
+  "project_restore",
   // Vault sign-in (vault.js)
   "vault_unlock",
   "vault_failed",
@@ -52,12 +54,18 @@ export async function initCredentialsSchema() {
       CONSTRAINT credential_projects_status_chk CHECK (status IN ('active','inactive'))
     );
   `);
-  await pool.query(
-    `CREATE UNIQUE INDEX IF NOT EXISTS ux_credential_projects_name ON credential_projects (lower(name))`
-  );
   // Project details shown on the Projects page.
   await pool.query(`
     ALTER TABLE credential_projects ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}';
+    ALTER TABLE credential_projects ADD COLUMN IF NOT EXISTS deleted_at BIGINT;
+    ALTER TABLE credential_projects ADD COLUMN IF NOT EXISTS deleted_by_user_id INTEGER REFERENCES auth_users(id) ON DELETE SET NULL;
+  `);
+  // Names are unique among live projects only, so a deleted project's name can
+  // be reused (restoring it then answers 409 until one is renamed).
+  await pool.query(`
+    DROP INDEX IF EXISTS ux_credential_projects_name;
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_credential_projects_live_name
+      ON credential_projects (lower(name)) WHERE deleted_at IS NULL;
   `);
 
   await pool.query(`
@@ -173,6 +181,7 @@ export async function listProjects() {
             COUNT(c.id) FILTER (WHERE c.deleted_at IS NULL)::int AS credential_count
        FROM credential_projects p
        LEFT JOIN credentials c ON c.project_id = p.id
+      WHERE p.deleted_at IS NULL
       GROUP BY p.id
       ORDER BY lower(p.name)`
   );
@@ -180,8 +189,73 @@ export async function listProjects() {
 }
 
 export async function getProject(id) {
-  const { rows } = await pool.query(`SELECT ${PROJECT_COLS} FROM credential_projects p WHERE p.id = $1`, [id]);
+  const { rows } = await pool.query(
+    `SELECT ${PROJECT_COLS} FROM credential_projects p WHERE p.id = $1 AND p.deleted_at IS NULL`,
+    [id]
+  );
   return rows[0] ? rowToProject(rows[0]) : null;
+}
+
+export async function listDeletedProjects() {
+  const { rows } = await pool.query(
+    `SELECT ${PROJECT_COLS}, p.deleted_at, u.username AS deleted_by,
+            (SELECT COUNT(*)::int FROM credentials c WHERE c.project_id = p.id AND c.deleted_at IS NULL)
+              AS credential_count
+       FROM credential_projects p
+       LEFT JOIN auth_users u ON u.id = p.deleted_by_user_id
+      WHERE p.deleted_at IS NOT NULL
+      ORDER BY p.deleted_at DESC`
+  );
+  return rows.map((r) => ({
+    ...rowToProject(r),
+    credentialCount: r.credential_count,
+    deletedAt: Number(r.deleted_at),
+    deletedBy: r.deleted_by ?? null,
+  }));
+}
+
+/**
+ * Soft delete: the project and every credential in it disappear for everyone
+ * (their own deleted_at is left alone), and an admin can restore it.
+ */
+export async function softDeleteProject(actor, ip, id) {
+  return inTransaction(async (db) => {
+    const { rows } = await db.query(
+      `UPDATE credential_projects p SET deleted_at = $2, deleted_by_user_id = $3
+        WHERE p.id = $1 AND p.deleted_at IS NULL
+      RETURNING p.name,
+                (SELECT COUNT(*)::int FROM credentials c WHERE c.project_id = p.id AND c.deleted_at IS NULL)
+                  AS credential_count`,
+      [id, Date.now(), actor.id]
+    );
+    if (!rows[0]) return null;
+    await recordAudit(db, {
+      actor,
+      ip,
+      action: "project_delete",
+      projectId: id,
+      detail: { name: rows[0].name, credentialCount: rows[0].credential_count },
+    });
+    return { id };
+  });
+}
+
+export async function restoreProject(actor, ip, id) {
+  try {
+    return await inTransaction(async (db) => {
+      const { rows } = await db.query(
+        `UPDATE credential_projects p SET deleted_at = NULL, deleted_by_user_id = NULL, updated_at = $2
+          WHERE p.id = $1 AND p.deleted_at IS NOT NULL
+        RETURNING ${PROJECT_COLS}`,
+        [id, Date.now()]
+      );
+      if (!rows[0]) return null;
+      await recordAudit(db, { actor, ip, action: "project_restore", projectId: id });
+      return rowToProject(rows[0]);
+    });
+  } catch (e) {
+    throw uniqueNameError(e);
+  }
 }
 
 function uniqueNameError(e) {
@@ -230,7 +304,7 @@ export async function updateProject(actor, ip, id, patch) {
       const { rows } = await db.query(
         `UPDATE credential_projects p
             SET ${[...sets, `updated_at = $${keys.length + 2}`].join(", ")}
-          WHERE p.id = $1
+          WHERE p.id = $1 AND p.deleted_at IS NULL
         RETURNING ${PROJECT_COLS}`,
         [id, ...keys.map((k) => patch[k]), Date.now()]
       );
@@ -283,7 +357,10 @@ export async function listDeletedCredentials(projectId) {
 /** The only function that decrypts. Logs a `view` before returning values. */
 export async function getCredential(actor, ip, id) {
   const { rows } = await pool.query(
-    `SELECT id, project_id, summary, updated_at FROM credentials WHERE id = $1 AND deleted_at IS NULL`,
+    `SELECT c.id, c.project_id, c.summary, c.updated_at
+       FROM credentials c
+       JOIN credential_projects p ON p.id = c.project_id AND p.deleted_at IS NULL
+      WHERE c.id = $1 AND c.deleted_at IS NULL`,
     [id]
   );
   const c = rows[0];
@@ -329,7 +406,10 @@ function summaryOf(row, fieldCount) {
 
 export async function createCredential(actor, ip, projectId, input) {
   return inTransaction(async (db) => {
-    const { rows: p } = await db.query(`SELECT id FROM credential_projects WHERE id = $1 FOR SHARE`, [projectId]);
+    const { rows: p } = await db.query(
+      `SELECT id FROM credential_projects WHERE id = $1 AND deleted_at IS NULL FOR SHARE`,
+      [projectId]
+    );
     if (!p[0]) return null;
     const now = Date.now();
     const { rows } = await db.query(
@@ -354,7 +434,11 @@ export async function createCredential(actor, ip, projectId, input) {
 export async function updateCredential(actor, ip, id, input) {
   return inTransaction(async (db) => {
     const { rows: cur } = await db.query(
-      `SELECT id, project_id FROM credentials WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+      `SELECT c.id, c.project_id
+         FROM credentials c
+         JOIN credential_projects p ON p.id = c.project_id AND p.deleted_at IS NULL
+        WHERE c.id = $1 AND c.deleted_at IS NULL
+        FOR UPDATE OF c`,
       [id]
     );
     if (!cur[0]) return null;
@@ -377,14 +461,20 @@ export async function updateCredential(actor, ip, id, input) {
   });
 }
 
+// Credentials inside a deleted project can't be deleted or restored on their
+// own; the project comes back first.
 async function setDeleted(actor, ip, id, deleted) {
   return inTransaction(async (db) => {
     const { rows } = await db.query(
       deleted
-        ? `UPDATE credentials SET deleted_at = $2, deleted_by_user_id = $3
-            WHERE id = $1 AND deleted_at IS NULL RETURNING id, project_id`
-        : `UPDATE credentials SET deleted_at = NULL, deleted_by_user_id = NULL, updated_at = $2, updated_by_user_id = $3
-            WHERE id = $1 AND deleted_at IS NOT NULL RETURNING id, project_id`,
+        ? `UPDATE credentials c SET deleted_at = $2, deleted_by_user_id = $3
+             FROM credential_projects p
+            WHERE c.id = $1 AND c.deleted_at IS NULL AND p.id = c.project_id AND p.deleted_at IS NULL
+          RETURNING c.id, c.project_id`
+        : `UPDATE credentials c SET deleted_at = NULL, deleted_by_user_id = NULL, updated_at = $2, updated_by_user_id = $3
+             FROM credential_projects p
+            WHERE c.id = $1 AND c.deleted_at IS NOT NULL AND p.id = c.project_id AND p.deleted_at IS NULL
+          RETURNING c.id, c.project_id`,
       [id, Date.now(), actor.id]
     );
     if (!rows[0]) return null;
@@ -413,7 +503,7 @@ export const restoreCredential = (actor, ip, id) => setDeleted(actor, ip, id, fa
 export async function loadCredentialsForExport({ projectId = null, includeInactive = false }) {
   const { rows: projects } = await pool.query(
     `SELECT ${PROJECT_COLS} FROM credential_projects p
-      WHERE ${projectId ? "p.id = $1" : includeInactive ? "TRUE" : "p.status = 'active'"}
+      WHERE p.deleted_at IS NULL AND ${projectId ? "p.id = $1" : includeInactive ? "TRUE" : "p.status = 'active'"}
       ORDER BY lower(p.name)`,
     projectId ? [projectId] : []
   );
@@ -455,7 +545,10 @@ export async function loadCredentialsForExport({ projectId = null, includeInacti
 /** For browser-reported reveal/copy events: the credential must be live. */
 export async function credentialProjectId(id) {
   const { rows } = await pool.query(
-    `SELECT project_id FROM credentials WHERE id = $1 AND deleted_at IS NULL`,
+    `SELECT c.project_id
+       FROM credentials c
+       JOIN credential_projects p ON p.id = c.project_id AND p.deleted_at IS NULL
+      WHERE c.id = $1 AND c.deleted_at IS NULL`,
     [id]
   );
   return rows[0]?.project_id ?? null;

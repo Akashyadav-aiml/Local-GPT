@@ -290,9 +290,8 @@ describe("credentials API", () => {
     assert.equal((await call("operator", "GET", "/projects")).json[0].credentialCount, 1);
   });
 
-  test("admins edit project details; unsent fields are kept", async () => {
-    assert.equal((await call("operator", "PATCH", `/projects/${projectId}`, { status: "inactive" })).status, 403);
-    const r = await call("admin", "PATCH", `/projects/${projectId}`, {
+  test("users edit project details; unsent fields are kept", async () => {
+    const r = await call("operator", "PATCH", `/projects/${projectId}`, {
       name: "CentFX Ltd",
       tags: ["Meta Management", " Bridge ", "bridge"],
     });
@@ -302,11 +301,56 @@ describe("credentials API", () => {
       status: "active",
       tags: ["Meta Management", "Bridge"],
     });
-    const deactivated = await call("admin", "PATCH", `/projects/${projectId}`, { status: "inactive" });
+    const deactivated = await call("operator", "PATCH", `/projects/${projectId}`, { status: "inactive" });
     assert.deepEqual([deactivated.json.status, deactivated.json.tags], ["inactive", ["Meta Management", "Bridge"]]);
 
     const created = await call("admin", "POST", "/projects", { name: "PitX", tags: ["RMS"] });
     assert.deepEqual([created.json.tags, created.json.status], [["RMS"], "active"]);
+  });
+
+  test("users delete projects; delete is soft, hides its credentials, only admins restore", async () => {
+    const id = (await call("operator", "POST", "/projects", { name: "Short Lived" })).json.id;
+    const credId = (
+      await call("operator", "POST", `/projects/${id}`, {
+        summary: "Temp RDP",
+        fields: [{ name: "Password", value: SECRET }],
+      })
+    ).json.id;
+
+    assert.equal((await call("operator", "DELETE", `/projects/${id}`)).status, 204);
+    assert.equal((await call("operator", "DELETE", `/projects/${id}`)).status, 404, "already deleted");
+    assert.equal((await call("operator", "GET", "/projects")).json.some((p) => p.id === id), false);
+    for (const [method, path, body] of [
+      ["GET", `/projects/${id}`],
+      ["PATCH", `/projects/${id}`, { name: "Back" }],
+      ["POST", `/projects/${id}`, { summary: "x", fields: [{ name: "a", value: "b" }] }],
+      ["GET", `/${credId}`],
+      ["PUT", `/${credId}`, { summary: "x", fields: [{ name: "a", value: "b" }] }],
+      ["DELETE", `/${credId}`],
+      ["POST", `/${credId}/audit`, { action: "copy" }],
+    ]) {
+      assert.equal((await call("operator", method, path, body)).status, 404, `${method} ${path}`);
+    }
+
+    assert.equal((await call("operator", "GET", "/projects/deleted")).status, 403);
+    assert.equal((await call("operator", "POST", `/projects/${id}/restore`)).status, 403);
+    const deleted = await call("admin", "GET", "/projects/deleted");
+    assert.deepEqual(
+      deleted.json.map((d) => [d.id, d.name, d.credentialCount, d.deletedBy]),
+      [[id, "Short Lived", 1, "operator"]]
+    );
+
+    // The name is free again, so restoring the original clashes until that one goes.
+    const reuse = await call("operator", "POST", "/projects", { name: "short lived" });
+    assert.equal(reuse.status, 201);
+    assert.equal((await call("admin", "POST", `/projects/${id}/restore`)).status, 409);
+    assert.equal((await call("operator", "DELETE", `/projects/${reuse.json.id}`)).status, 204);
+
+    const restored = await call("admin", "POST", `/projects/${id}/restore`);
+    assert.equal(restored.status, 200);
+    assert.equal((await call("operator", "GET", `/${credId}`)).status, 200, "its credentials come back");
+    // Left deleted: the export tests below expect only their own active project.
+    assert.equal((await call("operator", "DELETE", `/projects/${id}`)).status, 204);
   });
 
   test("reveal endpoint is rate-limited per user", async () => {

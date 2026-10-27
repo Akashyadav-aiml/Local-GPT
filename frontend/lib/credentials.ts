@@ -34,6 +34,8 @@ export type CredentialProject = ProjectDetails & { credentialCount: number };
 
 export type ProjectInput = Omit<ProjectDetails, "id">;
 
+export type DeletedProject = CredentialProject & { deletedAt: number; deletedBy: string | null };
+
 export type CredentialSummary = {
   id: number;
   summary: string;
@@ -111,6 +113,14 @@ export const createCredentialProject = (input: ProjectInput) =>
 
 export const updateCredentialProject = (id: number, patch: Partial<ProjectInput>) =>
   guarded(patchJSON<ProjectDetails>(`${BASE}/projects/${id}`, patch));
+
+/** Soft delete: the project and its credentials disappear; an admin can restore it. */
+export const deleteCredentialProject = (id: number) => guarded(deleteJSON<void>(`${BASE}/projects/${id}`));
+
+export const listDeletedProjects = () => guarded(getJSON<DeletedProject[]>(`${BASE}/projects/deleted`, noStore));
+
+export const restoreCredentialProject = (id: number) =>
+  guarded(postJSON<ProjectDetails>(`${BASE}/projects/${id}/restore`, {}));
 
 export const getCredentialProject = (id: number) =>
   guarded(
@@ -239,6 +249,8 @@ export const ACTIVITY_ACTIONS = [
   "restore",
   "project_create",
   "project_update",
+  "project_delete",
+  "project_restore",
   "vault_unlock",
   "vault_failed",
   "vault_enroll",

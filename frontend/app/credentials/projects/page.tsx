@@ -2,13 +2,15 @@
 
 /**
  * Projects — the client list behind Credentials: name, modules, status.
- * Anyone in the vault creates projects; Credentials admins also rename and
- * activate/deactivate them.
+ * Anyone in the vault creates, edits and deletes projects; Credentials
+ * admins also restore deleted ones.
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, FolderKanban, Plus, RefreshCw, Search } from "lucide-react";
+import clsx from "clsx";
+import { AlertTriangle, ChevronRight, FolderKanban, Plus, RefreshCw, RotateCcw, Search } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
+import { useConfirm } from "@/components/ConfirmDialog";
 import { useVault } from "@/components/credentials/VaultProvider";
 import { primaryButton, secondaryButton } from "@/components/credentials/Modal";
 import { ProjectCard, ProjectCardSkeleton } from "@/components/credentials/ProjectCard";
@@ -18,9 +20,14 @@ import {
   apiErrorStatus,
   canAccessCredentials,
   createCredentialProject,
+  credentialCountLabel,
+  deleteCredentialProject,
   listCredentialProjects,
+  listDeletedProjects,
+  restoreCredentialProject,
   updateCredentialProject,
   type CredentialProject,
+  type DeletedProject,
   type ProjectInput,
 } from "@/lib/credentials";
 
@@ -39,6 +46,9 @@ export default function ProjectsPage() {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<Editing>({ open: false });
+  const [deleted, setDeleted] = useState<DeletedProject[] | null>(null);
+  const [showDeleted, setShowDeleted] = useState(false);
+  const [confirm, confirmDialog] = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -52,9 +62,20 @@ export default function ProjectsPage() {
     }
   }, []);
 
+  const loadDeleted = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      setDeleted(await listDeletedProjects());
+    } catch {
+      setDeleted([]);
+    }
+  }, [isAdmin]);
+
   useEffect(() => {
-    if (allowed) void load();
-  }, [allowed, load]);
+    if (!allowed) return;
+    void load();
+    void loadDeleted();
+  }, [allowed, load, loadDeleted]);
 
   const projects = state.kind === "ready" ? state.projects : [];
 
@@ -96,15 +117,44 @@ export default function ProjectsPage() {
     }
   }
 
+  async function remove(p: CredentialProject) {
+    const ok = await confirm({
+      title: `Delete ‘${p.name}’?`,
+      body:
+        p.credentialCount > 0
+          ? `Its ${credentialCountLabel(p.credentialCount)} disappear for everyone too. An admin can restore the project from Recently deleted.`
+          : "It disappears for everyone. An admin can restore it from Recently deleted.",
+      confirmLabel: "Delete",
+    });
+    if (!ok) return;
+    try {
+      await deleteCredentialProject(p.id);
+      notify.success(`Deleted ${p.name}`);
+      await Promise.all([load(), loadDeleted()]);
+    } catch (e) {
+      notify.error("Couldn’t delete project", { description: e instanceof Error ? e.message : undefined });
+    }
+  }
+
+  async function restore(p: DeletedProject) {
+    try {
+      await restoreCredentialProject(p.id);
+      notify.success(`Restored ${p.name}`);
+      await Promise.all([load(), loadDeleted()]);
+    } catch (e) {
+      notify.error("Couldn’t restore", { description: e instanceof Error ? e.message : undefined });
+    }
+  }
+
   const renderGrid = (list: CredentialProject[]) => (
     <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
       {list.map((p) => (
         <ProjectCard
           key={p.id}
           project={p}
-          canManage={isAdmin}
           onEdit={(project) => setEditing({ open: true, project })}
           onToggleStatus={(project) => void toggleStatus(project)}
+          onDelete={(project) => void remove(project)}
         />
       ))}
     </div>
@@ -182,6 +232,46 @@ export default function ProjectsPage() {
         </div>
       )}
 
+      {isAdmin && deleted && deleted.length > 0 && (
+        <section className="mt-8">
+          <button
+            type="button"
+            onClick={() => setShowDeleted((s) => !s)}
+            aria-expanded={showDeleted}
+            className="flex items-center gap-2 text-sm font-medium text-text-secondary hover:text-text-primary"
+          >
+            <ChevronRight size={15} aria-hidden className={clsx("transition-transform", showDeleted && "rotate-90")} />
+            Recently deleted <span className="text-text-tertiary">({deleted.length})</span>
+          </button>
+          {showDeleted && (
+            <ul className="mt-3 space-y-2">
+              {deleted.map((d) => (
+                <li
+                  key={d.id}
+                  className="flex items-center gap-3 rounded-xl border border-border-subtle bg-bg-surface px-4 py-3 opacity-70"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-text-primary truncate">{d.name}</p>
+                    <p className="text-[12px] text-text-tertiary">
+                      {credentialCountLabel(d.credentialCount)} · deleted {new Date(d.deletedAt).toLocaleString()}
+                      {d.deletedBy ? ` by ${d.deletedBy}` : ""}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void restore(d)}
+                    aria-label={`Restore ${d.name}`}
+                    className={secondaryButton}
+                  >
+                    <RotateCcw size={14} aria-hidden /> Restore
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
       <ProjectFormModal
         open={editing.open}
         initial={editing.open ? editing.project : null}
@@ -189,6 +279,7 @@ export default function ProjectsPage() {
         onClose={() => setEditing({ open: false })}
         onSubmit={save}
       />
+      {confirmDialog}
     </div>
   );
 }
