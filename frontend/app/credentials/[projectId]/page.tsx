@@ -18,7 +18,6 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
-  Trash2,
 } from "lucide-react";
 import clsx from "clsx";
 import { useAuth } from "@/components/AuthGate";
@@ -35,9 +34,7 @@ import {
   apiErrorStatus,
   canAccessCredentials,
   createCredential,
-  credentialCountLabel,
   deleteCredential,
-  deleteCredentialProject,
   getCredential,
   getCredentialProject,
   listDeletedCredentials,
@@ -176,25 +173,6 @@ export default function CredentialProjectPage() {
     await load();
   }
 
-  async function removeProject(project: ProjectDetails, credentialCount: number) {
-    const ok = await confirm({
-      title: `Delete ‘${project.name}’?`,
-      body:
-        credentialCount > 0
-          ? `Its ${credentialCountLabel(credentialCount)} disappear for everyone too. An admin can restore the project from Recently deleted on the Projects page.`
-          : "It disappears for everyone. An admin can restore it from Recently deleted on the Projects page.",
-      confirmLabel: "Delete",
-    });
-    if (!ok) return;
-    try {
-      await deleteCredentialProject(project.id);
-      notify.success(`Deleted ${project.name}`);
-      router.push("/credentials/projects");
-    } catch (e) {
-      notify.error("Couldn’t delete project", { description: e instanceof Error ? e.message : undefined });
-    }
-  }
-
   if (!allowed || (state.kind === "error" && state.status === 403)) {
     return (
       <Shell>
@@ -264,15 +242,6 @@ export default function CredentialProjectPage() {
           {ready && (
             <button type="button" onClick={() => setProjectFormOpen(true)} className={secondaryButton}>
               <Pencil size={14} aria-hidden /> Edit project
-            </button>
-          )}
-          {ready && (
-            <button
-              type="button"
-              onClick={() => void removeProject(ready.project, ready.credentials.length)}
-              className={secondaryButton}
-            >
-              <Trash2 size={14} aria-hidden /> Delete project
             </button>
           )}
           <button

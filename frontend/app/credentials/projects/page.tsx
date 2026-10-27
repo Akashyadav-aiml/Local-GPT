@@ -2,15 +2,14 @@
 
 /**
  * Projects — the client list behind Credentials: name, modules, status.
- * Anyone in the vault creates, edits and deletes projects; Credentials
- * admins also restore deleted ones.
+ * Anyone in the vault creates and edits projects; nobody deletes them from
+ * the UI. Credentials admins can still restore previously deleted ones.
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
 import { AlertTriangle, ChevronRight, FolderKanban, Plus, RefreshCw, RotateCcw, Search } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
-import { useConfirm } from "@/components/ConfirmDialog";
 import { useVault } from "@/components/credentials/VaultProvider";
 import { primaryButton, secondaryButton } from "@/components/credentials/Modal";
 import { ProjectCard, ProjectCardSkeleton } from "@/components/credentials/ProjectCard";
@@ -21,7 +20,6 @@ import {
   canAccessCredentials,
   createCredentialProject,
   credentialCountLabel,
-  deleteCredentialProject,
   listCredentialProjects,
   listDeletedProjects,
   restoreCredentialProject,
@@ -48,7 +46,6 @@ export default function ProjectsPage() {
   const [editing, setEditing] = useState<Editing>({ open: false });
   const [deleted, setDeleted] = useState<DeletedProject[] | null>(null);
   const [showDeleted, setShowDeleted] = useState(false);
-  const [confirm, confirmDialog] = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -117,25 +114,6 @@ export default function ProjectsPage() {
     }
   }
 
-  async function remove(p: CredentialProject) {
-    const ok = await confirm({
-      title: `Delete ‘${p.name}’?`,
-      body:
-        p.credentialCount > 0
-          ? `Its ${credentialCountLabel(p.credentialCount)} disappear for everyone too. An admin can restore the project from Recently deleted.`
-          : "It disappears for everyone. An admin can restore it from Recently deleted.",
-      confirmLabel: "Delete",
-    });
-    if (!ok) return;
-    try {
-      await deleteCredentialProject(p.id);
-      notify.success(`Deleted ${p.name}`);
-      await Promise.all([load(), loadDeleted()]);
-    } catch (e) {
-      notify.error("Couldn’t delete project", { description: e instanceof Error ? e.message : undefined });
-    }
-  }
-
   async function restore(p: DeletedProject) {
     try {
       await restoreCredentialProject(p.id);
@@ -154,7 +132,6 @@ export default function ProjectsPage() {
           project={p}
           onEdit={(project) => setEditing({ open: true, project })}
           onToggleStatus={(project) => void toggleStatus(project)}
-          onDelete={(project) => void remove(project)}
         />
       ))}
     </div>
@@ -279,7 +256,6 @@ export default function ProjectsPage() {
         onClose={() => setEditing({ open: false })}
         onSubmit={save}
       />
-      {confirmDialog}
     </div>
   );
 }

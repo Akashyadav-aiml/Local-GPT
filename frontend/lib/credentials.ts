@@ -114,9 +114,6 @@ export const createCredentialProject = (input: ProjectInput) =>
 export const updateCredentialProject = (id: number, patch: Partial<ProjectInput>) =>
   guarded(patchJSON<ProjectDetails>(`${BASE}/projects/${id}`, patch));
 
-/** Soft delete: the project and its credentials disappear; an admin can restore it. */
-export const deleteCredentialProject = (id: number) => guarded(deleteJSON<void>(`${BASE}/projects/${id}`));
-
 export const listDeletedProjects = () => guarded(getJSON<DeletedProject[]>(`${BASE}/projects/deleted`, noStore));
 
 export const restoreCredentialProject = (id: number) =>

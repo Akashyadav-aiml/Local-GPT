@@ -76,8 +76,8 @@ export function VaultLoginModal({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {(
               [
-                ["admin", "Admin", "Everything a user can do, plus manages access, sees Activity, restores deleted credentials and edits projects."],
-                ["user", "User", "Views, copies, adds, edits and deletes credentials."],
+                ["admin", "Admin", "Everything a user can do, plus manages access, sees Activity and restores deleted credentials and projects."],
+                ["user", "User", "Creates and edits projects; views, copies, adds, edits and deletes credentials."],
               ] as const
             ).map(([value, title, hint]) => (
               <label

@@ -2,14 +2,13 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import clsx from "clsx";
-import { EllipsisVertical, KeyRound, Pencil, Power, Trash2 } from "lucide-react";
+import { EllipsisVertical, KeyRound, Pencil, Power } from "lucide-react";
 import { credentialCountLabel, type CredentialProject } from "@/lib/credentials";
 import { ProjectTags } from "./ProjectTags";
 
 const menuItemBase =
   "w-full flex items-center gap-2.5 px-3 py-2 text-sm text-left hover:bg-bg-elevated focus-visible:bg-bg-elevated";
 const menuItem = `${menuItemBase} text-text-secondary hover:text-text-primary`;
-const dangerItem = `${menuItemBase} text-status-offline`;
 
 /**
  * Projects-page card. The name is a stretched link to the project's
@@ -19,12 +18,10 @@ export function ProjectCard({
   project,
   onEdit,
   onToggleStatus,
-  onDelete,
 }: {
   project: CredentialProject;
   onEdit: (p: CredentialProject) => void;
   onToggleStatus: (p: CredentialProject) => void;
-  onDelete: (p: CredentialProject) => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -114,17 +111,6 @@ export function ProjectCard({
                 }}
               >
                 <Power size={15} aria-hidden /> {inactive ? "Mark active" : "Mark inactive"}
-              </button>
-              <button
-                role="menuitem"
-                type="button"
-                className={dangerItem}
-                onClick={() => {
-                  setMenuOpen(false);
-                  onDelete(project);
-                }}
-              >
-                <Trash2 size={15} aria-hidden /> Delete project
               </button>
             </div>
           )}
