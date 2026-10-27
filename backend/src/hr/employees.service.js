@@ -52,7 +52,7 @@ const EMPLOYEE_COLUMNS = `
 
 const BASE_JOIN = `
   FROM hr_employees e
-  JOIN auth_users u ON u.id = e.user_id
+  JOIN auth_users u ON u.id = e.user_id AND u.deleted_at IS NULL
   LEFT JOIN hr_departments d ON d.id = e.department_id
   LEFT JOIN hr_employees mgr ON mgr.id = e.manager_id
 `;
@@ -125,7 +125,12 @@ export async function listEmployees({ canSeeTerminated, departmentId, managerId,
         ORDER BY e.name ASC LIMIT ${sizeNum} OFFSET ${offset}`,
       params
     ),
-    p.query(`SELECT COUNT(*)::int AS n FROM hr_employees e ${whereSql}`, params),
+    p.query(
+      `SELECT COUNT(*)::int AS n
+         FROM hr_employees e JOIN auth_users u ON u.id = e.user_id AND u.deleted_at IS NULL
+       ${whereSql}`,
+      params
+    ),
   ]);
   return {
     items: items.rows.map(mapRow),
@@ -448,6 +453,45 @@ export async function archiveEmployee({ id, actor, sourceIp }) {
     detail: { reason: "employee.archived cascade" },
   });
   return await getEmployeeById(id, { canSeeTerminated: true });
+}
+
+/**
+ * Permanently deletes a terminated employee from the portal so the same
+ * username (and email) can be used for a new employee. Nothing is
+ * hard-deleted: a hard DELETE on auth_users would cascade away their issues,
+ * comments and any WhatsApp session they own. Instead the login is renamed to
+ * `<username>~deleted-<id>`, which frees the unique username, and stamped
+ * `deleted_at`, which hides it from every list. Chats, notes and audit rows
+ * keep pointing at the same user id.
+ */
+export async function deleteTerminatedEmployee({ id, actor, sourceIp }) {
+  const p = getPool();
+  const { rows } = await p.query(
+    `SELECT e.id, e.user_id, e.employment_status, u.username, u.deleted_at
+       FROM hr_employees e JOIN auth_users u ON u.id = e.user_id
+      WHERE e.id = $1`,
+    [id]
+  );
+  const e = rows[0];
+  if (!e || e.deleted_at) throw httpErr(404, "not found");
+  if (e.employment_status !== "terminated") throw httpErr(409, "terminate the employee first", null, "not_terminated");
+
+  const tombstone = `${e.username}~deleted-${e.user_id}`;
+  await p.query(
+    `UPDATE auth_users SET username = $2, username_lc = $3, enabled = FALSE, deleted_at = $4 WHERE id = $1`,
+    [e.user_id, tombstone, tombstone.toLowerCase(), Date.now()]
+  );
+  await revokeAllForUser(e.user_id);
+  await audit({
+    eventType: "employee.deleted",
+    actorUserId: actor.id,
+    actorUsername: actor.username,
+    targetUserId: e.user_id,
+    targetUsername: e.username,
+    sourceIp,
+    outcome: "success",
+    detail: { releasedUsername: e.username },
+  });
 }
 
 export async function linkExistingUser({ actor, sourceIp, body }) {

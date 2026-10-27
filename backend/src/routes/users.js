@@ -30,6 +30,7 @@ router.get("/", async (_req, res) => {
     `SELECT id, username, role, enabled, must_change_password,
             created_at, last_login_at, disabled_at
        FROM auth_users
+      WHERE deleted_at IS NULL
       ORDER BY id ASC`
   );
   res.json(rows);

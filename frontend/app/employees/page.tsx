@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/AuthGate";
-import { getJSON, postJSON } from "@/lib/api";
+import { deleteJSON, getJSON, postJSON } from "@/lib/api";
 import type { Employee, EmployeePage, Department } from "@/lib/types";
 import { Search, Plus, MessageSquare, UserX, Trash2 } from "lucide-react";
 import {
@@ -162,8 +162,10 @@ export default function EmployeesPage() {
     setConfirmEmp(emp);
   }
 
-  // Confirmed removal: soft-delete via /archive (marks terminated + disables
-  // login server-side). Preserves all history (chats, notes, audit, activity).
+  // Confirmed removal. An active employee is terminated via /archive (marks
+  // terminated + disables login, history kept). A terminated one is deleted
+  // permanently: the server frees their username/email for a new employee and
+  // hides them everywhere; their history still stays.
   async function confirmRemove() {
     const emp = confirmEmp;
     if (!emp) return;
@@ -171,7 +173,8 @@ export default function EmployeesPage() {
     setErr(null);
     setDeletingId(emp.id);
     try {
-      await postJSON(`/api/employees/${emp.id}/archive`, {});
+      if (emp.employment_status === "terminated") await deleteJSON(`/api/employees/${emp.id}`);
+      else await postJSON(`/api/employees/${emp.id}/archive`, {});
       await reload();
     } catch (e: any) {
       setErr(e?.body?.error || e?.message || "delete failed");
@@ -354,8 +357,7 @@ export default function EmployeesPage() {
         </div>
       )}
 
-      {/* Remove-employee confirmation. Soft-delete only: marks terminated +
-          disables login; all history is preserved. */}
+      {/* Remove-employee confirmation: terminate (active) or delete for good (terminated). */}
       {confirmEmp && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--scrim)]"
@@ -369,13 +371,20 @@ export default function EmployeesPage() {
             onClick={(ev) => ev.stopPropagation()}
           >
             <h2 id="remove-emp-title" className="text-lg font-semibold text-text-primary">
-              Remove Employee
+              {confirmEmp.employment_status === "terminated" ? "Delete permanently?" : "Remove Employee"}
             </h2>
-            <p className="text-sm text-text-secondary mt-2 leading-relaxed">
-              Are you sure you want to remove{" "}
-              <span className="font-medium text-text-primary">{confirmEmp.name}</span>? The
-              employee will no longer appear in the active employee list.
-            </p>
+            {confirmEmp.employment_status === "terminated" ? (
+              <p className="text-sm text-text-secondary mt-2 leading-relaxed">
+                <span className="font-medium text-text-primary">{confirmEmp.name}</span> will be removed for good.
+                Their username and email can be used again. Chats and history stay.
+              </p>
+            ) : (
+              <p className="text-sm text-text-secondary mt-2 leading-relaxed">
+                Are you sure you want to remove{" "}
+                <span className="font-medium text-text-primary">{confirmEmp.name}</span>? The
+                employee will no longer appear in the active employee list.
+              </p>
+            )}
             <div className="flex justify-end gap-2 mt-5">
               <button
                 type="button"
@@ -389,7 +398,7 @@ export default function EmployeesPage() {
                 onClick={confirmRemove}
                 className="px-4 py-2 rounded-lg text-sm font-semibold bg-status-offline text-text-primary hover:opacity-90 transition-opacity"
               >
-                Remove
+                {confirmEmp.employment_status === "terminated" ? "Delete permanently" : "Remove"}
               </button>
             </div>
           </div>
@@ -482,8 +491,8 @@ function EmployeeRow({
           <button
             type="button"
             onClick={() => onDelete?.(e)}
-            disabled={alreadyTerminated || deleting}
-            title={alreadyTerminated ? "Already terminated" : "Delete employee (mark terminated, disable login)"}
+            disabled={deleting}
+            title={alreadyTerminated ? "Delete permanently (frees the username)" : "Delete employee (mark terminated, disable login)"}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-text-secondary hover:text-text-accent hover:bg-bg-base border border-transparent hover:border-border-subtle transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-text-secondary disabled:hover:bg-transparent disabled:hover:border-transparent"
           >
             <Trash2 size={14} />
@@ -574,8 +583,8 @@ function EmployeeCard({
               ev.stopPropagation();
               onDelete?.(e);
             }}
-            disabled={alreadyTerminated || deleting}
-            title={alreadyTerminated ? "Already terminated" : "Delete employee (mark terminated, disable login)"}
+            disabled={deleting}
+            title={alreadyTerminated ? "Delete permanently (frees the username)" : "Delete employee (mark terminated, disable login)"}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-text-secondary hover:text-text-accent hover:bg-bg-base border border-transparent hover:border-border-subtle transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-text-secondary disabled:hover:bg-transparent disabled:hover:border-transparent shrink-0"
           >
             <Trash2 size={14} />

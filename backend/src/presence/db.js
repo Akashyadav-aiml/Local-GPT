@@ -282,6 +282,7 @@ export async function getAllPresence() {
        LEFT JOIN today_online  t ON t.user_id = u.id
        LEFT JOIN week_online   w ON w.user_id = u.id
        LEFT JOIN last_manual   lm ON lm.user_id = u.id
+      WHERE u.deleted_at IS NULL
       ORDER BY (COALESCE(p.status, 'offline') = 'online') DESC,
                (COALESCE(p.status, 'offline') = 'away')   DESC,
                u.username ASC`,

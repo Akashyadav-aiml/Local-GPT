@@ -29,6 +29,10 @@ CREATE TABLE IF NOT EXISTS auth_users (
 ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS previous_login_at BIGINT;
 ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS last_login_ip TEXT;
 ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS previous_login_ip TEXT;
+-- Set when an admin permanently deletes a terminated employee: the row stays
+-- (history keeps its user id) but the username is renamed to free it and
+-- every list hides the login.
+ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS deleted_at BIGINT;
 
 CREATE TABLE IF NOT EXISTS auth_sessions (
   sid            TEXT PRIMARY KEY,

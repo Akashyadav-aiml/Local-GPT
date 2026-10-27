@@ -14,6 +14,7 @@ import {
   updateEmployeeAdmin,
   updateOwnProfile,
   archiveEmployee,
+  deleteTerminatedEmployee,
   linkExistingUser,
   setOwnPhotoUrl,
 } from "../employees.service.js";
@@ -270,6 +271,19 @@ router.post("/:id/archive", requireRole("admin"), requireCsrf(), async (req, res
     if (!Number.isInteger(id)) return res.status(400).json({ error: "bad id" });
     const r = await archiveEmployee({ id, actor: req.user, sourceIp: ipOf(req) });
     res.json(r);
+  } catch (e) {
+    send(res, e);
+  }
+});
+
+// Terminated employees only: frees their username/email for a new employee and
+// hides them everywhere; history is kept (see deleteTerminatedEmployee).
+router.delete("/:id", requireRole("admin"), requireCsrf(), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: "bad id" });
+    await deleteTerminatedEmployee({ id, actor: req.user, sourceIp: ipOf(req) });
+    res.status(204).end();
   } catch (e) {
     send(res, e);
   }
