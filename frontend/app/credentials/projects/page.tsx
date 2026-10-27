@@ -2,8 +2,8 @@
 
 /**
  * Projects — the client list behind Credentials: name, modules, status.
- * Admins create and edit; operators browse and jump to a project's
- * credentials.
+ * Anyone in the vault creates projects; Credentials admins also rename and
+ * activate/deactivate them.
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -131,7 +131,7 @@ export default function ProjectsPage() {
               />
             </div>
           )}
-          {isAdmin && state.kind === "ready" && (
+          {state.kind === "ready" && (
             <button type="button" onClick={() => setEditing({ open: true, project: null })} className={primaryButton}>
               <Plus size={15} aria-hidden /> New Project
             </button>
@@ -162,10 +162,7 @@ export default function ProjectsPage() {
           </button>
         </div>
       ) : projects.length === 0 ? (
-        <Notice
-          title="No projects yet"
-          body={isAdmin ? "Create the first one with New Project." : "An admin needs to create a project first."}
-        />
+        <Notice title="No projects yet" body="Create the first one with New Project." />
       ) : active.length === 0 && inactive.length === 0 ? (
         <Notice title="No matching projects" body={`Nothing matches “${query.trim()}”.`} />
       ) : (

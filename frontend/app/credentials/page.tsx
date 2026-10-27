@@ -32,7 +32,6 @@ type LoadState =
 export default function CredentialsPage() {
   const { user } = useAuth();
   const allowed = canAccessCredentials(user?.role);
-  const isAdmin = useVault().status?.role === "admin";
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [query, setQuery] = useState("");
   const [exporting, setExporting] = useState(false);
@@ -124,13 +123,11 @@ export default function CredentialsPage() {
       ) : total === 0 ? (
         <Notice
           title="No projects yet"
-          body={isAdmin ? "Projects are created on the Projects page." : "An admin needs to create a project first."}
+          body="Create a project on the Projects page, then add its credentials."
           action={
-            isAdmin ? (
-              <Link href="/credentials/projects" className={secondaryButton}>
-                Go to Projects
-              </Link>
-            ) : null
+            <Link href="/credentials/projects" className={secondaryButton}>
+              Go to Projects
+            </Link>
           }
         />
       ) : active.length === 0 && inactive.length === 0 ? (

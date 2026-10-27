@@ -1,7 +1,7 @@
 // REST surface for Credentials. Mounted at /api/credentials.
 //
 //   GET    /projects                       projects + live credential counts
-//   POST   /projects                       admin: create a project
+//   POST   /projects                       create a project (any role)
 //   PATCH  /projects/:projectId            admin: rename / set active|inactive
 //   GET    /projects/:projectId            project + credential summaries (no values)
 //   GET    /projects/:projectId/deleted    admin: soft-deleted credentials
@@ -129,7 +129,6 @@ router.get(
 router.post(
   "/projects",
   requireCsrf(),
-  adminOnly,
   asyncRoute(async (req, res) => {
     const { actor, ip } = ctx(req);
     res.status(201).json(await createProject(actor, ip, parseProjectInput(req.body)));

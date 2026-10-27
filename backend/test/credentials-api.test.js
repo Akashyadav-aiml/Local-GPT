@@ -158,9 +158,8 @@ describe("credentials API", () => {
     }
   });
 
-  test("only admins create projects; names are unique", async () => {
-    assert.equal((await call("operator", "POST", "/projects", { name: "CentFX" })).status, 403);
-    const r = await call("admin", "POST", "/projects", { name: "CentFX" });
+  test("any vault user creates projects; names are unique", async () => {
+    const r = await call("operator", "POST", "/projects", { name: "CentFX" });
     assert.equal(r.status, 201);
     assert.deepEqual(r.json, {
       id: r.json.id,

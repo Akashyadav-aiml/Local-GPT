@@ -9,7 +9,7 @@ const EMPTY: ProjectInput = { name: "", status: "active", tags: [] };
 
 const label = "block text-sm font-medium text-text-primary mb-1.5";
 
-/** Admin-only: create a project or edit its details. */
+/** Create a project (anyone in the vault) or edit its details (Credentials admins). */
 export function ProjectFormModal({
   open,
   initial,
