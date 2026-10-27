@@ -148,12 +148,9 @@ export type VaultRole = "admin" | "user";
 
 export type VaultStatus = {
   hasAccount: boolean;
-  // The login email.
-  username: string | null;
   role: VaultRole | null;
+  // false = the first visit shows the QR code to set up the authenticator.
   enrolled: boolean;
-  // false = unlocking only needs the authenticator code.
-  needsPassword: boolean;
   disabled: boolean;
   lockedUntil: number | null;
   unlocked: boolean;
@@ -165,18 +162,14 @@ export type VaultStatus = {
   canManageAccess: boolean;
 };
 
-export type VaultLoginStep =
-  | { step: "totp"; challengeId: string }
-  | { step: "enroll"; challengeId: string; qr: string; secret: string; issuer: string; account: string };
+export type VaultEnrollStep = { challengeId: string; qr: string; secret: string; issuer: string; account: string };
 
 export const getVaultStatus = () => getJSON<VaultStatus>(`${BASE}/vault/status`, noStore);
-export const vaultLogin = (username: string, password: string) =>
-  postJSON<VaultLoginStep>(`${BASE}/vault/login`, { username, password });
+export const vaultEnroll = () => postJSON<VaultEnrollStep>(`${BASE}/vault/enroll`, {});
 export const vaultVerify = (challengeId: string, code: string) =>
   postJSON<{ unlocked: true; expiresAt: number }>(`${BASE}/vault/verify`, { challengeId, code });
 export const vaultQuickUnlock = (code: string) =>
   postJSON<{ unlocked: true; expiresAt: number }>(`${BASE}/vault/unlock`, { code });
-export const vaultLock = () => postJSON<void>(`${BASE}/vault/lock`, {});
 
 // ---------- admin: Access ----------
 
@@ -185,8 +178,8 @@ export type VaultAccessRow = {
   portalUsername: string;
   role: Role;
   portalEnabled: boolean;
+  // Every portal admin/operator has one; nobody creates it.
   vault: {
-    username: string;
     enrolled: boolean;
     disabled: boolean;
     lockedUntil: number | null;
@@ -194,14 +187,10 @@ export type VaultAccessRow = {
     createdAt: number;
     canExport: boolean;
     role: VaultRole;
-    // Must sign in with email + password before a code-only unlock works.
-    needsPassword: boolean;
-  } | null;
+  };
 };
 
 export type VaultAccessPatch = {
-  username?: string;
-  password?: string;
   disabled?: boolean;
   resetAuthenticator?: true;
   unlock?: true;
@@ -210,13 +199,8 @@ export type VaultAccessPatch = {
 };
 
 export const listVaultAccess = () => getJSON<VaultAccessRow[]>(`${BASE}/vault/accounts`, noStore);
-export const createVaultAccess = (
-  userId: number,
-  input: { username: string; password: string; role: VaultRole; canExport: boolean },
-) => postJSON<{ ok: true }>(`${BASE}/vault/accounts`, { userId, ...input });
 export const updateVaultAccess = (userId: number, patch: VaultAccessPatch) =>
   patchJSON<{ ok: true }>(`${BASE}/vault/accounts/${userId}`, patch);
-export const deleteVaultAccess = (userId: number) => deleteJSON<void>(`${BASE}/vault/accounts/${userId}`);
 
 // ---------- PDF export ----------
 

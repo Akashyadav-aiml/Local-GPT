@@ -2,18 +2,17 @@
 // behind the router's requireAuth + admin/operator check, but NOT behind
 // requireVault: this is how you get a vault session in the first place.
 //
-//   GET    /status                  this user's vault state (account, role, enrolled, needsPassword, unlocked, expiresAt)
-//   POST   /login                   { username: email, password } → { step: "totp" | "enroll", challengeId, qr?, secret? }
-//   POST   /verify                  { challengeId, code } → sets the vault cookie, { expiresAt }
-//   POST   /unlock                  { code } → code-only unlock once email + password were done (needsPassword false)
+//   GET    /status                  this user's vault state (account, role, enrolled, unlocked, expiresAt)
+//   POST   /enroll                  first visit / after a reset → { challengeId, qr, secret, issuer, account }
+//   POST   /verify                  { challengeId, code } → stores the authenticator, sets the vault cookie, { expiresAt }
+//   POST   /unlock                  { code } → code-only unlock once the authenticator is set up
 //   POST   /lock                    end this vault session
 //   GET    /accounts                Access admin: every admin/operator and their vault login
-//   POST   /accounts                Access admin: { userId, username: email, password, role: admin|user, canExport? }
-//   PATCH  /accounts/:userId        Access admin: { username?, password?, role?, disabled?, canExport?, resetAuthenticator?, unlock? }
-//   DELETE /accounts/:userId        Access admin
+//   PATCH  /accounts/:userId        Access admin: { role?, disabled?, canExport?, resetAuthenticator?, unlock? }
 //
-// "Access admin" = portal admin (always, so the first logins can be made) or
-// a Credentials admin with an unlocked vault.
+// Nobody creates or removes vault logins: every portal admin and operator has
+// one automatically (vault.js). "Access admin" = portal admin (always) or a
+// Credentials admin with an unlocked vault.
 
 import express from "express";
 
@@ -26,15 +25,13 @@ import { recordAudit } from "./db.js";
 import { parseId } from "./validate.js";
 import {
   clearVaultCookie,
-  createVaultAccess,
-  deleteVaultAccess,
   endVaultSession,
-  finishVaultLogin,
+  finishVaultEnroll,
   listVaultAccess,
   quickVaultUnlock,
   requireAccessAdmin,
   setVaultCookie,
-  startVaultLogin,
+  startVaultEnroll,
   updateVaultAccess,
   vaultStatus,
   vaultTokenOf,
@@ -57,11 +54,11 @@ router.get(
 );
 
 router.post(
-  "/login",
+  "/enroll",
   requireCsrf(),
   loginLimit,
   asyncRoute(async (req, res) => {
-    res.json(await startVaultLogin(ctx(req), req.session?.sid, req.body ?? {}));
+    res.json(await startVaultEnroll(ctx(req), req.session?.sid));
   })
 );
 
@@ -81,7 +78,7 @@ router.post(
   requireCsrf(),
   loginLimit,
   asyncRoute(async (req, res) => {
-    const { token, expiresAt } = await finishVaultLogin(ctx(req), req.session?.sid, req.body ?? {});
+    const { token, expiresAt } = await finishVaultEnroll(ctx(req), req.session?.sid, req.body ?? {});
     setVaultCookie(res, token, expiresAt);
     res.json({ unlocked: true, expiresAt });
   })
@@ -109,17 +106,6 @@ router.get(
   })
 );
 
-router.post(
-  "/accounts",
-  requireCsrf(),
-  adminOnly,
-  asyncRoute(async (req, res) => {
-    const userId = parseId(req.body?.userId, "user id");
-    await createVaultAccess(ctx(req), { ...req.body, userId });
-    res.status(201).json({ ok: true });
-  })
-);
-
 router.patch(
   "/accounts/:userId",
   requireCsrf(),
@@ -127,16 +113,6 @@ router.patch(
   asyncRoute(async (req, res) => {
     await updateVaultAccess(ctx(req), parseId(req.params.userId, "user id"), req.body ?? {});
     res.json({ ok: true });
-  })
-);
-
-router.delete(
-  "/accounts/:userId",
-  requireCsrf(),
-  adminOnly,
-  asyncRoute(async (req, res) => {
-    await deleteVaultAccess(ctx(req), parseId(req.params.userId, "user id"));
-    res.status(204).end();
   })
 );
 

@@ -8,7 +8,7 @@
 //   POST   /projects/:projectId            create a credential
 //   GET    /:id                            one credential WITH decrypted values (audited, rate-limited)
 //   PUT    /:id                            replace summary + fields
-//   DELETE /:id                            admin: soft delete
+//   DELETE /:id                            soft delete (any role; only admins restore)
 //   POST   /:id/restore                    admin: undo a soft delete
 //   POST   /:id/audit                      browser-reported reveal / copy
 //   GET    /activity                       admin: audit feed (?before, limit, action, userId, projectId)
@@ -210,7 +210,6 @@ router.put(
 router.delete(
   "/:id",
   requireCsrf(),
-  adminOnly,
   asyncRoute(async (req, res) => {
     const id = parseId(req.params.id, "credential id");
     const { actor, ip } = ctx(req);

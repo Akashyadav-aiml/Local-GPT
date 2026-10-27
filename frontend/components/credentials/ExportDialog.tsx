@@ -4,6 +4,7 @@ import clsx from "clsx";
 import { Eye, EyeOff, FileLock2, Loader2 } from "lucide-react";
 import { notify } from "@/lib/notify";
 import { apiErrorCode, exportCredentialsPdf } from "@/lib/credentials";
+import { CodeInput } from "./CodeInput";
 import { Modal, ghostButton, primaryButton, textInput } from "./Modal";
 
 const label = "block text-sm font-medium text-text-primary mb-1.5";
@@ -98,9 +99,7 @@ export function ExportDialog({
     >
       <form id="export-form" onSubmit={submit} noValidate className="space-y-4">
         <div className="rounded-lg border border-[color-mix(in_srgb,var(--status-offline)_35%,transparent)] bg-[color-mix(in_srgb,var(--status-offline)_8%,transparent)] px-3 py-2.5 text-[13px] text-text-secondary">
-          The file holds every password in {project ? "this project" : "the selected projects"}. It is encrypted
-          with the password below; keep the file somewhere safe and never send it over WhatsApp or email. This
-          download is recorded in Activity.
+          Contains every password. Keep it safe; don’t send it on WhatsApp or email.
         </div>
 
         {!project && (
@@ -111,10 +110,7 @@ export function ExportDialog({
               onChange={(e) => setIncludeInactive(e.target.checked)}
               className="mt-0.5 accent-[var(--text-accent)] w-4 h-4 cursor-pointer"
             />
-            <span>
-              Include inactive projects
-              <span className="block text-[12px] text-text-tertiary">Off: active projects only.</span>
-            </span>
+            <span>Include inactive projects</span>
           </label>
         )}
 
@@ -159,25 +155,20 @@ export function ExportDialog({
             />
           </div>
         </div>
-        <p className="-mt-2 text-[12px] text-text-tertiary">
-          8–64 characters. You need it every time you open the file; nobody can recover it.
-        </p>
+        <p className="-mt-2 text-[12px] text-text-tertiary">8–64 characters. It can’t be recovered.</p>
 
         <div>
           <label htmlFor="export-code" className={label}>
             Authenticator code
           </label>
-          <input
+          <CodeInput
             id="export-code"
+            label="Authenticator code"
+            size="md"
             value={code}
-            inputMode="numeric"
-            autoComplete="one-time-code"
-            maxLength={6}
-            placeholder="000000"
-            onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-            className={clsx(textInput, "font-mono text-lg tracking-[0.4em] text-center")}
+            onChange={setCode}
           />
-          <p className="mt-1.5 text-[12px] text-text-tertiary">A new code from your app, even though you are signed in.</p>
+          <p className="mt-1.5 text-[12px] text-text-tertiary">A fresh code from your app.</p>
         </div>
 
         {error && (

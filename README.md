@@ -179,7 +179,8 @@ POST   /api/employees/me/photo
 GET    /api/employees/:id
 POST   /api/employees           admin
 PATCH  /api/employees/:id       admin
-POST   /api/employees/:id/archive  admin
+POST   /api/employees/:id/archive  admin: terminate (disable login, history kept)
+DELETE /api/employees/:id       admin, terminated only: delete permanently (frees username + email)
 GET    /api/departments
 POST   /api/departments         admin
 PATCH  /api/departments/:id     admin
@@ -202,18 +203,18 @@ Without it the API answers 503 and the page shows "Credentials are not configure
 
 **Migrations:** none to run. `initCredentialsSchema()` + `initVaultSchema()` create `credential_projects`, `credentials`, `credential_fields`, `credential_audit_logs`, `credential_vault_accounts` and `credential_vault_sessions` on boot. To reverse: `psql "$DATABASE_URL" -f backend/src/credentials/down.sql` (destroys all stored credentials) and remove the `/api/credentials` mount.
 
-**Credentials login:** the whole section sits behind a second login. On **Credentials → Access**, an admin creates a login per person: **login email**, **password**, **role in Credentials** (Admin or User) and optionally PDF download. The person's first sign-in is email + password, then they scan a QR code into an authenticator app (Google/Microsoft Authenticator, Authy) and type its 6-digit code. After that, each time the hour (`CREDENTIALS_VAULT_TTL_MS`) runs out they only type the code. An admin's **Reset password** (or a new login email) means email + password again (the authenticator stays); **Reset authenticator** means email + password and a new QR. Five wrong passwords or codes lock the login for 15 minutes; an admin can unlock it, disable or remove it. The session is an httpOnly cookie bound to the portal session. **First setup:** a portal admin opens Access (it needs no Credentials login for portal admins), creates their own login as Admin, then the team's.
+**Credentials login:** the whole section sits behind an authenticator code. Every portal admin and operator has a Credentials login automatically, including a newly added employee, so nobody creates one: portal admins start as Credentials **Admin**, operators as **User**. The first time someone opens Credentials they scan a QR code into an authenticator app (Google/Microsoft Authenticator, Authy) and type its 6-digit code. After that, each time the hour (`CREDENTIALS_VAULT_TTL_MS`) runs out they only type the code. There is no separate email or password. On **Credentials → Access** an admin changes someone's role, allows PDF download, **resets the authenticator** (lost phone: a new QR next visit) or disables the login. Five wrong codes lock the login for 15 minutes; an admin can unlock it. The session is an httpOnly cookie bound to the portal session.
 
 **Access:**
 
 | Role in Credentials | Projects | Credentials | Also |
 |---|---|---|---|
-| Admin | create, edit, active/inactive | view, reveal, copy, add, edit, delete, restore | **Activity** (who did what) and **Access** (create logins, reset password, reset authenticator) |
-| User | browse | view, reveal, copy, add, edit | — |
+| Admin | create, edit, active/inactive | view, reveal, copy, add, edit, delete, restore | **Activity** (who did what) and **Access** (roles, PDF permission, reset authenticator, disable) |
+| User | browse | view, reveal, copy, add, edit, delete (an admin can restore) | — |
 
-The Credentials role is set on Access and is separate from the portal role: an operator can be a Credentials Admin. Portal viewers get no link and no login. Portal admins can always open Access, even before they have a login of their own.
+The Credentials role is changed on Access and is separate from the portal role: an operator can be a Credentials Admin. Portal viewers get no link and no login. Portal admins can always open Access without unlocking, so they can reset a lost authenticator, their own included.
 
-**Download as PDF:** only vault logins an admin has ticked **Can download credentials as PDF** (Access page, at creation or via the row's ⋮ → Allow PDF download) see a **Download PDF** button: on Credentials for all active projects (optionally inactive too), and on a project page for that project. Each download asks for a password to lock the file and a new authenticator code; the server builds the PDF (pdfkit), encrypts it with AES-256 under that password, stamps "CONFIDENTIAL · Exported by … · time" on every page and records it in Activity. Limited to 5, then 1 per minute per user. Values with characters outside Latin-1 print as `?` with a note. On the Android app the download needs a browser (the WebView can't save `blob:` files).
+**Download as PDF:** only vault logins an admin has allowed (Access page, the row's ⋮ → Allow PDF download) see a **Download PDF** button: on Credentials for all active projects (optionally inactive too), and on a project page for that project. Each download asks for a password to lock the file and a new authenticator code; the server builds the PDF (pdfkit), encrypts it with AES-256 under that password, stamps "CONFIDENTIAL · Exported by … · time" on every page and records it in Activity. Limited to 5, then 1 per minute per user. Values with characters outside Latin-1 print as `?` with a note. On the Android app the download needs a browser (the WebView can't save `blob:` files).
 
 **Security:** values are AES-256-GCM encrypted at rest with a fresh IV per value, bound to their credential; authenticator secrets are encrypted the same way. List endpoints return summaries and counts only. Only `GET /api/credentials/:id` (limited to 30 burst, then 1 per 2 s per user) and the PDF export decrypt, and both write their audit row first. Every view, reveal, copy, create, update, delete, restore, export and vault sign-in (success, failure, enrolment, lock) lands in `credential_audit_logs` (user, credential, project, IP, time), shown on **Activity**. Responses are `Cache-Control: no-store`.
 
@@ -226,18 +227,18 @@ GET    /api/credentials/projects/:projectId/deleted   admin
 POST   /api/credentials/projects/:projectId      create credential
 GET    /api/credentials/:id                      decrypted values (audited, rate-limited)
 PUT    /api/credentials/:id                      replace summary + fields
-DELETE /api/credentials/:id                      admin: soft delete
+DELETE /api/credentials/:id                      soft delete (any role)
 POST   /api/credentials/:id/restore              admin
 POST   /api/credentials/:id/audit                browser-reported reveal / copy
 GET    /api/credentials/activity                 admin: audit feed (?before, limit, action, userId)
 GET    /api/credentials/vault/status             this user's vault state
-POST   /api/credentials/vault/login              { username: email, password } → totp | enroll (QR)
-POST   /api/credentials/vault/verify             { challengeId, code } → vault cookie
-POST   /api/credentials/vault/unlock             { code } → vault cookie (after the first full sign-in)
+POST   /api/credentials/vault/enroll             first visit / after a reset → QR code + setup key
+POST   /api/credentials/vault/verify             { challengeId, code } → stores the authenticator, vault cookie
+POST   /api/credentials/vault/unlock             { code } → vault cookie (once the authenticator is set up)
 POST   /api/credentials/vault/lock
 POST   /api/credentials/export                   { scope: all|project, projectId?, includeInactive?, code, pdfPassword } → encrypted PDF (export permission)
-GET|POST /api/credentials/vault/accounts         admin: list / create vault logins
-PATCH|DELETE /api/credentials/vault/accounts/:userId   admin: password, reset authenticator, unlock, disable, PDF permission (canExport), remove
+GET    /api/credentials/vault/accounts           admin: every admin/operator and their vault login (automatic)
+PATCH  /api/credentials/vault/accounts/:userId   admin: role, reset authenticator, unlock, disable, PDF permission (canExport)
 ```
 
 Tests: `npm --prefix backend test` (needs a Postgres where the `DATABASE_URL` user may `CREATE DATABASE`; it uses a throwaway database and drops it).

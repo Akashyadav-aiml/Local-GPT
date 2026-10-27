@@ -263,7 +263,6 @@ export default function CredentialProjectPage() {
             <CredentialAccordionItem
               key={`${c.id}:${c.updatedAt}`}
               item={c}
-              canDelete={isAdmin}
               onEdit={(item) => void openEdit(item)}
               onDelete={(item) => void remove(item)}
             />

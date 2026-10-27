@@ -25,7 +25,6 @@ const testUrl = (() => {
 })();
 
 const SECRET = "MasterPass!9f3c-never-in-lists";
-const VAULT_PASS = "Vault!Pass-2026";
 let server;
 let base;
 let pool;
@@ -55,20 +54,21 @@ function vaultCookie(headers) {
   return raw ? raw.split(";")[0].slice("portal_vault=".length) : null;
 }
 
-const mail = (name) => `${name}@vault.test`;
-const createVault = (name, password = VAULT_PASS, role = name === "admin" ? "admin" : "user") =>
-  call("admin", "POST", "/vault/accounts", { userId: users[name].id, username: mail(name), password, role });
-
-/** Email + password step, then the authenticator code (enrolling on first use). */
+/** First use: QR setup (enroll + verify). After that: code-only unlock. */
 async function unlock(name, { stepOffset = 0 } = {}) {
-  const login = await call(name, "POST", "/vault/login", { username: mail(name), password: VAULT_PASS });
-  if (login.status !== 200) return { login };
-  if (login.json.secret) users[name].totp = base32Decode(login.json.secret);
-  const code = hotp(users[name].totp, timeStep() + stepOffset);
-  const verify = await call(name, "POST", "/vault/verify", { challengeId: login.json.challengeId, code });
+  let verify;
+  if (!users[name].totp) {
+    const enroll = await call(name, "POST", "/vault/enroll");
+    if (enroll.status !== 200) return { enroll };
+    users[name].totp = base32Decode(enroll.json.secret);
+    const code = hotp(users[name].totp, timeStep() + stepOffset);
+    verify = await call(name, "POST", "/vault/verify", { challengeId: enroll.json.challengeId, code });
+  } else {
+    verify = await call(name, "POST", "/vault/unlock", { code: hotp(users[name].totp, timeStep() + stepOffset) });
+  }
   const token = vaultCookie(verify.headers);
   if (token) users[name].vault = token;
-  return { login, verify, token };
+  return { verify, token };
 }
 
 before(async () => {
@@ -102,7 +102,7 @@ before(async () => {
     ["walker", "operator"],
     ["fresh", "operator"],
     ["locker", "operator"],
-    ["noacct", "operator"],
+    ["newhire", "operator"],
     ["exporter", "operator"],
     ["fumbler", "operator"],
   ]) {
@@ -122,8 +122,8 @@ before(async () => {
   });
   base = `http://127.0.0.1:${server.address().port}`;
 
+  // No vault logins are created by hand: every admin/operator has one.
   for (const name of ["admin", "operator", "walker", "exporter", "fumbler"]) {
-    assert.equal((await createVault(name)).status, 201);
     assert.equal((await unlock(name)).verify.status, 200, `unlock ${name}`);
   }
 });
@@ -272,15 +272,16 @@ describe("credentials API", () => {
     assert.deepEqual(fetched.json.fields.map((f) => f.value), ["rotated"]);
   });
 
-  test("only admins delete; delete is soft and restorable", async () => {
-    assert.equal((await call("operator", "DELETE", `/${credentialId}`)).status, 403);
-    assert.equal((await call("admin", "DELETE", `/${credentialId}`)).status, 204);
+  test("users delete too; delete is soft and only admins restore", async () => {
+    assert.equal((await call("operator", "GET", "/vault/status")).json.role, "user");
+    assert.equal((await call("operator", "DELETE", `/${credentialId}`)).status, 204);
+    assert.equal((await call("operator", "DELETE", `/${credentialId}`)).status, 404, "already deleted");
     assert.equal((await call("operator", "GET", `/${credentialId}`)).status, 404);
     assert.equal((await call("operator", "GET", "/projects")).json[0].credentialCount, 0);
 
     assert.equal((await call("operator", "GET", `/projects/${projectId}/deleted`)).status, 403);
     const deleted = await call("admin", "GET", `/projects/${projectId}/deleted`);
-    assert.deepEqual(deleted.json.map((d) => [d.id, d.deletedBy]), [[credentialId, "admin"]]);
+    assert.deepEqual(deleted.json.map((d) => [d.id, d.deletedBy]), [[credentialId, "operator"]]);
 
     const { rows } = await pool.query(`SELECT COUNT(*)::int AS n FROM credential_fields WHERE credential_id = $1`, [credentialId]);
     assert.equal(rows[0].n, 1, "fields survive a soft delete");
@@ -336,33 +337,35 @@ describe("credentials API", () => {
 
 describe("credentials vault", () => {
   test("data routes need an unlocked vault; /vault does not", async () => {
-    assert.equal((await createVault("fresh")).status, 201);
     const r = await call("fresh", "GET", "/projects");
     assert.equal(r.status, 401);
     assert.equal(r.json.code, "vault_locked");
     const status = await call("fresh", "GET", "/vault/status");
     assert.deepEqual(
-      [status.json.hasAccount, status.json.enrolled, status.json.unlocked, status.json.username],
-      [true, false, false, "fresh@vault.test"]
+      [status.json.hasAccount, status.json.role, status.json.enrolled, status.json.unlocked],
+      [true, "user", false, false],
+      "an operator has a login without anyone creating it"
     );
-    assert.equal((await call("noacct", "POST", "/vault/login", { username: "x", password: "y" })).json.code, "no_vault_account");
+    assert.equal((await call("admin", "GET", "/vault/status")).json.role, "admin", "portal admins start as Credentials admins");
   });
 
-  test("first sign-in enrolls an authenticator via QR; later sign-ins ask for the code", async () => {
-    const bad = await call("fresh", "POST", "/vault/login", { username: mail("fresh"), password: "wrong" });
-    assert.equal(bad.status, 401);
-    assert.equal(bad.json.code, "invalid_vault_login");
+  test("first visit sets up an authenticator via QR; after that only the code is asked", async () => {
+    const enroll = await call("fresh", "POST", "/vault/enroll");
+    assert.equal(enroll.status, 200);
+    assert.match(enroll.json.qr, /^data:image\/png;base64,/);
+    assert.match(enroll.json.secret, /^[A-Z2-7]{32}$/);
+    assert.equal(enroll.json.account, "fresh", "authenticator label is the portal username");
+    assert.equal(
+      (await call("fresh", "POST", "/vault/unlock", { code: "123456" })).json.code,
+      "enroll_required",
+      "no code-only unlock before setup"
+    );
 
-    const login = await call("fresh", "POST", "/vault/login", { username: "FRESH@Vault.test", password: VAULT_PASS });
-    assert.equal(login.json.step, "enroll");
-    assert.match(login.json.qr, /^data:image\/png;base64,/);
-    assert.match(login.json.secret, /^[A-Z2-7]{32}$/);
-
-    const wrong = await call("fresh", "POST", "/vault/verify", { challengeId: login.json.challengeId, code: "000000" });
+    const wrong = await call("fresh", "POST", "/vault/verify", { challengeId: enroll.json.challengeId, code: "000000" });
     assert.equal(wrong.json.code, "invalid_code");
-    const secret = base32Decode(login.json.secret);
+    const secret = base32Decode(enroll.json.secret);
     const ok = await call("fresh", "POST", "/vault/verify", {
-      challengeId: login.json.challengeId,
+      challengeId: enroll.json.challengeId,
       code: hotp(secret, timeStep()),
     });
     assert.equal(ok.status, 200);
@@ -376,12 +379,12 @@ describe("credentials vault", () => {
 
     const { rows } = await pool.query(`SELECT totp_secret, enrolled_at FROM credential_vault_accounts WHERE user_id = $1`, [users.fresh.id]);
     assert.ok(rows[0].enrolled_at);
-    assert.equal(rows[0].totp_secret.includes(Buffer.from(login.json.secret)), false, "secret encrypted at rest");
+    assert.equal(rows[0].totp_secret.includes(Buffer.from(enroll.json.secret)), false, "secret encrypted at rest");
 
-    const again = await call("fresh", "POST", "/vault/login", { username: mail("fresh"), password: VAULT_PASS });
-    assert.deepEqual(Object.keys(again.json).sort(), ["challengeId", "step"]);
-    assert.equal(again.json.step, "totp");
-    const replay = await call("fresh", "POST", "/vault/verify", { challengeId: again.json.challengeId, code: hotp(secret, timeStep()) });
+    assert.equal((await call("fresh", "POST", "/vault/enroll")).json.code, "already_enrolled", "setup can't be redone");
+    const reuse = await call("fresh", "POST", "/vault/verify", { challengeId: enroll.json.challengeId, code: hotp(secret, timeStep()) });
+    assert.equal(reuse.status, 401, "a used setup can't be replayed");
+    const replay = await call("fresh", "POST", "/vault/unlock", { code: hotp(secret, timeStep()) });
     assert.equal(replay.json.code, "invalid_code", "a code works once");
   });
 
@@ -408,15 +411,12 @@ describe("credentials vault", () => {
   });
 
   test("five failures lock the login until an admin unlocks it", async () => {
-    assert.equal((await createVault("locker")).status, 201);
+    const enroll = await call("locker", "POST", "/vault/enroll");
     const codes = [];
     for (let i = 0; i < 5; i++) {
-      codes.push((await call("locker", "POST", "/vault/login", { username: mail("locker"), password: "nope" })).status);
+      codes.push((await call("locker", "POST", "/vault/verify", { challengeId: enroll.json.challengeId, code: "000000" })).status);
     }
     assert.deepEqual(codes, [401, 401, 401, 401, 423]);
-    const right = await call("locker", "POST", "/vault/login", { username: mail("locker"), password: VAULT_PASS });
-    assert.equal(right.status, 423);
-    assert.equal(right.json.code, "vault_locked_out");
 
     assert.equal((await call("admin", "PATCH", `/vault/accounts/${users.locker.id}`, { unlock: true })).status, 200);
     assert.equal((await unlock("locker")).verify.status, 200);
@@ -426,44 +426,48 @@ describe("credentials vault", () => {
     assert.equal((await call("locker", "GET", "/projects")).status, 200);
     await call("admin", "PATCH", `/vault/accounts/${users.locker.id}`, { resetAuthenticator: true });
     assert.equal((await call("locker", "GET", "/projects")).status, 401);
-    const login = await call("locker", "POST", "/vault/login", { username: mail("locker"), password: VAULT_PASS });
-    assert.equal(login.json.step, "enroll");
-
-    await call("admin", "PATCH", `/vault/accounts/${users.locker.id}`, { disabled: true });
+    await pool.query(`UPDATE credential_vault_accounts SET totp_last_step = -1 WHERE user_id = $1`, [users.locker.id]);
     assert.equal(
-      (await call("locker", "POST", "/vault/login", { username: mail("locker"), password: VAULT_PASS })).json.code,
-      "vault_disabled"
+      (await call("locker", "POST", "/vault/unlock", { code: hotp(users.locker.totp, timeStep()) })).json.code,
+      "enroll_required",
+      "the old authenticator no longer works"
     );
+    await call("admin", "PATCH", `/vault/accounts/${users.locker.id}`, { disabled: true });
+    assert.equal((await call("locker", "POST", "/vault/enroll")).json.code, "vault_disabled");
   });
 
-  test("only admins manage vault logins; passwords follow the portal policy", async () => {
+  test("only admins manage vault logins; every admin and operator is listed without being added", async () => {
     assert.equal((await call("operator", "GET", "/vault/accounts")).status, 403);
+    assert.equal((await call("operator", "PATCH", `/vault/accounts/${users.newhire.id}`, { canExport: true })).status, 403);
+    assert.equal((await call("admin", "POST", "/vault/accounts", { userId: users.newhire.id })).status, 404, "no manual create");
+    assert.equal((await call("admin", "DELETE", `/vault/accounts/${users.newhire.id}`)).status, 404, "no manual remove");
     assert.equal(
-      (await call("operator", "POST", "/vault/accounts", { userId: users.noacct.id, username: mail("x"), password: VAULT_PASS })).status,
-      403
+      (await call("admin", "PATCH", `/vault/accounts/${users.viewer.id}`, { canExport: true })).status,
+      404,
+      "viewers have no login"
     );
-    const weak = await call("admin", "POST", "/vault/accounts", { userId: users.noacct.id, username: mail("noacct"), password: "short" });
-    assert.equal(weak.status, 400);
-    assert.equal(weak.json.field, "password");
-    const viewer = await call("admin", "POST", "/vault/accounts", { userId: users.viewer.id, username: mail("viewer"), password: VAULT_PASS });
-    assert.equal(viewer.status, 400, "viewers can't get one");
-    const taken = await call("admin", "POST", "/vault/accounts", { userId: users.noacct.id, username: "FRESH@vault.test", password: VAULT_PASS });
-    assert.equal(taken.status, 409);
-    const notEmail = await call("admin", "POST", "/vault/accounts", { userId: users.noacct.id, username: "noacct", password: VAULT_PASS });
-    assert.equal(notEmail.json.field, "username");
 
+    // An employee added just now is listed before they ever open Credentials.
+    const { rows } = await pool.query(
+      `INSERT INTO auth_users (username, username_lc, password_hash, role, created_at)
+       VALUES ('hired', 'hired', 'x', 'operator', $1) RETURNING id`,
+      [Date.now()]
+    );
     const list = await call("admin", "GET", "/vault/accounts");
     const byName = Object.fromEntries(list.json.map((r) => [r.portalUsername, r]));
     assert.equal(byName.viewer, undefined, "viewers aren't listed");
-    assert.equal(byName.noacct.vault, null);
+    assert.deepEqual(
+      [byName.hired.userId, byName.hired.vault.enrolled, byName.hired.vault.role],
+      [rows[0].id, false, "user"]
+    );
+    assert.equal(byName.admin.vault.role, "admin");
     assert.deepEqual([byName.fresh.vault.enrolled, byName.locker.vault.disabled], [true, true]);
-    assert.equal(/\$2[aby]\$/.test(JSON.stringify(list.json)), false, "no hashes in the list");
   });
 
-  test("after one full sign-in, unlocking needs only the authenticator code", async () => {
-    // fresh did email + password + code earlier; its session was locked since.
+  test("after setup, unlocking needs only the authenticator code", async () => {
+    // fresh set up its authenticator earlier; its session was locked since.
     const status = await call("fresh", "GET", "/vault/status");
-    assert.deepEqual([status.json.needsPassword, status.json.unlocked], [false, false]);
+    assert.deepEqual([status.json.enrolled, status.json.unlocked], [true, false]);
     await pool.query(`UPDATE credential_vault_accounts SET totp_last_step = -1 WHERE user_id = $1`, [users.fresh.id]);
     assert.equal((await call("fresh", "POST", "/vault/unlock", { code: "000000" })).json.code, "invalid_code");
     const ok = await call("fresh", "POST", "/vault/unlock", { code: hotp(users.fresh.totp, timeStep()) });
@@ -471,31 +475,23 @@ describe("credentials vault", () => {
     users.fresh.vault = vaultCookie(ok.headers);
     assert.equal((await call("fresh", "GET", "/projects")).status, 200);
 
-    // A brand-new login can't skip the email + password step.
-    assert.equal((await createVault("noacct")).status, 201);
-    assert.equal((await call("noacct", "POST", "/vault/unlock", { code: "123456" })).json.code, "password_required");
+    // A new employee sets up their authenticator first.
+    assert.equal((await call("newhire", "POST", "/vault/unlock", { code: "123456" })).json.code, "enroll_required");
   });
 
-  test("an admin password change ends the session and asks for email + password again", async () => {
-    const NEW_PASS = "New!Vault-Pass9";
-    await call("admin", "PATCH", `/vault/accounts/${users.operator.id}`, { password: NEW_PASS });
-    assert.equal((await call("operator", "GET", "/projects")).status, 401);
-    const status = await call("operator", "GET", "/vault/status");
-    assert.deepEqual([status.json.needsPassword, status.json.enrolled], [true, true]);
-    await pool.query(`UPDATE credential_vault_accounts SET totp_last_step = -1 WHERE user_id = $1`, [users.operator.id]);
-    assert.equal(
-      (await call("operator", "POST", "/vault/unlock", { code: hotp(users.operator.totp, timeStep()) })).json.code,
-      "password_required"
+  test("logins made under the old email + password sign-in unlock with the code alone", async () => {
+    await pool.query(
+      `UPDATE credential_vault_accounts SET username = 'operator@vault.test', password_hash = 'x', needs_password = TRUE,
+              totp_last_step = -1
+        WHERE user_id = $1`,
+      [users.operator.id]
     );
-    const login = await call("operator", "POST", "/vault/login", { username: mail("operator"), password: NEW_PASS });
-    assert.equal(login.json.step, "totp", "authenticator kept; only the password changed");
-    const ok = await call("operator", "POST", "/vault/verify", {
-      challengeId: login.json.challengeId,
-      code: hotp(users.operator.totp, timeStep()),
-    });
+    await pool.query(`DELETE FROM credential_vault_sessions WHERE user_id = $1`, [users.operator.id]);
+    assert.equal((await call("operator", "GET", "/projects")).status, 401);
+    const ok = await call("operator", "POST", "/vault/unlock", { code: hotp(users.operator.totp, timeStep()) });
     assert.equal(ok.status, 200);
     users.operator.vault = vaultCookie(ok.headers);
-    assert.equal((await call("operator", "GET", "/vault/status")).json.needsPassword, false);
+    assert.equal((await call("operator", "GET", "/projects")).status, 200);
   });
 
   test("the Credentials role, not the portal role, decides admin features", async () => {

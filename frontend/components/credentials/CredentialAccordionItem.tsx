@@ -23,12 +23,10 @@ const iconButton =
  */
 export function CredentialAccordionItem({
   item,
-  canDelete,
   onEdit,
   onDelete,
 }: {
   item: CredentialSummary;
-  canDelete: boolean;
   onEdit: (item: CredentialSummary) => void;
   onDelete: (item: CredentialSummary) => void;
 }) {
@@ -128,17 +126,15 @@ export function CredentialAccordionItem({
         >
           <Pencil size={18} />
         </button>
-        {canDelete && (
-          <button
-            type="button"
-            onClick={() => onDelete(item)}
-            aria-label={`Delete ${item.summary}`}
-            title="Delete"
-            className="p-2 rounded-md text-status-offline hover:bg-bg-elevated transition-colors"
-          >
-            <Trash2 size={18} />
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => onDelete(item)}
+          aria-label={`Delete ${item.summary}`}
+          title="Delete"
+          className="p-2 rounded-md text-status-offline hover:bg-bg-elevated transition-colors"
+        >
+          <Trash2 size={18} />
+        </button>
       </div>
       {open && (
         <div id={panelId} className="border-t border-border-subtle px-4 py-3">

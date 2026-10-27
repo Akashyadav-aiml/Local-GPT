@@ -1,18 +1,23 @@
-// Credentials vault: a second sign-in in front of the whole Credentials
-// section, on top of the portal login.
+// Credentials vault: an authenticator-code sign-in in front of the whole
+// Credentials section, on top of the portal login.
 //
-//   1. An admin gives a portal user a vault username + password (Access page).
-//   2. The user signs in with them. The first time, they scan a QR code into
-//      an authenticator app; after that, they type its 6-digit code.
+//   1. Every portal admin and operator has a vault login without anyone
+//      creating it (portal admins as Credentials admins, operators as users);
+//      an admin changes role and PDF permission on Access. No email or password.
+//   2. The first time they open Credentials (or after an admin resets their
+//      authenticator) they scan a QR code into an authenticator app and type
+//      its code; after that they only type the 6-digit code.
 //   3. A vault session (httpOnly cookie, bound to the portal session) unlocks
 //      the section for CREDENTIALS_VAULT_TTL_MS (default 1 hour), then expires.
 //
-//   credential_vault_accounts   one per portal user; bcrypt+pepper password,
-//                               AES-GCM encrypted TOTP secret, lockout state
+//   credential_vault_accounts   one per portal admin/operator, added the first
+//                               time it's needed; AES-GCM encrypted TOTP
+//                               secret, lockout state. `username` is only the
+//                               label shown in the authenticator app.
 //   credential_vault_sessions   sha256(token) → user, portal session, expiry
 //
-// Five wrong passwords or codes lock the account for 15 minutes; an admin can
-// unlock it early. A TOTP step is accepted once (replay guard).
+// Five wrong codes lock the account for 15 minutes; an admin can unlock it
+// early. A TOTP step is accepted once (replay guard).
 
 import crypto from "node:crypto";
 import cookie from "cookie";
@@ -20,7 +25,6 @@ import QRCode from "qrcode";
 
 import { pool } from "../../db.js";
 import { COOKIE_SAMESITE, COOKIE_SECURE } from "../auth/config.js";
-import { hashPassword, validatePasswordPolicy, verifyPassword } from "../auth/password.js";
 import { parseCookies } from "../middleware/requireAuth.js";
 import { decryptValue, encryptValue } from "./crypto.js";
 import { recordAudit } from "./db.js";
@@ -32,8 +36,6 @@ const ISSUER = "4XBO Credentials";
 const MAX_FAILS = 5;
 const LOCK_MS = 15 * 60_000;
 const CHALLENGE_TTL_MS = 5 * 60_000;
-// Vault logins are email addresses (case-insensitive, stored lowercase).
-const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/;
 export const VAULT_ROLES = ["admin", "user"];
 
 export function vaultTtlMs() {
@@ -60,9 +62,10 @@ export async function initVaultSchema() {
       updated_at          BIGINT NOT NULL
     );
   `);
-  await pool.query(
-    `CREATE UNIQUE INDEX IF NOT EXISTS ux_credential_vault_username ON credential_vault_accounts (lower(username))`
-  );
+  // Email logins are gone: `username` is now just the authenticator label
+  // (the portal username for new logins), so it no longer has to be unique.
+  await pool.query(`DROP INDEX IF EXISTS ux_credential_vault_username`);
+  await pool.query(`ALTER TABLE credential_vault_accounts ALTER COLUMN password_hash DROP NOT NULL`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS credential_vault_sessions (
       token_hash  TEXT PRIMARY KEY,
@@ -82,9 +85,7 @@ export async function initVaultSchema() {
     ALTER TABLE credential_vault_accounts DROP CONSTRAINT IF EXISTS credential_vault_accounts_role_chk;
     ALTER TABLE credential_vault_accounts ADD CONSTRAINT credential_vault_accounts_role_chk CHECK (role IN ('admin','user'));
   `);
-  // TRUE until the user completes email + password + code once, and again
-  // after an admin changes the email or password or resets the authenticator.
-  // While FALSE, unlocking takes only the authenticator code.
+  // Legacy (email + password sign-in, removed): no longer read or written.
   await pool.query(
     `ALTER TABLE credential_vault_accounts ADD COLUMN IF NOT EXISTS needs_password BOOLEAN NOT NULL DEFAULT TRUE`
   );
@@ -143,7 +144,7 @@ export async function loadVaultSession(token, userId, portalSid) {
        FROM credential_vault_sessions s
        JOIN credential_vault_accounts a ON a.user_id = s.user_id
       WHERE s.token_hash = $1 AND s.user_id = $2 AND s.portal_sid = $3
-        AND s.expires_at > $4 AND a.disabled_at IS NULL AND a.needs_password = FALSE`,
+        AND s.expires_at > $4 AND a.disabled_at IS NULL AND a.enrolled_at IS NOT NULL`,
     [sha256(token), userId, portalSid, Date.now()]
   );
   return rows[0] ? { expiresAt: Number(rows[0].expires_at), role: rows[0].role } : null;
@@ -182,9 +183,9 @@ export function requireVaultAdmin() {
 }
 
 /**
- * Managing vault logins (Access page): portal admins always (so the first
- * logins can be created before anyone has one), otherwise a Credentials admin
- * with an unlocked vault.
+ * Managing vault logins (Access page): portal admins always (even before
+ * they've set up their own authenticator), otherwise a Credentials admin with
+ * an unlocked vault.
  */
 export function requireAccessAdmin() {
   return async function requireAccessAdminMw(req, res, next) {
@@ -201,8 +202,8 @@ export function requireAccessAdmin() {
 
 // ---------- sign-in ----------
 
-// Pending sign-ins between the password step and the code step. In memory:
-// a backend restart only means typing the password again.
+// Pending authenticator setups between showing the QR code and the first
+// code. In memory: a backend restart only means scanning a new QR code.
 const challenges = new Map();
 
 function sweepChallenges() {
@@ -210,8 +211,30 @@ function sweepChallenges() {
   for (const [id, c] of challenges) if (c.expiresAt <= now) challenges.delete(id);
 }
 
+/**
+ * Adds the vault login of every portal admin/operator that lacks one (or of
+ * just `userId`), so a new employee can open Credentials without an admin
+ * creating anything. Portal admins start as Credentials admins.
+ */
+async function provisionVaultAccounts(userId = null) {
+  const now = Date.now();
+  await pool.query(
+    `INSERT INTO credential_vault_accounts (user_id, username, role, created_at, updated_at)
+     SELECT u.id, u.username, CASE WHEN u.role = 'admin' THEN 'admin' ELSE 'user' END, $2, $2
+       FROM auth_users u
+      WHERE u.role IN ('admin', 'operator') AND u.deleted_at IS NULL AND ($1::int IS NULL OR u.id = $1)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [userId, now]
+  );
+}
+
 async function accountOf(userId) {
-  const { rows } = await pool.query(`SELECT * FROM credential_vault_accounts WHERE user_id = $1`, [userId]);
+  const select = () => pool.query(`SELECT * FROM credential_vault_accounts WHERE user_id = $1`, [userId]);
+  let { rows } = await select();
+  if (!rows[0]) {
+    await provisionVaultAccounts(userId);
+    ({ rows } = await select());
+  }
   return rows[0] ?? null;
 }
 
@@ -245,11 +268,9 @@ export async function vaultStatus(req) {
   const session = account ? await loadVaultSession(vaultTokenOf(req), req.user.id, req.session?.sid) : null;
   return {
     hasAccount: !!account,
-    username: account?.username ?? null,
     role: account?.role ?? null,
+    // false = the first visit shows the QR code to set up the authenticator.
     enrolled: !!account?.enrolled_at,
-    // false = unlocking only needs the authenticator code.
-    needsPassword: account ? account.needs_password || !account.enrolled_at : true,
     disabled: !!account?.disabled_at,
     lockedUntil: account?.locked_until && Number(account.locked_until) > Date.now() ? Number(account.locked_until) : null,
     unlocked: !!session,
@@ -287,30 +308,21 @@ export async function canExport(userId) {
 }
 
 /**
- * Email + password step. Returns the next step: `totp` (enrolled) or
- * `enroll` with a fresh secret and its QR code (first sign-in, or after an
- * admin reset).
+ * Authenticator setup, first step (first visit, or after an admin reset): a
+ * fresh secret and its QR code. finishVaultEnroll() confirms it with a code.
  */
-export async function startVaultLogin(ctx, sid, { username, password }) {
+export async function startVaultEnroll(ctx, sid) {
   const account = await accountOf(ctx.actor.id);
-  if (!account) {
-    throw httpError(403, "You don't have a Credentials login yet. Ask an admin to create one.", "no_vault_account");
-  }
+  if (!account) throw httpError(403, "Only admins and operators can use Credentials.", "no_vault_account");
   if (account.disabled_at) throw httpError(403, "Your Credentials login is disabled. Ask an admin.", "vault_disabled");
   if (account.locked_until && Number(account.locked_until) > Date.now()) throw lockedOutError(account.locked_until);
-
-  const nameOk = typeof username === "string" && username.trim().toLowerCase() === account.username.toLowerCase();
-  const passOk = typeof password === "string" && (await verifyPassword(password, account.password_hash));
-  if (!nameOk || !passOk) {
-    const after = await recordFailure(account, ctx, "password");
-    if (after?.locked_until && Number(after.locked_until) > Date.now()) throw lockedOutError(after.locked_until);
-    throw httpError(401, "Invalid email or password", "invalid_vault_login");
+  if (account.enrolled_at) {
+    throw httpError(409, "Your authenticator is already set up. Enter its code.", "already_enrolled");
   }
 
   sweepChallenges();
   const challengeId = crypto.randomBytes(24).toString("base64url");
-  const enrolled = !!account.enrolled_at;
-  const pendingSecret = enrolled ? null : generateSecret();
+  const pendingSecret = generateSecret();
   challenges.set(challengeId, {
     userId: account.user_id,
     sid,
@@ -318,11 +330,8 @@ export async function startVaultLogin(ctx, sid, { username, password }) {
     attempts: 0,
     expiresAt: Date.now() + CHALLENGE_TTL_MS,
   });
-  if (enrolled) return { step: "totp", challengeId };
-
   const url = otpauthUrl({ secret: pendingSecret, account: account.username, issuer: ISSUER });
   return {
-    step: "enroll",
     challengeId,
     qr: await QRCode.toDataURL(url, { margin: 1, width: 220, errorCorrectionLevel: "M" }),
     secret: base32Encode(pendingSecret),
@@ -331,12 +340,12 @@ export async function startVaultLogin(ctx, sid, { username, password }) {
   };
 }
 
-/** Code step after email + password. Stores a new authenticator (enroll) and opens a session. */
-export async function finishVaultLogin(ctx, sid, { challengeId, code }) {
+/** First code from the new authenticator: stores it and opens a session. */
+export async function finishVaultEnroll(ctx, sid, { challengeId, code }) {
   const ch = typeof challengeId === "string" ? challenges.get(challengeId) : undefined;
   if (!ch || ch.expiresAt <= Date.now() || ch.userId !== ctx.actor.id || ch.sid !== sid) {
     if (ch) challenges.delete(challengeId);
-    throw httpError(401, "Sign-in expired. Enter your email and password again.", "challenge_expired");
+    throw httpError(401, "Setup expired. Scan the new QR code.", "challenge_expired");
   }
   const account = await accountOf(ctx.actor.id);
   if (!account || account.disabled_at) {
@@ -347,9 +356,12 @@ export async function finishVaultLogin(ctx, sid, { challengeId, code }) {
     challenges.delete(challengeId);
     throw lockedOutError(account.locked_until);
   }
+  if (account.enrolled_at) {
+    challenges.delete(challengeId);
+    throw httpError(409, "Your authenticator is already set up. Enter its code.", "already_enrolled");
+  }
 
-  const secret = ch.pendingSecret ?? storedSecret(account);
-  const step = verifyTotp(secret, code, { lastStep: Number(account.totp_last_step) });
+  const step = verifyTotp(ch.pendingSecret, code, { lastStep: Number(account.totp_last_step) });
   if (step === null) {
     ch.attempts += 1;
     if (ch.attempts >= MAX_FAILS) challenges.delete(challengeId);
@@ -358,22 +370,15 @@ export async function finishVaultLogin(ctx, sid, { challengeId, code }) {
     throw httpError(401, "That code didn't match. Check your authenticator app and try again.", "invalid_code");
   }
   challenges.delete(challengeId);
-  return openSession(ctx, account, sid, step, { enrollSecret: ch.pendingSecret, method: "password" });
+  return openSession(ctx, account, sid, step, { enrollSecret: ch.pendingSecret, method: "enroll" });
 }
 
-/**
- * Code-only unlock, for someone who has already signed in with email +
- * password (and set up the authenticator) and hasn't been reset since.
- */
+/** Code-only unlock once the authenticator is set up. */
 export async function quickVaultUnlock(ctx, sid, { code }) {
   const account = await accountOf(ctx.actor.id);
-  if (!account) {
-    throw httpError(403, "You don't have a Credentials login yet. Ask an admin to create one.", "no_vault_account");
-  }
+  if (!account) throw httpError(403, "Only admins and operators can use Credentials.", "no_vault_account");
   if (account.disabled_at) throw httpError(403, "Your Credentials login is disabled. Ask an admin.", "vault_disabled");
-  if (account.needs_password || !account.enrolled_at) {
-    throw httpError(401, "Sign in with your email and password.", "password_required");
-  }
+  if (!account.enrolled_at) throw httpError(401, "Set up your authenticator first.", "enroll_required");
   if (account.locked_until && Number(account.locked_until) > Date.now()) throw lockedOutError(account.locked_until);
   const step = verifyTotp(storedSecret(account), code, { lastStep: Number(account.totp_last_step) });
   if (step === null) {
@@ -400,17 +405,21 @@ async function openSession(ctx, account, sid, step, { enrollSecret, method }) {
     await client.query("BEGIN");
     if (enrollSecret) {
       const box = encryptValue(base32Encode(enrollSecret), totpAad(account.user_id));
-      await client.query(
+      // Guarded so two tabs setting up at once can't overwrite each other.
+      const { rowCount } = await client.query(
         `UPDATE credential_vault_accounts
             SET totp_secret = $2, totp_iv = $3, totp_tag = $4, enrolled_at = $5
-          WHERE user_id = $1`,
+          WHERE user_id = $1 AND enrolled_at IS NULL`,
         [account.user_id, box.ciphertext, box.iv, box.tag, now]
       );
+      if (rowCount === 0) {
+        throw httpError(409, "Your authenticator is already set up. Enter its code.", "already_enrolled");
+      }
       await recordAudit(client, { ...ctx, action: "vault_enroll" });
     }
     await client.query(
       `UPDATE credential_vault_accounts
-          SET totp_last_step = $2, failed_attempts = 0, locked_until = NULL, needs_password = FALSE,
+          SET totp_last_step = $2, failed_attempts = 0, locked_until = NULL,
               last_unlock_at = $3, updated_at = $3
         WHERE user_id = $1`,
       [account.user_id, step, now]
@@ -437,14 +446,16 @@ async function openSession(ctx, account, sid, step, { enrollSecret, method }) {
 
 // ---------- admin: Access page ----------
 
+/** Every portal admin/operator with their vault login (added here if missing). */
 export async function listVaultAccess() {
+  await provisionVaultAccounts();
   const { rows } = await pool.query(
     `SELECT u.id, u.username AS portal_username, u.role, u.enabled,
-            a.username, a.enrolled_at, a.disabled_at, a.locked_until, a.last_unlock_at, a.created_at, a.can_export,
-            a.role AS vault_role, a.needs_password
+            a.enrolled_at, a.disabled_at, a.locked_until, a.last_unlock_at, a.created_at,
+            a.can_export, a.role AS vault_role
        FROM auth_users u
-       LEFT JOIN credential_vault_accounts a ON a.user_id = u.id
-      WHERE u.role IN ('admin', 'operator')
+       JOIN credential_vault_accounts a ON a.user_id = u.id
+      WHERE u.role IN ('admin', 'operator') AND u.deleted_at IS NULL
       ORDER BY lower(u.username)`
   );
   const now = Date.now();
@@ -453,28 +464,16 @@ export async function listVaultAccess() {
     portalUsername: r.portal_username,
     role: r.role,
     portalEnabled: r.enabled,
-    vault: r.username
-      ? {
-          username: r.username,
-          enrolled: !!r.enrolled_at,
-          disabled: !!r.disabled_at,
-          lockedUntil: r.locked_until && Number(r.locked_until) > now ? Number(r.locked_until) : null,
-          lastUnlockAt: r.last_unlock_at ? Number(r.last_unlock_at) : null,
-          createdAt: Number(r.created_at),
-          canExport: r.can_export,
-          role: r.vault_role,
-          needsPassword: r.needs_password || !r.enrolled_at,
-        }
-      : null,
+    vault: {
+      enrolled: !!r.enrolled_at,
+      disabled: !!r.disabled_at,
+      lockedUntil: r.locked_until && Number(r.locked_until) > now ? Number(r.locked_until) : null,
+      lastUnlockAt: r.last_unlock_at ? Number(r.last_unlock_at) : null,
+      createdAt: Number(r.created_at),
+      canExport: r.can_export,
+      role: r.vault_role,
+    },
   }));
-}
-
-function parseVaultUsername(raw) {
-  const u = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (u.length > 120 || !EMAIL_RE.test(u)) {
-    throw httpError(400, "Enter a valid email address for the login", "invalid_input", { field: "username" });
-  }
-  return u;
 }
 
 function parseVaultRole(raw) {
@@ -482,49 +481,9 @@ function parseVaultRole(raw) {
   return raw;
 }
 
-function parseVaultPassword(raw) {
-  const problem = validatePasswordPolicy(raw);
-  if (problem) throw httpError(400, problem.charAt(0).toUpperCase() + problem.slice(1), "invalid_input", { field: "password" });
-  return raw;
-}
-
-function uniqueVaultError(e) {
-  return e?.code === "23505" ? httpError(409, "That email is already used by another login", "vault_username_taken") : e;
-}
-
-export async function createVaultAccess(ctx, { userId, username, password, role = "user", canExport: exportAllowed = false }) {
-  if (typeof exportAllowed !== "boolean") throw httpError(400, "canExport must be true or false", "invalid_input");
-  const name = parseVaultUsername(username);
-  const pass = parseVaultPassword(password);
-  const vaultRole = parseVaultRole(role);
-  const { rows: u } = await pool.query(`SELECT id, role FROM auth_users WHERE id = $1`, [userId]);
-  if (!u[0]) throw httpError(404, "User not found", "not_found");
-  if (!["admin", "operator"].includes(u[0].role)) {
-    throw httpError(400, "Only admins and operators can use Credentials", "invalid_input");
-  }
-  const now = Date.now();
-  try {
-    const { rowCount } = await pool.query(
-      `INSERT INTO credential_vault_accounts
-         (user_id, username, password_hash, role, can_export, needs_password, created_by_user_id, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $7) ON CONFLICT (user_id) DO NOTHING`,
-      [userId, name, await hashPassword(pass), vaultRole, exportAllowed, ctx.actor.id, now]
-    );
-    if (rowCount === 0) throw httpError(409, "This user already has a vault login", "vault_account_exists");
-  } catch (e) {
-    throw uniqueVaultError(e);
-  }
-  await recordAudit(pool, {
-    ...ctx,
-    action: "vault_account_create",
-    detail: { userId, username: name, role: vaultRole, canExport: exportAllowed },
-  });
-}
-
 /**
- * Admin changes. A new email or password, or an authenticator reset, means
- * the user signs in again with email + password (and scans a new QR after a
- * reset); those and disabling also end their open vault sessions.
+ * Admin changes. An authenticator reset means the user scans a new QR code
+ * next time; a reset and disabling also end their open vault sessions.
  */
 export async function updateVaultAccess(ctx, userId, body) {
   const sets = [];
@@ -535,8 +494,6 @@ export async function updateVaultAccess(ctx, userId, body) {
     sets.push(`${sql} = $${params.length}`);
     changes.push(label);
   };
-  if (body?.username !== undefined) add("username", parseVaultUsername(body.username), "username");
-  if (body?.password !== undefined) add("password_hash", await hashPassword(parseVaultPassword(body.password)), "password");
   if (body?.disabled !== undefined) {
     if (typeof body.disabled !== "boolean") throw httpError(400, "disabled must be true or false", "invalid_input");
     add("disabled_at", body.disabled ? Date.now() : null, body.disabled ? "disabled" : "enabled");
@@ -555,29 +512,19 @@ export async function updateVaultAccess(ctx, userId, body) {
     changes.push("unlocked");
   }
   if (sets.length === 0) throw httpError(400, "Nothing to update", "invalid_input");
-  const signInAgain = changes.some((c) => ["username", "password", "authenticator_reset"].includes(c));
-  if (signInAgain) sets.push("needs_password = TRUE");
+  const signInAgain = changes.includes("authenticator_reset");
   params.push(Date.now());
   sets.push(`updated_at = $${params.length}`);
 
-  let updated;
-  try {
-    ({ rowCount: updated } = await pool.query(
-      `UPDATE credential_vault_accounts SET ${sets.join(", ")} WHERE user_id = $1`,
-      params
-    ));
-  } catch (e) {
-    throw uniqueVaultError(e);
-  }
+  // An admin/operator who has never opened Credentials gets their login now.
+  await provisionVaultAccounts(userId);
+  const { rowCount: updated } = await pool.query(
+    `UPDATE credential_vault_accounts SET ${sets.join(", ")} WHERE user_id = $1`,
+    params
+  );
   if (!updated) throw httpError(404, "Vault login not found", "not_found");
   if (signInAgain || changes.includes("disabled")) {
     await pool.query(`DELETE FROM credential_vault_sessions WHERE user_id = $1`, [userId]);
   }
   await recordAudit(pool, { ...ctx, action: "vault_account_update", detail: { userId, changes } });
-}
-
-export async function deleteVaultAccess(ctx, userId) {
-  const { rowCount } = await pool.query(`DELETE FROM credential_vault_accounts WHERE user_id = $1`, [userId]);
-  if (!rowCount) throw httpError(404, "Vault login not found", "not_found");
-  await recordAudit(pool, { ...ctx, action: "vault_account_delete", detail: { userId } });
 }

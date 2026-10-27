@@ -5,18 +5,19 @@
  * manage its logins), Projects, and for admins Activity and Access. A rail on
  * wide screens, a segmented switch above the content on narrow ones.
  *
- * Everything except Access sits behind the vault sign-in (VaultGate): a
- * separate username + password and an authenticator code, valid for an hour.
- * Access stays reachable so an admin can create the first vault logins.
+ * Everything except Access sits behind the vault sign-in (VaultGate): an
+ * authenticator code (QR setup the first time), valid for an hour.
+ * Access stays reachable for portal admins, so they can reset a lost
+ * authenticator (their own included) without unlocking.
  */
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import clsx from "clsx";
-import { Activity, FolderKanban, Lock, LockOpen, UserCog } from "lucide-react";
+import { Activity, FolderKanban, Lock, UserCog } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
 import { VaultGate } from "@/components/credentials/VaultGate";
-import { VaultProvider, useTimeLeft, useVault } from "@/components/credentials/VaultProvider";
+import { VaultProvider, useVault } from "@/components/credentials/VaultProvider";
 import { canAccessCredentials } from "@/lib/credentials";
 
 // `who`: everyone, Credentials admins (vault role), or whoever may manage logins.
@@ -53,8 +54,8 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
     sections
       .filter((s) => s.href !== "/credentials" && path.startsWith(s.href))
       .sort((a, b) => b.href.length - a.href.length)[0]?.href ?? "/credentials";
-  // Portal admins reach Access without unlocking, to create the first logins;
-  // a Credentials admin who isn't a portal admin unlocks first.
+  // Portal admins reach Access without unlocking; a Credentials admin who
+  // isn't a portal admin unlocks first.
   const gated = !(portalAdmin && path.startsWith(ACCESS));
   const unlocked = !!status?.unlocked;
 
@@ -87,9 +88,6 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
             );
           })}
         </ul>
-        <div className="mt-auto">
-          <VaultBadge />
-        </div>
       </nav>
 
       <div className="flex-1 min-w-0">
@@ -115,42 +113,9 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
               })}
             </div>
           </nav>
-          <VaultBadge compact />
         </div>
-        {gated && !unlocked ? <VaultGate canManageAccess={portalAdmin} /> : children}
+        {gated && !unlocked ? <VaultGate /> : children}
       </div>
-    </div>
-  );
-}
-
-/** Unlocked state + time left + Lock now. Nothing while locked. */
-function VaultBadge({ compact = false }: { compact?: boolean }) {
-  const { status, lock } = useVault();
-  const left = useTimeLeft(status?.unlocked ? status.expiresAt : null);
-  if (!status?.unlocked) return null;
-  return (
-    <div
-      className={clsx(
-        "flex items-center gap-2 rounded-lg border border-border-subtle bg-bg-base",
-        compact ? "px-3 py-1.5" : "flex-col items-stretch p-3",
-      )}
-    >
-      <p className="flex items-center gap-2 text-[13px] text-text-secondary">
-        <LockOpen size={15} className="text-status-online shrink-0" aria-hidden />
-        <span>
-          Unlocked{left ? <span className="text-text-tertiary"> · locks in {left}</span> : null}
-        </span>
-      </p>
-      <button
-        type="button"
-        onClick={() => void lock()}
-        className={clsx(
-          "inline-flex items-center justify-center gap-1.5 rounded-md text-[13px] font-medium text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition-colors",
-          compact ? "ml-auto px-2 py-1" : "h-8 border border-border-subtle",
-        )}
-      >
-        <Lock size={13} aria-hidden /> Lock now
-      </button>
     </div>
   );
 }

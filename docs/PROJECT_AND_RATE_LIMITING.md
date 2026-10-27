@@ -120,7 +120,7 @@ fine, because the Baileys constraint forbids a second instance anyway.
 | `ai-improve` | 10 | 0.2/s | 10 burst, then 1 per 5 s | `POST /api/ai/improve` (paid Claude API call; also capped at 2000 chars / 4096 output tokens / 15 s) |
 | `cred-reveal` | 30 | 0.5/s | 30 burst, then 1 per 2 s | `GET /api/credentials/:id` (returns decrypted client passwords) |
 | `cred-audit` | 60 | 1/s | 60 burst, then 1/s | `POST /api/credentials/:id/audit` (browser-reported reveal / copy) |
-| `cred-vault-login` | 10 | 0.1/s | 10 burst, then 1 per 10 s | `POST /api/credentials/vault/{login,verify}`; on top, 5 wrong passwords/codes lock the vault login for 15 min |
+| `cred-vault-login` | 10 | 0.1/s | 10 burst, then 1 per 10 s | `POST /api/credentials/vault/{enroll,verify,unlock}`; on top, 5 wrong codes lock the vault login for 15 min |
 | `cred-export` | 5 | 1/60s | 5 burst, then 1/min | `POST /api/credentials/export` (whole-vault PDF; also needs a fresh authenticator code) |
 
 **`send` covers** (`company-routes.js`): `POST /send/text`, `/send/media`,
