@@ -69,3 +69,6 @@ __pycache__/
 
 # Claude local config in any subdir
 **/.claude/settings.local.json
+
+# Locally generated code graph (graphify); goes stale with every change
+graphify-out/
