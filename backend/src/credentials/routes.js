@@ -3,8 +3,9 @@
 //   GET    /projects                       projects + live credential counts
 //   POST   /projects                       create a project (any role)
 //   PATCH  /projects/:projectId            rename / set active|inactive / tags (any role)
-//   GET    /projects/deleted               admin: projects deleted before project delete was removed
-//   POST   /projects/:projectId/restore    admin: restore one of those
+//   DELETE /projects/:projectId            admin + fresh authenticator code ({ code }): soft delete, with its credentials
+//   GET    /projects/deleted               admin: soft-deleted projects
+//   POST   /projects/:projectId/restore    admin: undo a project delete
 //   GET    /projects/:projectId            project + credential summaries (no values)
 //   GET    /projects/:projectId/deleted    admin: soft-deleted credentials
 //   POST   /projects/:projectId            create a credential
@@ -37,7 +38,14 @@ import { asyncRoute } from "../util/httpError.js";
 import { clientIp } from "../util/clientIp.js";
 
 import { credentialsKeyConfigured } from "./crypto.js";
-import { parseClientAudit, parseCredentialInput, parseExportInput, parseId, parseProjectInput } from "./validate.js";
+import {
+  parseClientAudit,
+  parseCredentialInput,
+  parseExportInput,
+  parseFreshCode,
+  parseId,
+  parseProjectInput,
+} from "./validate.js";
 import {
   AUDIT_ACTIONS,
   createCredential,
@@ -58,6 +66,7 @@ import {
   restoreCredential,
   restoreProject,
   softDeleteCredential,
+  softDeleteProject,
   updateCredential,
   updateProject,
 } from "./db.js";
@@ -89,6 +98,8 @@ const auditLimit = rateLimit({ capacity: 60, refillPerSec: 1, scope: "cred-audit
 // A full export is every password at once: a few tries (typos in the code
 // count), then 1 per minute.
 const exportLimit = rateLimit({ capacity: 5, refillPerSec: 1 / 60, scope: "cred-export" });
+// Deleting a project hides all its credentials: a few tries, then 1 per minute.
+const projectDeleteLimit = rateLimit({ capacity: 5, refillPerSec: 1 / 60, scope: "cred-project-delete" });
 
 function notFound(what) {
   const e = new Error(`${what} not found`);
@@ -152,6 +163,23 @@ router.patch(
     const project = await updateProject(actor, ip, id, parseProjectInput(req.body, { partial: true }));
     if (!project) throw notFound("Project");
     res.json(project);
+  })
+);
+
+router.delete(
+  "/projects/:projectId",
+  requireCsrf(),
+  adminOnly,
+  projectDeleteLimit,
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.projectId, "project id");
+    const code = parseFreshCode(req.body);
+    // A missing project shouldn't use up the code.
+    if (!(await getProject(id))) throw notFound("Project");
+    const { actor, ip } = ctx(req);
+    await confirmFreshCode({ actor, ip }, code, "delete_code");
+    if (!(await softDeleteProject(actor, ip, id))) throw notFound("Project");
+    res.status(204).end();
   })
 );
 

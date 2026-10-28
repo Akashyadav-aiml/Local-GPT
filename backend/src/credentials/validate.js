@@ -137,6 +137,13 @@ export function parseClientAudit(body) {
   return { action, fieldName: fieldName || null, versionId };
 }
 
+/** A fresh authenticator code for a step-up action (`{ code }`). */
+export function parseFreshCode(body) {
+  const code = typeof body?.code === "string" ? body.code.replace(/\s/g, "") : "";
+  if (!/^\d{6}$/.test(code)) throw invalid("Enter the 6-digit code from your authenticator app", "code");
+  return code;
+}
+
 /**
  * PDF export request. The PDF password is the user's own choice (it opens
  * the file); never trimmed, never logged.
@@ -150,7 +157,6 @@ export function parseExportInput(body) {
   if (typeof pdfPassword !== "string" || pdfPassword.trim().length < 8 || pdfPassword.length > 64) {
     throw invalid("PDF password must be 8–64 characters", "pdfPassword");
   }
-  const code = typeof body?.code === "string" ? body.code.replace(/\s/g, "") : "";
-  if (!/^\d{6}$/.test(code)) throw invalid("Enter the 6-digit code from your authenticator app", "code");
+  const code = parseFreshCode(body);
   return { projectId, includeInactive: body?.includeInactive === true, code, pdfPassword };
 }

@@ -2,8 +2,8 @@
 
 /**
  * Projects — the client list behind Credentials: name, modules, status.
- * Anyone in the vault creates and edits projects; nobody deletes them from
- * the UI. Credentials admins can still restore previously deleted ones.
+ * Anyone in the vault creates and edits projects. Credentials admins also
+ * delete them (with a fresh authenticator code) and restore deleted ones.
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -13,6 +13,7 @@ import { useAuth } from "@/components/AuthGate";
 import { useVault } from "@/components/credentials/VaultProvider";
 import { primaryButton, secondaryButton } from "@/components/credentials/Modal";
 import { ProjectCard, ProjectCardSkeleton } from "@/components/credentials/ProjectCard";
+import { DeleteProjectDialog } from "@/components/credentials/DeleteProjectDialog";
 import { ProjectFormModal } from "@/components/credentials/ProjectFormModal";
 import { notify } from "@/lib/notify";
 import {
@@ -46,6 +47,7 @@ export default function ProjectsPage() {
   const [editing, setEditing] = useState<Editing>({ open: false });
   const [deleted, setDeleted] = useState<DeletedProject[] | null>(null);
   const [showDeleted, setShowDeleted] = useState(false);
+  const [deleting, setDeleting] = useState<CredentialProject | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -132,6 +134,7 @@ export default function ProjectsPage() {
           project={p}
           onEdit={(project) => setEditing({ open: true, project })}
           onToggleStatus={(project) => void toggleStatus(project)}
+          onDelete={isAdmin ? setDeleting : undefined}
         />
       ))}
     </div>
@@ -255,6 +258,14 @@ export default function ProjectsPage() {
         suggestions={tagPool}
         onClose={() => setEditing({ open: false })}
         onSubmit={save}
+      />
+      <DeleteProjectDialog
+        project={deleting}
+        onClose={() => setDeleting(null)}
+        onDeleted={() => {
+          setDeleting(null);
+          void Promise.all([load(), loadDeleted()]);
+        }}
       />
     </div>
   );

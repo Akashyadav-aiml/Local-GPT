@@ -284,10 +284,11 @@ export async function vaultStatus(req) {
 
 /**
  * Asks for a new authenticator code on top of an open vault session, for
- * actions as heavy as exporting everything. Same replay guard and lockout as
- * sign-in.
+ * actions as heavy as exporting everything or deleting a project. Same replay
+ * guard and lockout as sign-in. `stage` names the action in the
+ * `vault_failed` audit row.
  */
-export async function confirmFreshCode(ctx, code) {
+export async function confirmFreshCode(ctx, code, stage = "export_code") {
   const account = await accountOf(ctx.actor.id);
   if (!account || account.disabled_at || !account.enrolled_at) {
     throw httpError(403, "Your vault login is not active", "vault_disabled");
@@ -295,7 +296,7 @@ export async function confirmFreshCode(ctx, code) {
   if (account.locked_until && Number(account.locked_until) > Date.now()) throw lockedOutError(account.locked_until);
   const step = verifyTotp(storedSecret(account), code, { lastStep: Number(account.totp_last_step) });
   if (step === null) {
-    const after = await recordFailure(account, ctx, "export_code");
+    const after = await recordFailure(account, ctx, stage);
     if (after?.locked_until && Number(after.locked_until) > Date.now()) throw lockedOutError(after.locked_until);
     throw httpError(401, "That code didn't match. Use the current code from your authenticator app.", "invalid_code");
   }

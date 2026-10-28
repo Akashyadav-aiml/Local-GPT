@@ -18,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Trash2,
 } from "lucide-react";
 import clsx from "clsx";
 import { useAuth } from "@/components/AuthGate";
@@ -27,6 +28,7 @@ import { CredentialFormModal } from "@/components/credentials/CredentialFormModa
 import { ProjectFormModal } from "@/components/credentials/ProjectFormModal";
 import { ProjectTags } from "@/components/credentials/ProjectTags";
 import { ExportDialog } from "@/components/credentials/ExportDialog";
+import { DeleteProjectDialog } from "@/components/credentials/DeleteProjectDialog";
 import { primaryButton, secondaryButton } from "@/components/credentials/Modal";
 import { useVault } from "@/components/credentials/VaultProvider";
 import { notify } from "@/lib/notify";
@@ -75,6 +77,7 @@ export default function CredentialProjectPage() {
   const [showDeleted, setShowDeleted] = useState(false);
   const [confirm, confirmDialog] = useConfirm();
   const [exporting, setExporting] = useState(false);
+  const [deletingProject, setDeletingProject] = useState(false);
   const canExport = !!useVault().status?.canExport;
 
   const load = useCallback(async () => {
@@ -244,6 +247,11 @@ export default function CredentialProjectPage() {
               <Pencil size={14} aria-hidden /> Edit project
             </button>
           )}
+          {isAdmin && ready && (
+            <button type="button" onClick={() => setDeletingProject(true)} className={secondaryButton}>
+              <Trash2 size={14} aria-hidden /> Delete project
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setForm({ open: true, mode: "add", initial: null })}
@@ -341,6 +349,20 @@ export default function CredentialProjectPage() {
           open={exporting}
           project={{ id: ready.project.id, name: ready.project.name }}
           onClose={() => setExporting(false)}
+        />
+      )}
+      {ready && (
+        <DeleteProjectDialog
+          project={
+            deletingProject
+              ? { id: ready.project.id, name: ready.project.name, credentialCount: ready.credentials.length }
+              : null
+          }
+          onClose={() => setDeletingProject(false)}
+          onDeleted={() => {
+            setDeletingProject(false);
+            router.push("/credentials");
+          }}
         />
       )}
       {confirmDialog}

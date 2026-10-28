@@ -380,7 +380,7 @@ describe("credentials API", () => {
     assert.deepEqual([created.json.tags, created.json.status], [["RMS"], "active"]);
   });
 
-  test("nobody deletes projects; ones deleted earlier stay hidden and only admins restore", async () => {
+  test("only a Credentials admin with a fresh authenticator code deletes a project; admins restore it", async () => {
     const id = (await call("operator", "POST", "/projects", { name: "Short Lived" })).json.id;
     const credId = (
       await call("operator", "POST", `/projects/${id}`, {
@@ -388,20 +388,45 @@ describe("credentials API", () => {
         fields: [{ name: "Password", value: SECRET }],
       })
     ).json.id;
+    const freshCode = async (name) => {
+      // A code already used to sign in can't be replayed: start from a clean step.
+      await pool.query(`UPDATE credential_vault_accounts SET totp_last_step = -1 WHERE user_id = $1`, [users[name].id]);
+      return hotp(users[name].totp, timeStep());
+    };
 
-    for (const who of ["operator", "admin"]) {
-      assert.equal((await call(who, "DELETE", `/projects/${id}`)).status, 404, `${who} cannot delete`);
-    }
-    assert.equal((await call("operator", "GET", "/projects")).json.some((p) => p.id === id), true);
+    assert.equal(
+      (await call("operator", "DELETE", `/projects/${id}`, { code: await freshCode("operator") })).status,
+      403,
+      "a vault user cannot delete"
+    );
+    assert.equal((await call("admin", "DELETE", `/projects/${id}`, {})).status, 400, "the code is required");
+    const right = await freshCode("admin");
+    const wrong = await call("admin", "DELETE", `/projects/${id}`, { code: right === "000000" ? "111111" : "000000" });
+    assert.deepEqual([wrong.status, wrong.json.code], [401, "invalid_code"]);
+    assert.equal((await call("operator", "GET", "/projects")).json.some((p) => p.id === id), true, "still there");
+    const { rows: failed } = await pool.query(
+      `SELECT detail FROM credential_audit_logs WHERE user_id = $1 AND action = 'vault_failed' ORDER BY id DESC LIMIT 1`,
+      [users.admin.id]
+    );
+    assert.equal(failed[0].detail.stage, "delete_code");
+    await pool.query(`UPDATE credential_vault_accounts SET failed_attempts = 0 WHERE user_id = $1`, [users.admin.id]);
 
-    // A project deleted before the option was removed.
+    const code = await freshCode("admin");
+    assert.equal((await call("admin", "DELETE", `/projects/999999`, { code })).status, 404);
+    assert.equal((await call("admin", "DELETE", `/projects/${id}`, { code })).status, 204);
+    assert.equal((await call("admin", "DELETE", `/projects/${id}`, { code: await freshCode("admin") })).status, 404, "already deleted");
+    const { rows: audit } = await pool.query(
+      `SELECT user_id, detail FROM credential_audit_logs WHERE project_id = $1 AND action = 'project_delete'`,
+      [id]
+    );
+    assert.deepEqual(audit.map((r) => [r.user_id, r.detail]), [[users.admin.id, { name: "Short Lived", credentialCount: 1 }]]);
+
     const markDeleted = (projectId) =>
       pool.query(`UPDATE credential_projects SET deleted_at = $2, deleted_by_user_id = $3 WHERE id = $1`, [
         projectId,
         Date.now(),
         users.operator.id,
       ]);
-    await markDeleted(id);
     assert.equal((await call("operator", "GET", "/projects")).json.some((p) => p.id === id), false);
     for (const [method, path, body] of [
       ["GET", `/projects/${id}`],
@@ -420,7 +445,7 @@ describe("credentials API", () => {
     const deleted = await call("admin", "GET", "/projects/deleted");
     assert.deepEqual(
       deleted.json.map((d) => [d.id, d.name, d.credentialCount, d.deletedBy]),
-      [[id, "Short Lived", 1, "operator"]]
+      [[id, "Short Lived", 1, "admin"]]
     );
 
     // The name is free again, so restoring the original clashes until that one goes.

@@ -135,11 +135,13 @@ export async function putJSON<T>(path: string, body: any): Promise<T> {
   return handle<T>(r);
 }
 
-export async function deleteJSON<T>(path: string): Promise<T> {
+export async function deleteJSON<T>(path: string, body?: unknown): Promise<T> {
   const r = await send(`${API}${path}`, {
     method: "DELETE",
     credentials: "include",
-    headers: { ...csrfHeader() },
+    headers:
+      body === undefined ? { ...csrfHeader() } : { "Content-Type": "application/json", ...csrfHeader() },
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
   return handle<T>(r);
 }

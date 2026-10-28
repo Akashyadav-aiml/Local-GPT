@@ -102,7 +102,15 @@ function describe(item: ActivityItem, names: Map<number, string>): string {
     parts.push("from an old version");
   }
   if (item.action === "vault_failed") {
-    parts.push(d.stage === "code" ? "wrong authenticator code" : "wrong username or password");
+    parts.push(
+      d.stage === "code"
+        ? "wrong authenticator code"
+        : d.stage === "export_code"
+          ? "wrong code for a PDF download"
+          : d.stage === "delete_code"
+            ? "wrong code for deleting a project"
+            : "wrong username or password",
+    );
     const n = num(d.attempts);
     if (n) parts.push(`attempt ${n}`);
   }
