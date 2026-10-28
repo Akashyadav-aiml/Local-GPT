@@ -12,10 +12,9 @@
  * repairing a gap, not for reading about; long explanatory copy just pushes
  * the buttons down the page.
  *
- * DELIBERATELY NOT ADMIN-ONLY. The backend routes (/api/whatsapp/resync and
- * /recover) are auth-only with no role gate, precisely so any employee can
- * repair their own view without waiting for an admin. The sidebar entry
- * matches that: no `adminOnly` flag.
+ * Admin-only, like the backend routes (/api/whatsapp/resync and /recover use
+ * requireRole("admin") + CSRF). The sidebar entry is adminOnly too; anyone
+ * else who opens /sync by URL gets a notice instead of buttons that 403.
  *
  * No new API surface — the calls, the payloads and the error mapping are the
  * same ones the Topbar uses, so the two entry points can never drift in
@@ -23,7 +22,10 @@
  */
 
 import { useState } from "react";
-import { Inbox, RefreshCw } from "lucide-react";
+import { Inbox, RefreshCw, ShieldAlert } from "lucide-react";
+
+import { useAuth } from "@/components/AuthGate";
+import { EmptyState } from "@/components/ui/EmptyState";
 
 import { postJSON } from "@/lib/api";
 import { notify } from "@/lib/notify";
@@ -31,6 +33,7 @@ import { notify } from "@/lib/notify";
 type Busy = "sync" | "recover" | null;
 
 export default function SyncPage() {
+  const { user } = useAuth();
   const [busy, setBusy] = useState<Busy>(null);
   // Last outcome per action, so the page still says what happened after the
   // toast has faded — the toast is the notification, this is the record.
@@ -89,6 +92,18 @@ export default function SyncPage() {
     } finally {
       setTimeout(() => setBusy(null), 2500);
     }
+  }
+
+  if (user?.role !== "admin") {
+    return (
+      <div className="p-4 md:p-6 max-w-2xl">
+        <EmptyState
+          icon={ShieldAlert}
+          title="Admins only"
+          description="Only admins can run Sync & Recovery."
+        />
+      </div>
+    );
   }
 
   return (

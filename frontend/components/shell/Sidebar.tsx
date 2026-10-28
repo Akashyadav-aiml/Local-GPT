@@ -57,10 +57,8 @@ const BOTTOM_NAV: NavItem[] = [
   { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
   { href: "/admin/agent-performance", label: "Agent Performance", icon: BarChart3, adminOnly: true },
   { href: "/issues", label: "Issues", icon: CircleDot },
-  // NOT adminOnly on purpose: /api/whatsapp/{resync,recover} carry no role
-  // gate so any employee can repair their own inbox view without waiting for
-  // an admin. Flagging it here would contradict the backend.
-  { href: "/sync", label: "Sync & Recovery", icon: RefreshCw },
+  // Admin-only, like /api/whatsapp/{resync,recover} (requireRole admin + CSRF).
+  { href: "/sync", label: "Sync & Recovery", icon: RefreshCw, adminOnly: true },
   { href: "/news-bot", label: "Forex News", icon: Newspaper, adminOnly: true },
   { href: "/apps", label: "Download Apps", icon: Download },
 ];
