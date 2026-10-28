@@ -148,8 +148,10 @@ function SignIn({
         <h1 className="mt-2 text-[1.75rem] font-semibold leading-tight tracking-tight text-text-primary">
           {setup ? "Set up authenticator" : "Enter your code"}
         </h1>
-        <p className="mt-2 text-sm text-text-tertiary">
-          {setup ? "Scan with Google Authenticator or Authy" : `From your authenticator app. Stays unlocked for ${ttlLabel}.`}
+        <p className="mt-2 max-w-xs text-sm text-text-tertiary">
+          {setup
+            ? "Scan this code with Google Authenticator, Microsoft Authenticator or Authy."
+            : `From your authenticator app. Stays unlocked for ${ttlLabel}.`}
         </p>
       </div>
 
@@ -173,7 +175,7 @@ function SignIn({
             </>
           ) : (
             // Same footprint as the QR code, so nothing jumps when it arrives.
-            <div className="flex h-[200px] w-[200px] items-center justify-center rounded-xl bg-bg-elevated">
+            <div className="flex h-[228px] w-[228px] items-center justify-center rounded-2xl border border-border-subtle bg-bg-elevated">
               <Loader2 size={22} className="animate-spin text-text-tertiary" aria-label="Loading QR code" />
             </div>
           )}
@@ -185,18 +187,22 @@ function SignIn({
             void submitCode(code);
           }}
           noValidate
-          className="mt-6 space-y-5"
+          className="mt-7 space-y-6"
         >
           {step.kind === "enroll" && (
             <div className="flex flex-col items-center gap-3">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={step.qr}
-                alt={`QR code for ${step.issuer} (${step.account})`}
-                width={200}
-                height={200}
-                className="rounded-xl bg-white p-2"
-              />
+              {/* A framed white tile: the QR keeps its quiet zone and a clear
+                  edge on the dark card and on the white light-mode card. */}
+              <div className="rounded-2xl border border-border-subtle bg-bg-elevated p-3">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={step.qr}
+                  alt={`QR code for ${step.issuer} (${step.account})`}
+                  width={200}
+                  height={200}
+                  className="block rounded-lg bg-white p-2"
+                />
+              </div>
               {showKey ? (
                 // For a phone that can't scan its own screen.
                 <div className="w-full rounded-lg border border-border-subtle bg-bg-base px-3 py-2">
@@ -232,6 +238,11 @@ function SignIn({
           )}
 
           <div>
+            {setup && (
+              <p className="mb-3 text-center text-sm font-medium text-text-secondary">
+                Then enter the 6-digit code it shows
+              </p>
+            )}
             <CodeInput
               ref={codeRef}
               id="vault-code"
@@ -245,7 +256,12 @@ function SignIn({
               invalid={!!error}
               describedBy={error ? errorId : undefined}
             />
-            <p id={errorId} role="alert" aria-live="polite" className="mt-2 min-h-[1.25rem] text-center text-[13px] text-status-offline">
+            <p
+              id={errorId}
+              role="alert"
+              aria-live="polite"
+              className="mt-2 text-center text-[13px] text-status-offline empty:hidden"
+            >
               {error}
             </p>
           </div>
@@ -254,10 +270,10 @@ function SignIn({
             type="submit"
             disabled={!ready}
             className={clsx(
-              "inline-flex w-full h-11 items-center justify-center gap-2 rounded-lg text-sm font-semibold transition-colors",
+              "inline-flex w-full h-12 items-center justify-center gap-2 rounded-xl text-[15px] font-semibold transition-colors",
               ready || busy
                 ? "bg-text-accent text-bg-base hover:opacity-90"
-                : "bg-bg-elevated text-text-tertiary cursor-not-allowed",
+                : "cursor-not-allowed bg-[color-mix(in_srgb,var(--text-accent)_14%,transparent)] text-text-accent",
             )}
           >
             {busy && <Loader2 size={15} className="animate-spin" aria-hidden />}
