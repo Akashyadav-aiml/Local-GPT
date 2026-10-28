@@ -14,11 +14,7 @@ import {
 import { getJSON, postJSON } from "@/lib/api";
 import type { Chat } from "@/lib/types";
 import { toast } from "sonner";
-import FilterBar, {
-  DEFAULT_INBOX_FILTER,
-  isDefaultFilter,
-  type InboxFilter,
-} from "./inbox/FilterBar";
+import FilterBar, { DEFAULT_INBOX_FILTER, type InboxFilter } from "./inbox/FilterBar";
 import BulkActionBar from "./inbox/BulkActionBar";
 import QRLogin from "./QRLogin";
 import { BrandedLoader } from "./ui/AppBootScreen";
@@ -88,7 +84,7 @@ export default function WhatsAppWidget() {
     return () => clearInterval(t);
   }, [refreshChatPrefs]);
   const [showArchived, setShowArchived] = useState(false);
-  // Phase 2A — server-side ownership/status/tag filters.
+  // Tag filter chips above the chat list.
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>(DEFAULT_INBOX_FILTER);
   // Multi-select mode for bulk operations.
   const [selectMode, setSelectMode] = useState(false);
@@ -324,14 +320,6 @@ export default function WhatsAppWidget() {
       out = out.filter((c) => !!chatPrefs.get(c.id)?.archivedAt);
     }
     if (q) out = out.filter((c) => (c.name || c.id).toLowerCase().includes(q));
-    if (inboxFilter.own === "mine" && user) {
-      out = out.filter((c) => c.claimedByUserId === user.id);
-    } else if (inboxFilter.own === "unassigned") {
-      out = out.filter((c) => !c.claimedByUserId);
-    }
-    if (inboxFilter.status !== "all") {
-      out = out.filter((c) => (c.status || "open") === inboxFilter.status);
-    }
     if (inboxFilter.tagIds.length > 0) {
       out = out.filter((c) =>
         (c.tags || []).some((t) => inboxFilter.tagIds.includes(t.id))
@@ -348,7 +336,7 @@ export default function WhatsAppWidget() {
       return 0;
     });
     return out;
-  }, [chats, filter, inboxFilter, user, chatPrefs, showArchived]);
+  }, [chats, filter, inboxFilter, chatPrefs, showArchived]);
 
   // Cross-chat message search — only fires when the local chat-name filter
   // is at least 2 chars. Debounced 300ms. Calls /api/wa/company/search
