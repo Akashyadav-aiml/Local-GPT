@@ -116,8 +116,8 @@ export function Sidebar({
       <Link
         href="/whatsapp"
         onClick={onMobileClose}
-        title={collapsed ? "4XBO Chat" : undefined}
-        aria-label="4XBO Chat"
+        title={collapsed ? "Chat" : undefined}
+        aria-label="Chat"
         className={clsx(
           "group w-full flex items-center gap-3 px-3 py-2 rounded-lg transition-colors text-sm font-medium",
           waActive
@@ -141,7 +141,7 @@ export function Sidebar({
             </span>
           )}
         </span>
-        {!collapsed && <span className="truncate">4XBO Chat</span>}
+        {!collapsed && <span className="truncate">Chat</span>}
         {!collapsed && unreadTotal > 0 && (
           <span className="ml-auto min-w-[20px] h-5 px-1.5 rounded-full bg-status-online text-bg-base text-[11px] font-bold inline-flex items-center justify-center shrink-0">
             {unreadLabel}
