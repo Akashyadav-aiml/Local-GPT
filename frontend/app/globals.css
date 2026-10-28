@@ -158,6 +158,11 @@ html[data-theme="light"] {
   --wa-primary-fg:   #FFFFFF;
 }
 
+/* BrandLogo: square icon in light mode, transparent mark in dark mode. */
+.brand-logo-light { display: none; }
+html[data-theme="light"] .brand-logo-light { display: block; }
+html[data-theme="light"] .brand-logo-dark { display: none; }
+
 /* Smooth theme transition. */
 html, body, .theme-transition * {
   transition: background-color 200ms ease, color 200ms ease, border-color 200ms ease;

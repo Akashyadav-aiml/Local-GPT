@@ -7,6 +7,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { useNotifications } from "@/lib/hooks/useNotifications";
 import type { Role } from "@/lib/auth";
 import { canAccessCredentials } from "@/lib/credentials";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import {
   Users,
   MessageSquare,
@@ -202,23 +203,13 @@ export function Sidebar({
         <div className="h-14 flex items-center justify-between px-3 border-b border-border-subtle">
           {!collapsed ? (
             <div className="flex items-center gap-2 px-2">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src="/icons/icon.jpg"
-                alt="4XBO Support"
-                className="w-7 h-7 rounded-md object-cover"
-              />
+              <BrandLogo className="w-7 h-7" />
               <div className="font-semibold text-text-primary text-sm tracking-tight">
                 4XBO Support
               </div>
             </div>
           ) : (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src="/icons/icon.jpg"
-              alt="4XBO Support"
-              className="w-7 h-7 rounded-md object-cover mx-auto"
-            />
+            <BrandLogo className="w-7 h-7 mx-auto" />
           )}
           <button
             type="button"
@@ -254,12 +245,7 @@ export function Sidebar({
               className="app-safe-top md:hidden fixed inset-y-0 left-0 z-50 w-[260px] bg-bg-surface border-r border-border-subtle flex flex-col"
             >
               <div className="h-14 flex items-center gap-2 px-4 border-b border-border-subtle">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src="/icons/icon.jpg"
-                  alt="4XBO Support"
-                  className="w-7 h-7 rounded-md object-cover"
-                />
+                <BrandLogo className="w-7 h-7" />
                 <div className="font-semibold text-text-primary text-sm tracking-tight">
                   4XBO Support
                 </div>

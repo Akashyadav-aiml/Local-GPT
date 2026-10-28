@@ -14,6 +14,7 @@
  */
 
 import { useEffect, useState } from "react";
+import { BrandLogo } from "./BrandLogo";
 
 const PHRASES = ["Loading 4XBO…", "Connecting services…", "Preparing workspace…"];
 
@@ -36,11 +37,10 @@ function Brand({ size = 64 }: { size?: number }) {
         style={{ animationDuration: "0.9s" }}
         aria-hidden
       />
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img
-        src="/icons/icon.jpg"
+      <BrandLogo
         alt="4XBO"
-        className="absolute inset-1 rounded-xl object-cover"
+        className="absolute inset-1"
+        lightClassName="rounded-xl"
         style={{ width: size - 8, height: size - 8 }}
       />
     </div>

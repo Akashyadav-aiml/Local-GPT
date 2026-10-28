@@ -6,6 +6,7 @@ import { AlertCircle, Clock, Eye, EyeOff, Loader2, Shield, UserRound } from "luc
 import clsx from "clsx";
 import { login, LoginMode } from "@/lib/auth";
 import { useAuth } from "@/components/AuthGate";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 
 const REASON_MESSAGES: Record<string, string> = {
   session_expired: "Your session expired. Sign in again to continue.",
@@ -63,8 +64,7 @@ export default function LoginPage() {
     <div className="min-h-dvh flex flex-col bg-bg-base border-t-[3px] border-text-accent">
       <header className="app-safe-top flex min-h-16 shrink-0 items-center justify-between border-b border-border-subtle px-6 sm:px-10">
         <div className="flex items-center gap-2.5">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/icons/icon.jpg" alt="" className="h-8 w-8 rounded-md object-cover" />
+          <BrandLogo className="h-8 w-8" alt="" />
           <span className="text-[15px] font-semibold tracking-tight text-text-primary">4XBO Support</span>
         </div>
         <span className="text-xs font-medium text-text-tertiary">Internal operations portal</span>
