@@ -89,9 +89,9 @@ export function Modal({
 }
 
 export const primaryButton =
-  "inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-lg text-sm font-semibold bg-text-accent text-bg-base hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed";
+  "inline-flex items-center justify-center gap-2 h-10 px-4 rounded-lg text-sm font-semibold bg-text-accent text-bg-base hover:opacity-90 transition-opacity duration-200 disabled:opacity-50 disabled:cursor-not-allowed";
 export const secondaryButton =
-  "inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg text-sm font-medium border border-border-subtle bg-bg-surface text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition-colors disabled:opacity-50";
+  "inline-flex items-center justify-center gap-2 h-10 px-3.5 rounded-lg text-sm font-semibold border border-border-subtle bg-bg-surface text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition-colors duration-200 disabled:opacity-50";
 export const ghostButton =
   "inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg text-sm font-medium text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition-colors disabled:opacity-50";
 export const textInput =

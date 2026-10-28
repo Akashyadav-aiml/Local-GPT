@@ -3,11 +3,13 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import clsx from "clsx";
 import { EllipsisVertical, KeyRound, Pencil, Power } from "lucide-react";
-import { credentialCountLabel, type CredentialProject } from "@/lib/credentials";
+import type { CredentialProject } from "@/lib/credentials";
+import { cardHover } from "./CredentialProjectCard";
 import { ProjectTags } from "./ProjectTags";
+import { ProjectMonogram, StatusPill } from "./ui";
 
 const menuItemBase =
-  "w-full flex items-center gap-2.5 px-3 py-2 text-sm text-left hover:bg-bg-elevated focus-visible:bg-bg-elevated";
+  "w-full flex items-center gap-2.5 px-3 py-2.5 text-sm font-medium text-left rounded-lg hover:bg-bg-base focus-visible:bg-bg-base";
 const menuItem = `${menuItemBase} text-text-secondary hover:text-text-primary`;
 
 /**
@@ -43,30 +45,20 @@ export function ProjectCard({
     };
   }, [menuOpen]);
 
-  const rows: [string, React.ReactNode][] = [
-    [
-      "Status",
-      <span key="s" className={inactive ? "text-text-tertiary" : "text-status-online"}>
-        {inactive ? "Inactive" : "Active"}
-      </span>,
-    ],
-  ];
-
   return (
     <article
       className={clsx(
-        "group relative flex flex-col rounded-xl border border-border-subtle bg-bg-surface p-5 transition-colors",
-        "border-l-[3px] hover:bg-bg-elevated",
-        inactive
-          ? "border-l-[var(--border-subtle)] opacity-70 hover:opacity-100"
-          : "border-l-[var(--text-accent)]",
+        "group relative flex min-h-[200px] flex-col rounded-2xl border border-border-subtle bg-bg-surface p-5 transition-colors duration-200",
+        cardHover,
+        inactive && "opacity-60 hover:opacity-100 focus-within:opacity-100",
       )}
     >
-      <div className="flex items-start justify-between gap-3">
-        <h3 className="min-w-0 text-lg font-semibold text-text-primary tracking-tight break-words">
+      <div className="flex items-start gap-4">
+        <ProjectMonogram name={project.name} />
+        <h3 className="min-w-0 flex-1 pt-2 text-lg font-semibold leading-tight tracking-tight text-text-primary break-words">
           <Link
             href={`/credentials/${project.id}`}
-            className="outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:shadow-[var(--focus-ring)]"
+            className="outline-none after:absolute after:inset-0 after:rounded-2xl focus-visible:after:shadow-[var(--focus-ring)]"
           >
             {project.name}
           </Link>
@@ -78,14 +70,14 @@ export function ProjectCard({
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             aria-label={`Actions for ${project.name}`}
-            className="p-1.5 rounded-md text-text-tertiary hover:bg-bg-base hover:text-text-primary transition-colors"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-text-tertiary transition-colors hover:bg-bg-base hover:text-text-primary"
           >
             <EllipsisVertical size={18} />
           </button>
           {menuOpen && (
             <div
               role="menu"
-              className="absolute right-0 mt-1 w-48 py-1 rounded-lg border border-border-subtle bg-bg-surface shadow-xl"
+              className="absolute right-0 mt-1 w-52 rounded-xl border border-border-subtle bg-bg-elevated p-1.5"
             >
               <Link role="menuitem" href={`/credentials/${project.id}`} className={menuItem}>
                 <KeyRound size={15} aria-hidden /> View credentials
@@ -117,36 +109,42 @@ export function ProjectCard({
         </div>
       </div>
 
-      <ProjectTags tags={project.tags} className="mt-3" />
+      {project.tags.length > 0 ? (
+        <ProjectTags tags={project.tags} className="mt-4" />
+      ) : (
+        <p className="mt-4 text-sm text-text-disabled">No modules</p>
+      )}
 
-      <dl className="mt-4 space-y-1.5 text-sm">
-        {rows.map(([k, v]) => (
-          <div key={k} className="flex items-baseline justify-between gap-3">
-            <dt className="text-text-tertiary">{k}:</dt>
-            <dd className="font-medium text-text-primary text-right">{v}</dd>
-          </div>
-        ))}
-      </dl>
-
-      <p className="mt-4 pt-3 border-t border-border-subtle text-[13px] text-text-tertiary">
-        {credentialCountLabel(project.credentialCount)}
-      </p>
+      <div aria-hidden className="min-h-5 flex-1" />
+      <div className="flex items-end justify-between gap-3 border-t border-border-subtle pt-4">
+        <p className="flex items-baseline gap-2">
+          <span className="text-[2rem] font-semibold leading-none tabular-nums tracking-tight text-text-primary">
+            {project.credentialCount}
+          </span>
+          <span className="text-sm font-medium text-text-tertiary">
+            {project.credentialCount === 1 ? "credential" : "credentials"}
+          </span>
+        </p>
+        <StatusPill inactive={inactive} />
+      </div>
     </article>
   );
 }
 
 export function ProjectCardSkeleton() {
   return (
-    <div className="rounded-xl border border-border-subtle border-l-[3px] bg-bg-surface p-5 animate-pulse" aria-hidden>
-      <div className="h-5 w-40 rounded bg-bg-elevated" />
-      <div className="mt-3 flex gap-1.5">
+    <div className="flex min-h-[200px] flex-col rounded-2xl border border-border-subtle bg-bg-surface p-5 animate-pulse" aria-hidden>
+      <div className="flex items-start gap-4">
+        <div className="h-11 w-11 rounded-xl bg-bg-elevated" />
+        <div className="mt-2 h-5 w-40 rounded bg-bg-elevated" />
+      </div>
+      <div className="mt-4 flex gap-1.5">
         <div className="h-5 w-16 rounded bg-bg-elevated" />
         <div className="h-5 w-24 rounded bg-bg-elevated" />
       </div>
-      <div className="mt-4 space-y-2">
-        <div className="h-4 rounded bg-bg-elevated" />
-        <div className="h-4 rounded bg-bg-elevated" />
-        <div className="h-4 rounded bg-bg-elevated" />
+      <div className="mt-auto flex items-end justify-between border-t border-border-subtle pt-4">
+        <div className="h-8 w-24 rounded bg-bg-elevated" />
+        <div className="h-6 w-16 rounded-full bg-bg-elevated" />
       </div>
     </div>
   );

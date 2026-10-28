@@ -9,7 +9,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, FileLock2, FolderKey, Plus, RefreshCw, Search } from "lucide-react";
+import { AlertTriangle, FileLock2, FolderKey, Plus, RefreshCw, SearchX } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
 import {
   CredentialProjectCard,
@@ -19,6 +19,7 @@ import { ExportDialog } from "@/components/credentials/ExportDialog";
 import { primaryButton, secondaryButton } from "@/components/credentials/Modal";
 import { ProjectFormModal } from "@/components/credentials/ProjectFormModal";
 import { useVault } from "@/components/credentials/VaultProvider";
+import { PageHeader, Panel, SearchField, SectionTitle } from "@/components/credentials/ui";
 import { notify } from "@/lib/notify";
 import {
   apiErrorStatus,
@@ -85,87 +86,89 @@ export default function CredentialsPage() {
     router.push(`/credentials/${created.id}`);
   }
 
-  const total = state.kind === "ready" ? state.projects.length : 0;
+  const ready = state.kind === "ready" ? state.projects : null;
+  const total = ready?.length ?? 0;
+  const stats = ready
+    ? [
+        { label: "Active", value: ready.filter((p) => p.status !== "inactive").length, accent: true },
+        { label: "Credentials", value: ready.reduce((n, p) => n + p.credentialCount, 0) },
+        { label: "Inactive", value: ready.filter((p) => p.status === "inactive").length },
+      ]
+    : undefined;
 
   return (
-    <div className="max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-8">
-      <div className="flex items-end justify-between mb-6 gap-3 flex-wrap">
-        <div>
-          <h1 className="text-2xl font-semibold text-text-primary tracking-tight">Credentials</h1>
-          <p className="text-sm text-text-tertiary mt-1">Select a project to manage its credentials</p>
-        </div>
-        <div className="flex items-center gap-2 w-full sm:w-auto">
-          {allowed && total > 0 && (
-            <div className="flex items-center bg-bg-surface border border-border-subtle rounded-lg px-3 flex-1 sm:w-72">
-              <Search size={14} className="text-text-tertiary shrink-0" aria-hidden />
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search projects"
-                aria-label="Search projects"
-                className="bg-transparent flex-1 px-2 py-2 text-sm text-text-primary outline-none focus-visible:shadow-none placeholder:text-text-disabled"
-              />
-            </div>
-          )}
-          {canExport && total > 0 && (
-            <button type="button" onClick={() => setExporting(true)} className={`${secondaryButton} h-10 shrink-0`}>
-              <FileLock2 size={15} aria-hidden /> Download PDF
-            </button>
-          )}
-          {state.kind === "ready" && (
-            <button type="button" onClick={() => setCreating(true)} className={`${primaryButton} h-10 shrink-0`}>
-              <Plus size={15} aria-hidden /> New Project
-            </button>
-          )}
-        </div>
-      </div>
+    <div className="max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-10">
+      <PageHeader
+        eyebrow="Client vault"
+        title="Credentials"
+        subtitle="Pick a client to open its logins. Values stay encrypted until you expand one."
+        stats={total > 0 ? stats : undefined}
+        actions={
+          <>
+            {allowed && total > 0 && (
+              <SearchField value={query} onChange={setQuery} placeholder="Search projects" />
+            )}
+            {canExport && total > 0 && (
+              <button type="button" onClick={() => setExporting(true)} className={`${secondaryButton} shrink-0`}>
+                <FileLock2 size={15} aria-hidden /> Download PDF
+              </button>
+            )}
+            {state.kind === "ready" && (
+              <button type="button" onClick={() => setCreating(true)} className={`${primaryButton} shrink-0`}>
+                <Plus size={16} aria-hidden /> New Project
+              </button>
+            )}
+          </>
+        }
+      />
 
       {!allowed || (state.kind === "error" && state.forbidden) ? (
-        <Notice
+        <Panel
+          icon={<FolderKey size={22} />}
           title="No access"
           body="Your role can't view credentials. Ask an admin if you need access."
         />
       ) : state.kind === "loading" ? (
-        <Section title="Active Projects">
-          {Array.from({ length: 9 }, (_, i) => (
+        <Section title="Active">
+          {Array.from({ length: 6 }, (_, i) => (
             <CredentialProjectCardSkeleton key={i} />
           ))}
         </Section>
       ) : state.kind === "error" ? (
-        <div className="rounded-xl border border-border-subtle bg-bg-surface p-6 flex flex-col items-center text-center gap-3">
-          <AlertTriangle size={22} className="text-text-accent" aria-hidden />
-          <div>
-            <p className="text-sm font-semibold text-text-primary">Couldn’t load projects</p>
-            <p className="mt-1 text-[13px] text-text-tertiary break-words">{state.message}</p>
-          </div>
-          <button type="button" onClick={() => void load()} className={secondaryButton}>
-            <RefreshCw size={14} aria-hidden /> Retry
-          </button>
-        </div>
+        <Panel
+          icon={<AlertTriangle size={22} className="text-text-accent" />}
+          title="Couldn’t load projects"
+          body={state.message}
+          action={
+            <button type="button" onClick={() => void load()} className={secondaryButton}>
+              <RefreshCw size={14} aria-hidden /> Retry
+            </button>
+          }
+        />
       ) : total === 0 ? (
-        <Notice
+        <Panel
+          icon={<FolderKey size={22} />}
           title="No projects yet"
           body="Create a project for the client, then add its credentials."
           action={
             <button type="button" onClick={() => setCreating(true)} className={secondaryButton}>
-              <Plus size={14} aria-hidden /> New Project
+              <Plus size={15} aria-hidden /> New Project
             </button>
           }
         />
       ) : active.length === 0 && inactive.length === 0 ? (
-        <Notice title="No matching projects" body={`Nothing matches “${query.trim()}”.`} />
+        <Panel icon={<SearchX size={22} />} title="No matching projects" body={`Nothing matches “${query.trim()}”.`} />
       ) : (
-        <div className="space-y-8">
+        <div className="space-y-10">
           {active.length > 0 && (
-            <Section title="Active Projects" count={active.length}>
+            <Section title="Active" count={active.length}>
               {active.map((p) => (
                 <CredentialProjectCard key={p.id} project={p} />
               ))}
             </Section>
           )}
           {inactive.length > 0 && (
-            <Section title="Inactive Projects" count={inactive.length}>
+            <Section title="Inactive" count={inactive.length}>
               {inactive.map((p) => (
                 <CredentialProjectCard key={p.id} project={p} />
               ))}
@@ -185,35 +188,11 @@ export default function CredentialsPage() {
   );
 }
 
-function Section({
-  title,
-  count,
-  children,
-}: {
-  title: string;
-  count?: number;
-  children: React.ReactNode;
-}) {
+function Section({ title, count, children }: { title: string; count?: number; children: React.ReactNode }) {
   return (
     <section>
-      <h2 className="mb-4 flex items-baseline gap-2 text-lg font-semibold text-text-primary tracking-tight">
-        {title}
-        {count !== undefined && (
-          <span className="text-sm font-normal text-text-tertiary">({count})</span>
-        )}
-      </h2>
+      <SectionTitle title={title} count={count} />
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">{children}</div>
     </section>
-  );
-}
-
-function Notice({ title, body, action }: { title: string; body: string; action?: React.ReactNode }) {
-  return (
-    <div className="rounded-xl border border-border-subtle bg-bg-surface p-8 flex flex-col items-center text-center gap-2">
-      <FolderKey size={24} className="text-text-tertiary" aria-hidden />
-      <p className="text-sm font-semibold text-text-primary">{title}</p>
-      <p className="text-[13px] text-text-tertiary">{body}</p>
-      {action && <div className="mt-2">{action}</div>}
-    </div>
   );
 }

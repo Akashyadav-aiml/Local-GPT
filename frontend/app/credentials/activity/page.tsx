@@ -31,6 +31,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useVault } from "@/components/credentials/VaultProvider";
+import { PageHeader, Panel } from "@/components/credentials/ui";
 import { secondaryButton, textInput } from "@/components/credentials/Modal";
 import {
   ACTIVITY_ACTIONS,
@@ -194,19 +195,19 @@ export default function ActivityPage() {
   if (!isAdmin) {
     return (
       <Page>
-        <Notice title="Admins only" body="Only admins can see Credentials activity." />
+        <Panel icon={<KeyRound size={22} />} title="Admins only" body="Only admins can see Credentials activity." />
       </Page>
     );
   }
 
   return (
     <Page>
-      <div className="flex items-end justify-between gap-3 flex-wrap mb-6">
-        <div>
-          <h1 className="text-2xl font-semibold text-text-primary tracking-tight">Activity</h1>
-          <p className="text-sm text-text-tertiary mt-1">Who viewed, copied or changed credentials, and every vault sign-in</p>
-        </div>
-        <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
+      <PageHeader
+        eyebrow="Audit trail"
+        title="Activity"
+        subtitle="Who viewed, copied or changed credentials, and every vault sign-in."
+        actions={
+          <>
           <select
             aria-label="Filter by action"
             value={action}
@@ -236,31 +237,39 @@ export default function ActivityPage() {
               </option>
             ))}
           </select>
-          <button type="button" onClick={() => void load()} className={clsx(secondaryButton, "h-10")} aria-label="Refresh">
+          <button type="button" onClick={() => void load()} className={clsx(secondaryButton, "w-10 !px-0")} aria-label="Refresh" title="Refresh">
             <RefreshCw size={15} aria-hidden />
           </button>
-        </div>
-      </div>
+          </>
+        }
+      />
 
       {error ? (
-        <div className="rounded-xl border border-border-subtle bg-bg-surface p-6 flex flex-col items-center text-center gap-3">
-          <AlertTriangle size={22} className="text-text-accent" aria-hidden />
-          <p className="text-sm text-text-tertiary break-words">{error}</p>
-          <button type="button" onClick={() => void load()} className={secondaryButton}>
-            <RefreshCw size={14} aria-hidden /> Retry
-          </button>
-        </div>
+        <Panel
+          icon={<AlertTriangle size={22} className="text-text-accent" />}
+          title="Couldn’t load activity"
+          body={error}
+          action={
+            <button type="button" onClick={() => void load()} className={secondaryButton}>
+              <RefreshCw size={14} aria-hidden /> Retry
+            </button>
+          }
+        />
       ) : !items ? (
         <ul className="space-y-2" aria-label="Loading">
           {Array.from({ length: 8 }, (_, i) => (
-            <li key={i} className="h-14 rounded-xl border border-border-subtle bg-bg-surface animate-pulse" />
+            <li key={i} className="h-14 rounded-2xl border border-border-subtle bg-bg-surface animate-pulse" />
           ))}
         </ul>
       ) : items.length === 0 ? (
-        <Notice title="Nothing yet" body={action || userId ? "No events match these filters." : "Events appear here as people use Credentials."} />
+        <Panel
+          icon={<KeyRound size={22} />}
+          title="Nothing yet"
+          body={action || userId ? "No events match these filters." : "Events appear here as people use Credentials."}
+        />
       ) : (
-        <div className="rounded-xl border border-border-subtle bg-bg-surface overflow-hidden">
-          <div className="hidden md:grid grid-cols-[150px_150px_190px_1fr_120px] gap-4 px-5 py-2.5 border-b border-border-subtle text-[12px] font-medium uppercase tracking-eyebrow text-text-tertiary">
+        <div className="rounded-2xl border border-border-subtle bg-bg-surface overflow-hidden">
+          <div className="hidden md:grid grid-cols-[150px_160px_190px_1fr_120px] gap-4 px-5 py-3 border-b border-border-subtle bg-bg-elevated text-[11px] font-semibold uppercase tracking-[0.16em] text-text-secondary">
             <span>When</span>
             <span>User</span>
             <span>Action</span>
@@ -275,12 +284,20 @@ export default function ActivityPage() {
               return (
                 <li
                   key={item.id}
-                  className="grid grid-cols-1 md:grid-cols-[150px_150px_190px_1fr_120px] gap-x-4 gap-y-1 px-5 py-3 text-sm"
+                  className="grid grid-cols-1 md:grid-cols-[150px_160px_190px_1fr_120px] md:items-center gap-x-4 gap-y-1.5 px-5 py-3.5 text-sm transition-colors hover:bg-bg-elevated"
                 >
                   <span className="text-text-tertiary" title={new Date(item.at).toLocaleString()}>
                     {relTime(item.at)}
                   </span>
-                  <span className="font-medium text-text-primary truncate">{item.user?.username ?? "—"}</span>
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      aria-hidden
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border-subtle bg-bg-elevated text-[11px] font-semibold uppercase text-text-secondary"
+                    >
+                      {(item.user?.username ?? "?").slice(0, 2)}
+                    </span>
+                    <span className="truncate font-semibold text-text-primary">{item.user?.username ?? "—"}</span>
+                  </span>
                   <span>
                     <span className={clsx("inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[13px] font-medium", toneClass[meta.tone])}>
                       <Icon size={14} aria-hidden /> {meta.label}
@@ -318,15 +335,5 @@ export default function ActivityPage() {
 }
 
 function Page({ children }: { children: React.ReactNode }) {
-  return <div className="max-w-6xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-8">{children}</div>;
-}
-
-function Notice({ title, body }: { title: string; body: string }) {
-  return (
-    <div className="rounded-xl border border-border-subtle bg-bg-surface p-8 flex flex-col items-center text-center gap-2">
-      <KeyRound size={24} className="text-text-tertiary" aria-hidden />
-      <p className="text-sm font-semibold text-text-primary">{title}</p>
-      <p className="text-[13px] text-text-tertiary">{body}</p>
-    </div>
-  );
+  return <div className="max-w-6xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-10">{children}</div>;
 }

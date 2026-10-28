@@ -29,7 +29,6 @@ const SECTIONS = [
 ] as const;
 
 const ACCESS = "/credentials/access";
-const activeTint = "bg-[color-mix(in_srgb,var(--text-accent)_10%,transparent)] text-text-accent";
 
 export default function CredentialsLayout({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
@@ -63,11 +62,20 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
     <div className="lg:flex min-h-full">
       <nav
         aria-label="Credentials sections"
-        className="hidden lg:flex lg:flex-col w-56 shrink-0 border-r border-border-subtle bg-bg-surface px-3 py-6 sticky top-0 self-start h-[calc(100dvh-3.5rem)]"
+        className="hidden lg:flex lg:flex-col w-60 shrink-0 border-r border-border-subtle bg-bg-surface px-3 py-6 sticky top-0 self-start h-[calc(100dvh-3.5rem)]"
       >
-        <p className="px-3 mb-3 text-[11px] font-semibold uppercase tracking-eyebrow text-text-tertiary">
-          Credentials
-        </p>
+        <div className="mb-5 flex items-center gap-3 px-3">
+          <span
+            aria-hidden
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-text-accent text-bg-base"
+          >
+            <Lock size={17} strokeWidth={2.2} />
+          </span>
+          <div className="min-w-0">
+            <p className="text-sm font-semibold tracking-tight text-text-primary">Vault</p>
+            <p className="text-xs text-text-tertiary">{unlocked ? "Unlocked" : "Locked"}</p>
+          </div>
+        </div>
         <ul className="space-y-1">
           {sections.map(({ href, label, icon: Icon }) => {
             const active = current === href;
@@ -77,11 +85,21 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
                   href={href}
                   aria-current={active ? "page" : undefined}
                   className={clsx(
-                    "flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors",
-                    active ? activeTint : "text-text-secondary hover:bg-bg-elevated hover:text-text-primary",
+                    "relative flex items-center gap-3 h-11 px-3 rounded-lg text-[15px] font-semibold transition-colors duration-200",
+                    active
+                      ? "bg-bg-elevated text-text-primary"
+                      : "text-text-tertiary hover:bg-bg-elevated hover:text-text-primary",
                   )}
                 >
-                  <Icon size={18} strokeWidth={active ? 2.2 : 1.8} className="shrink-0" aria-hidden />
+                  {active && (
+                    <span aria-hidden className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-text-accent" />
+                  )}
+                  <Icon
+                    size={18}
+                    strokeWidth={active ? 2.2 : 1.8}
+                    className={clsx("shrink-0", active && "text-text-accent")}
+                    aria-hidden
+                  />
                   {label}
                 </Link>
               </li>
@@ -102,11 +120,11 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
                     href={href}
                     aria-current={active ? "page" : undefined}
                     className={clsx(
-                      "flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-3 sm:px-4 h-9 rounded-lg text-sm font-medium whitespace-nowrap transition-colors",
-                      active ? activeTint : "text-text-secondary hover:text-text-primary",
+                      "flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-3 sm:px-4 h-10 rounded-lg text-sm font-semibold whitespace-nowrap transition-colors duration-200",
+                      active ? "bg-bg-elevated text-text-primary" : "text-text-tertiary hover:text-text-primary",
                     )}
                   >
-                    <Icon size={16} aria-hidden />
+                    <Icon size={16} className={clsx(active && "text-text-accent")} aria-hidden />
                     {label}
                   </Link>
                 );

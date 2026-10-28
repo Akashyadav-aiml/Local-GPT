@@ -8,17 +8,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import {
-  AlertTriangle,
-  ArrowLeft,
-  ChevronRight,
-  FileLock2,
-  KeyRound,
-  Pencil,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-} from "lucide-react";
+import { AlertTriangle, ArrowLeft, FileLock2, KeyRound, Pencil, Plus, RefreshCw, SearchX } from "lucide-react";
 import clsx from "clsx";
 import { useAuth } from "@/components/AuthGate";
 import { useConfirm } from "@/components/ConfirmDialog";
@@ -29,6 +19,15 @@ import { ProjectTags } from "@/components/credentials/ProjectTags";
 import { ExportDialog } from "@/components/credentials/ExportDialog";
 import { primaryButton, secondaryButton } from "@/components/credentials/Modal";
 import { useVault } from "@/components/credentials/VaultProvider";
+import {
+  DeletedRow,
+  DisclosureTitle,
+  PageHeader,
+  Panel,
+  ProjectMonogram,
+  SectionTitle,
+  StatusPill,
+} from "@/components/credentials/ui";
 import { notify } from "@/lib/notify";
 import {
   apiErrorStatus,
@@ -176,7 +175,7 @@ export default function CredentialProjectPage() {
   if (!allowed || (state.kind === "error" && state.status === 403)) {
     return (
       <Shell>
-        <Notice icon={<KeyRound size={24} />} title="No access" body="Your role can't view credentials. Ask an admin if you need access." />
+        <Panel icon={<KeyRound size={22} />} title="No access" body="Your role can't view credentials. Ask an admin if you need access." />
       </Shell>
     );
   }
@@ -185,136 +184,136 @@ export default function CredentialProjectPage() {
     const missing = state.status === 404;
     return (
       <Shell>
-        <BackLink />
-        <div className="rounded-xl border border-border-subtle bg-bg-surface p-6 flex flex-col items-center text-center gap-3">
-          <AlertTriangle size={22} className="text-text-accent" aria-hidden />
-          <div>
-            <p className="text-sm font-semibold text-text-primary">
-              {missing ? "Project not found" : "Couldn’t load credentials"}
-            </p>
-            {!missing && <p className="mt-1 text-[13px] text-text-tertiary break-words">{state.message}</p>}
-          </div>
-          {missing ? (
-            <button type="button" onClick={() => router.push("/credentials")} className={secondaryButton}>
-              All projects
-            </button>
-          ) : (
-            <button type="button" onClick={() => void load()} className={secondaryButton}>
-              <RefreshCw size={14} aria-hidden /> Retry
-            </button>
-          )}
+        <div className="mb-6">
+          <BackLink />
         </div>
+        <Panel
+          icon={missing ? <SearchX size={22} /> : <AlertTriangle size={22} className="text-text-accent" />}
+          title={missing ? "Project not found" : "Couldn’t load credentials"}
+          body={missing ? undefined : state.message}
+          action={
+            missing ? (
+              <button type="button" onClick={() => router.push("/credentials")} className={secondaryButton}>
+                All projects
+              </button>
+            ) : (
+              <button type="button" onClick={() => void load()} className={secondaryButton}>
+                <RefreshCw size={14} aria-hidden /> Retry
+              </button>
+            )
+          }
+        />
       </Shell>
     );
   }
 
   const ready = state.kind === "ready" ? state : null;
   const inactive = ready?.project.status === "inactive";
+  const lastChange = ready?.credentials.reduce((t, c) => Math.max(t, c.updatedAt), 0) ?? 0;
 
   return (
     <Shell>
-      <div className="flex items-start justify-between gap-3 flex-wrap mb-6">
-        <div className="flex items-start gap-3 min-w-0">
-          <BackLink />
-          <div className="min-w-0">
-            {ready ? (
-              <h1 className="text-2xl font-semibold text-text-primary tracking-tight break-words flex items-center gap-2 flex-wrap">
-                {ready.project.name}
-                {inactive && (
-                  <span className="text-[11px] font-medium uppercase tracking-eyebrow text-text-tertiary border border-border-subtle rounded px-1.5 py-0.5">
-                    Inactive
-                  </span>
-                )}
-              </h1>
-            ) : (
-              <div className="h-7 w-48 rounded bg-bg-elevated animate-pulse" aria-hidden />
+      <PageHeader
+        eyebrow="Project"
+        leading={
+          <>
+            <BackLink />
+            {ready && (
+              <span className="hidden sm:block">
+                <ProjectMonogram name={ready.project.name} size="lg" />
+              </span>
             )}
-            <p className="text-sm text-text-tertiary mt-1">Manage credentials for this project</p>
-            {ready && <ProjectTags tags={ready.project.tags} className="mt-2" />}
-          </div>
-        </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          {canExport && ready && (
-            <button type="button" onClick={() => setExporting(true)} className={secondaryButton}>
-              <FileLock2 size={14} aria-hidden /> Download PDF
+          </>
+        }
+        title={ready ? ready.project.name : <span className="block h-10 w-56 rounded-lg bg-bg-elevated animate-pulse" aria-hidden />}
+        badge={ready && <StatusPill inactive={inactive} />}
+        stats={
+          ready
+            ? [
+                { label: "Credentials", value: ready.credentials.length, accent: true },
+                { label: "Fields", value: ready.credentials.reduce((n, c) => n + c.fieldCount, 0) },
+                {
+                  label: "Last change",
+                  value: lastChange
+                    ? new Date(lastChange).toLocaleDateString(undefined, { day: "numeric", month: "short" })
+                    : "—",
+                },
+              ]
+            : undefined
+        }
+        actions={
+          <>
+            {canExport && ready && (
+              <button type="button" onClick={() => setExporting(true)} className={secondaryButton}>
+                <FileLock2 size={15} aria-hidden /> Download PDF
+              </button>
+            )}
+            {ready && (
+              <button type="button" onClick={() => setProjectFormOpen(true)} className={secondaryButton}>
+                <Pencil size={15} aria-hidden /> Edit project
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setForm({ open: true, mode: "add", initial: null })}
+              disabled={!ready}
+              className={primaryButton}
+            >
+              <Plus size={16} aria-hidden /> Add Credential
             </button>
-          )}
-          {ready && (
-            <button type="button" onClick={() => setProjectFormOpen(true)} className={secondaryButton}>
-              <Pencil size={14} aria-hidden /> Edit project
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setForm({ open: true, mode: "add", initial: null })}
-            disabled={!ready}
-            className={primaryButton}
-          >
-            <Plus size={15} aria-hidden /> Add Credential
-          </button>
-        </div>
-      </div>
+          </>
+        }
+      >
+        {ready && ready.project.tags.length > 0 && <ProjectTags tags={ready.project.tags} className="mt-3" />}
+      </PageHeader>
 
       {!ready ? (
-        <ul className="space-y-2" aria-label="Loading credentials">
+        <ul className="space-y-3" aria-label="Loading credentials">
           {Array.from({ length: 4 }, (_, i) => (
-            <li key={i} className="h-[52px] rounded-xl border border-border-subtle bg-bg-surface animate-pulse" />
+            <li key={i} className="h-[72px] rounded-2xl border border-border-subtle bg-bg-surface animate-pulse" />
           ))}
         </ul>
       ) : ready.credentials.length === 0 ? (
-        <Notice
-          icon={<KeyRound size={24} />}
+        <Panel
+          icon={<KeyRound size={22} />}
           title="No credentials yet"
           body="Add the first login for this project with Add Credential."
         />
       ) : (
-        <ul className={clsx("space-y-2", editingId !== null && "cursor-progress")}>
-          {ready.credentials.map((c) => (
-            <CredentialAccordionItem
-              key={`${c.id}:${c.updatedAt}`}
-              item={c}
-              onEdit={(item) => void openEdit(item)}
-              onDelete={(item) => void remove(item)}
-            />
-          ))}
-        </ul>
+        <section>
+          <SectionTitle title="Logins" count={ready.credentials.length} />
+          <ul className={clsx("space-y-3", editingId !== null && "cursor-progress")}>
+            {ready.credentials.map((c) => (
+              <CredentialAccordionItem
+                key={`${c.id}:${c.updatedAt}`}
+                item={c}
+                onEdit={(item) => void openEdit(item)}
+                onDelete={(item) => void remove(item)}
+              />
+            ))}
+          </ul>
+        </section>
       )}
 
       {isAdmin && deleted && deleted.length > 0 && (
-        <section className="mt-8">
-          <button
-            type="button"
-            onClick={() => setShowDeleted((s) => !s)}
-            aria-expanded={showDeleted}
-            className="flex items-center gap-2 text-sm font-medium text-text-secondary hover:text-text-primary"
-          >
-            <ChevronRight size={15} aria-hidden className={clsx("transition-transform", showDeleted && "rotate-90")} />
-            Recently deleted <span className="text-text-tertiary">({deleted.length})</span>
-          </button>
+        <section className="mt-10">
+          <DisclosureTitle
+            title="Recently deleted"
+            count={deleted.length}
+            open={showDeleted}
+            onToggle={() => setShowDeleted((s) => !s)}
+          />
           {showDeleted && (
-            <ul className="mt-3 space-y-2">
+            <ul className="mt-4 space-y-2">
               {deleted.map((d) => (
-                <li
+                <DeletedRow
                   key={d.id}
-                  className="flex items-center gap-3 rounded-xl border border-border-subtle bg-bg-surface px-4 py-3 opacity-70"
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-medium text-text-primary truncate">{d.summary}</p>
-                    <p className="text-[12px] text-text-tertiary">
-                      {d.fieldCount} {d.fieldCount === 1 ? "field" : "fields"} · deleted{" "}
-                      {new Date(d.deletedAt).toLocaleString()}
-                      {d.deletedBy ? ` by ${d.deletedBy}` : ""}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void restore(d)}
-                    aria-label={`Restore ${d.summary}`}
-                    className={secondaryButton}
-                  >
-                    <RotateCcw size={14} aria-hidden /> Restore
-                  </button>
-                </li>
+                  title={d.summary}
+                  meta={`${d.fieldCount} ${d.fieldCount === 1 ? "field" : "fields"} · deleted ${new Date(
+                    d.deletedAt,
+                  ).toLocaleString()}${d.deletedBy ? ` by ${d.deletedBy}` : ""}`}
+                  onRestore={() => void restore(d)}
+                />
               ))}
             </ul>
           )}
@@ -349,7 +348,7 @@ export default function CredentialProjectPage() {
 }
 
 function Shell({ children }: { children: React.ReactNode }) {
-  return <div className="max-w-5xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-8">{children}</div>;
+  return <div className="max-w-5xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-10">{children}</div>;
 }
 
 function BackLink() {
@@ -357,21 +356,9 @@ function BackLink() {
     <Link
       href="/credentials"
       aria-label="Back to projects"
-      className="mt-0.5 shrink-0 p-1.5 rounded-md text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition-colors"
+      className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border-subtle text-text-secondary transition-colors hover:bg-bg-elevated hover:text-text-primary"
     >
-      <ArrowLeft size={20} />
+      <ArrowLeft size={18} />
     </Link>
-  );
-}
-
-function Notice({ icon, title, body }: { icon: React.ReactNode; title: string; body: string }) {
-  return (
-    <div className="rounded-xl border border-border-subtle bg-bg-surface p-8 flex flex-col items-center text-center gap-2">
-      <span className="text-text-tertiary" aria-hidden>
-        {icon}
-      </span>
-      <p className="text-sm font-semibold text-text-primary">{title}</p>
-      <p className="text-[13px] text-text-tertiary">{body}</p>
-    </div>
   );
 }

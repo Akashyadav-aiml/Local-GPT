@@ -45,6 +45,7 @@ import { useConfirm } from "@/components/ConfirmDialog";
 import { primaryButton, secondaryButton } from "@/components/credentials/Modal";
 import { VaultLoginModal } from "@/components/credentials/VaultLoginModal";
 import { useVault } from "@/components/credentials/VaultProvider";
+import { PageHeader } from "@/components/credentials/ui";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { notify } from "@/lib/notify";
 import {
@@ -262,31 +263,30 @@ export default function AccessPage() {
 
   return (
     <Page>
-      <header className="mb-6 flex flex-wrap items-end justify-between gap-4">
-        <div className="min-w-0">
-          <h1 className="text-2xl font-semibold text-text-primary tracking-tight">Access</h1>
-          <p className="mt-1 text-sm text-text-tertiary">
-            Every portal admin and operator, their Credentials role and sign-in status.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void load()}
-            disabled={reloading}
-            aria-label="Refresh"
-            title="Refresh"
-            className={clsx(secondaryButton, "w-9 px-0", focusRing)}
-          >
-            <RefreshCw size={15} className={clsx(reloading && "animate-spin motion-reduce:animate-none")} aria-hidden />
-          </button>
-          {user?.role === "admin" && (
-            <Link href="/employees/new" className={clsx(primaryButton, focusRing)}>
-              <UserPlus size={15} aria-hidden /> Add employee
-            </Link>
-          )}
-        </div>
-      </header>
+      <PageHeader
+        eyebrow="Vault security"
+        title="Access"
+        subtitle="Every portal admin and operator, their Credentials role and sign-in status."
+        actions={
+          <>
+            <button
+              type="button"
+              onClick={() => void load()}
+              disabled={reloading}
+              aria-label="Refresh"
+              title="Refresh"
+              className={clsx(secondaryButton, "w-10 !px-0", focusRing)}
+            >
+              <RefreshCw size={15} className={clsx(reloading && "animate-spin motion-reduce:animate-none")} aria-hidden />
+            </button>
+            {user?.role === "admin" && (
+              <Link href="/employees/new" className={clsx(primaryButton, focusRing)}>
+                <UserPlus size={15} aria-hidden /> Add employee
+              </Link>
+            )}
+          </>
+        }
+      />
 
       {error ? (
         <div className="rounded-2xl border border-border-subtle bg-bg-surface p-8 flex flex-col items-center text-center gap-3">
@@ -543,7 +543,7 @@ function AccessCard({
               onClick={quick.run}
               aria-label={`${quick.long ?? quick.label} for ${row.portalUsername}`}
               title={quick.long ?? quick.label}
-              className={clsx(secondaryButton, "h-8 px-2.5 text-[13px]", focusRing)}
+              className={clsx(secondaryButton, "!h-8 !px-2.5 text-[13px]", focusRing)}
             >
               <quick.icon size={14} aria-hidden />
               {quick.label}
@@ -716,5 +716,5 @@ function LoadingState() {
 }
 
 function Page({ children }: { children: React.ReactNode }) {
-  return <div className="max-w-6xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-8">{children}</div>;
+  return <div className="max-w-6xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-10">{children}</div>;
 }

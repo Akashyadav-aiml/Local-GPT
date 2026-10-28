@@ -139,16 +139,17 @@ function SignIn({
   const ready = code.length === 6 && !busy;
 
   return (
-    <div className="w-full max-w-sm rounded-2xl border border-border-subtle bg-bg-surface px-6 py-7 shadow-xl">
+    <div className="w-full max-w-md rounded-3xl border border-border-subtle bg-bg-surface px-6 py-8 sm:px-9 sm:py-10">
       <div className="flex flex-col items-center text-center">
-        <span className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-[color-mix(in_srgb,var(--text-accent)_14%,transparent)] text-text-accent">
-          {setup ? <Smartphone size={22} aria-hidden /> : <ShieldCheck size={22} aria-hidden />}
+        <span className="inline-flex h-14 w-14 items-center justify-center rounded-2xl border border-[color-mix(in_srgb,var(--text-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--text-accent)_12%,transparent)] text-text-accent">
+          {setup ? <Smartphone size={24} aria-hidden /> : <ShieldCheck size={24} aria-hidden />}
         </span>
-        <h1 className="mt-3 text-lg font-semibold text-text-primary tracking-tight">
-          {setup ? "Set up authenticator" : "Enter code"}
+        <p className="mt-5 text-[11px] font-semibold uppercase tracking-[0.2em] text-text-accent">Credentials vault</p>
+        <h1 className="mt-2 text-[1.75rem] font-semibold leading-tight tracking-tight text-text-primary">
+          {setup ? "Set up authenticator" : "Enter your code"}
         </h1>
-        <p className="mt-1 text-[13px] text-text-tertiary">
-          {setup ? "Scan with Google Authenticator or Authy" : "From your authenticator app"}
+        <p className="mt-2 text-sm text-text-tertiary">
+          {setup ? "Scan with Google Authenticator or Authy" : `From your authenticator app. Stays unlocked for ${ttlLabel}.`}
         </p>
       </div>
 
