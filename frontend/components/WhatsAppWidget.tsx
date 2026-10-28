@@ -15,6 +15,10 @@ import { getJSON, postJSON } from "@/lib/api";
 import type { Chat } from "@/lib/types";
 import { toast } from "sonner";
 import FilterBar, { DEFAULT_INBOX_FILTER, type InboxFilter } from "./inbox/FilterBar";
+import { ChatFilterChips, type ChipFilter } from "./inbox/ChatFilterChips";
+import { ChatListDialog } from "./inbox/ChatListDialog";
+import { createChatList, deleteChatList, listChatLists, updateChatList, type ChatList as SavedChatList } from "@/lib/chat-lists";
+import { useConfirm } from "./ConfirmDialog";
 import BulkActionBar from "./inbox/BulkActionBar";
 import QRLogin from "./QRLogin";
 import { BrandedLoader } from "./ui/AppBootScreen";
@@ -41,6 +45,8 @@ function prettyName(name: string) {
   return local;
 }
 
+const isGroupChat = (c: Chat) => !!c.isGroup || c.id.endsWith("@g.us");
+
 /**
  * Shared company-inbox UI. Renders inline as a full-page CRM panel: chat list
  * on the left, active conversation on the right. Mounted by /whatsapp route
@@ -61,6 +67,12 @@ export default function WhatsAppWidget() {
 
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
+  // WhatsApp-style chips under the search (All / Unread / Groups / my lists).
+  const [chipFilter, setChipFilter] = useState<ChipFilter>({ kind: "all" });
+  const [chatLists, setChatLists] = useState<SavedChatList[]>([]);
+  // undefined = closed, null = new list, otherwise the list being edited.
+  const [listDialog, setListDialog] = useState<SavedChatList | null | undefined>(undefined);
+  const [confirmListDelete, listDeleteDialog] = useConfirm();
   // Per-user chat prefs (pin/archive/mute). Loaded once on mount and
   // refreshed on any local pref change. Merged into visible chats below.
   const [chatPrefs, setChatPrefs] = useState<
@@ -267,11 +279,48 @@ export default function WhatsAppWidget() {
   // sound suppresses correctly when the user is actively reading the same
   // conversation. Clears on unmount so background tabs don't permanently
   // pin an old active id.
-  const { setActiveChatId: setNotifyActiveChat } = useNotification();
+  const { setActiveChatId: setNotifyActiveChat, unreadByChat } = useNotification();
   useEffect(() => {
     setNotifyActiveChat(activeChatId);
     return () => setNotifyActiveChat(null);
   }, [activeChatId, setNotifyActiveChat]);
+
+  // My custom chat lists. Loaded once; the dialog handlers keep them in sync.
+  useEffect(() => {
+    listChatLists()
+      .then(setChatLists)
+      .catch(() => setChatLists([]));
+  }, []);
+
+  async function saveChatList(name: string, chatIds: string[]) {
+    if (listDialog) {
+      const updated = await updateChatList(listDialog.id, { name, chatIds });
+      setChatLists((all) => all.map((l) => (l.id === updated.id ? updated : l)));
+    } else {
+      const created = await createChatList(name, chatIds);
+      setChatLists((all) => [...all, created]);
+      setChipFilter({ kind: "list", id: created.id });
+    }
+    setListDialog(undefined);
+  }
+
+  async function removeChatList(list: SavedChatList) {
+    const ok = await confirmListDelete({
+      title: `Delete "${list.name}"?`,
+      body: "Only the list is deleted. Its chats stay in your inbox.",
+      confirmLabel: "Delete list",
+    });
+    if (!ok) return;
+    try {
+      await deleteChatList(list.id);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Couldn't delete the list.");
+      return;
+    }
+    setChatLists((all) => all.filter((l) => l.id !== list.id));
+    setChipFilter((f) => (f.kind === "list" && f.id === list.id ? { kind: "all" } : f));
+    setListDialog(undefined);
+  }
 
   // Lazy avatar refresh on chat-open.
   //
@@ -310,20 +359,38 @@ export default function WhatsAppWidget() {
     });
   }, [activeChatId]);
 
+  // Per-user unread (same source as the list badges), falling back to the
+  // shared count until the per-user map has loaded.
+  const unreadOf = useCallback((c: Chat) => unreadByChat.get(c.id) ?? c.unread ?? 0, [unreadByChat]);
+
+  // Chats in the current archive view: what the chip counts are taken from.
+  const inView = useMemo(
+    () => chats.filter((c) => (showArchived ? !!chatPrefs.get(c.id)?.archivedAt : !chatPrefs.get(c.id)?.archivedAt)),
+    [chats, chatPrefs, showArchived]
+  );
+  const chipCounts = useMemo(() => {
+    const unread = inView.filter((c) => unreadOf(c) > 0);
+    return { unread: unread.length, unreadGroups: unread.filter(isGroupChat).length, unreadIds: new Set(unread.map((c) => c.id)) };
+  }, [inView, unreadOf]);
+  const activeList = chipFilter.kind === "list" ? chatLists.find((l) => l.id === chipFilter.id) : undefined;
+
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    let out = chats;
-    // Phase 3E — archive filter. Hidden by default; user toggle reveals.
-    if (!showArchived) {
-      out = out.filter((c) => !chatPrefs.get(c.id)?.archivedAt);
-    } else {
-      out = out.filter((c) => !!chatPrefs.get(c.id)?.archivedAt);
-    }
+    let out = inView;
     if (q) out = out.filter((c) => (c.name || c.id).toLowerCase().includes(q));
     if (inboxFilter.tagIds.length > 0) {
       out = out.filter((c) =>
         (c.tags || []).some((t) => inboxFilter.tagIds.includes(t.id))
       );
+    }
+    if (chipFilter.kind === "unread") {
+      // Keep the open chat in view after reading it, as WhatsApp does.
+      out = out.filter((c) => unreadOf(c) > 0 || c.id === activeChatId);
+    } else if (chipFilter.kind === "groups") {
+      out = out.filter(isGroupChat);
+    } else if (chipFilter.kind === "list") {
+      const members = new Set(activeList?.chatIds ?? []);
+      out = out.filter((c) => members.has(c.id));
     }
     // Pin-sort — pinned chats float to the top; secondary sort by last_ts
     // is preserved from the backend ORDER BY.
@@ -336,7 +403,7 @@ export default function WhatsAppWidget() {
       return 0;
     });
     return out;
-  }, [chats, filter, inboxFilter, chatPrefs, showArchived]);
+  }, [inView, filter, inboxFilter, chatPrefs, chipFilter, activeList, unreadOf, activeChatId]);
 
   // Cross-chat message search — only fires when the local chat-name filter
   // is at least 2 chars. Debounced 300ms. Calls /api/wa/company/search
@@ -439,7 +506,7 @@ export default function WhatsAppWidget() {
             >
               <InboxHeader company={company} />
               <div className="flex-1 flex flex-col min-h-0 bg-wa-panel">
-                <div className="px-3 py-2 bg-wa-panel border-b border-wa-divider">
+                <div className="px-3 pt-2 pb-2 bg-wa-panel">
                   {/*
                     The focus ring belongs to the whole search bar, not the
                     bare <input>. globals.css gives every focused input a
@@ -461,6 +528,25 @@ export default function WhatsAppWidget() {
                     />
                   </div>
                 </div>
+                <ChatFilterChips
+                  value={chipFilter}
+                  onChange={setChipFilter}
+                  unreadCount={chipCounts.unread}
+                  unreadGroupCount={chipCounts.unreadGroups}
+                  lists={chatLists}
+                  listUnread={(l) => l.chatIds.filter((id) => chipCounts.unreadIds.has(id)).length}
+                  onNewList={() => setListDialog(null)}
+                  onEditList={(l) => setListDialog(l)}
+                />
+                <ChatListDialog
+                  open={listDialog !== undefined}
+                  list={listDialog ?? null}
+                  chats={chats}
+                  onClose={() => setListDialog(undefined)}
+                  onSave={saveChatList}
+                  onDelete={removeChatList}
+                />
+                {listDeleteDialog}
                 <FilterBar value={inboxFilter} onChange={setInboxFilter} />
                 {selectMode && (
                   <BulkActionBar

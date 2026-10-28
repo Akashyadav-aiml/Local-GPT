@@ -88,6 +88,7 @@ import waSupportRouter from "./src/whatsapp/support-routes.js";
 import waCannedRouter from "./src/whatsapp/canned-routes.js";
 import waProfileRouter from "./src/whatsapp/profile-routes.js";
 import waExportRouter from "./src/whatsapp/export-routes.js";
+import waChatListRouter from "./src/whatsapp/chat-list-routes.js";
 import agentPerformanceRouter from "./src/routes/agent-performance.js";
 import { computeAgentSlaDaily } from "./src/whatsapp/agent-sla.js";
 import {
@@ -311,6 +312,9 @@ app.use("/api/wa/company/profiles", waProfileRouter);
 
 // Phase 3H — bulk export (CSV transcript per chat).
 app.use("/api/wa/company/export", waExportRouter);
+
+// Custom chat lists (the "+" filter chips above the chat list).
+app.use("/api/wa/company/lists", waChatListRouter);
 
 // Phase 2C — admin agent-performance dashboard backend.
 app.use("/api/admin/agent-performance", agentPerformanceRouter);

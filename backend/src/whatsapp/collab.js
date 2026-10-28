@@ -196,6 +196,25 @@ export async function initCollabSchema() {
     -- in notification_settings.unread_baseline_ts.
     ALTER TABLE chat_user_prefs
       ADD COLUMN IF NOT EXISTS last_read_ts BIGINT NOT NULL DEFAULT 0;
+
+    -- Custom chat lists ("+" chips above the chat list): private per user,
+    -- scoped to the session. Members reach their session through the list.
+    CREATE TABLE IF NOT EXISTS chat_lists (
+      id          SERIAL  PRIMARY KEY,
+      session_id  TEXT    NOT NULL,
+      user_id     INTEGER NOT NULL,
+      name        TEXT    NOT NULL,
+      created_at  BIGINT  NOT NULL,
+      updated_at  BIGINT  NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_chat_lists_user_name
+      ON chat_lists (session_id, user_id, lower(name));
+    CREATE TABLE IF NOT EXISTS chat_list_members (
+      list_id   INTEGER NOT NULL REFERENCES chat_lists(id) ON DELETE CASCADE,
+      chat_id   TEXT    NOT NULL,
+      added_at  BIGINT  NOT NULL,
+      PRIMARY KEY (list_id, chat_id)
+    );
   `);
 
   // FK additions are wrapped in DO $$ blocks so re-running the schema init
@@ -236,6 +255,20 @@ export async function initCollabSchema() {
       ) THEN
         ALTER TABLE chat_user_prefs
           ADD CONSTRAINT chat_user_prefs_user_fk
+          FOREIGN KEY (user_id) REFERENCES auth_users(id) ON DELETE CASCADE;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chat_lists_session_fk'
+      ) THEN
+        ALTER TABLE chat_lists
+          ADD CONSTRAINT chat_lists_session_fk
+          FOREIGN KEY (session_id) REFERENCES whatsapp_sessions(id) ON DELETE CASCADE;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chat_lists_user_fk'
+      ) THEN
+        ALTER TABLE chat_lists
+          ADD CONSTRAINT chat_lists_user_fk
           FOREIGN KEY (user_id) REFERENCES auth_users(id) ON DELETE CASCADE;
       END IF;
     END $$;

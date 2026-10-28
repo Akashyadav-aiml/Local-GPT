@@ -309,7 +309,7 @@ export async function setSessionDeviceName(sessionId, deviceName) {
 /**
  * Clear the per-chat technical state a previous WhatsApp account left on this
  * session: group member lists, message secrets (edit decryption keys), chat
- * locks, and per-user pin/archive/mute rows. Run only when a DIFFERENT phone
+ * locks, per-user pin/archive/mute rows and custom chat lists. Run only when a DIFFERENT phone
  * pairs onto the session, alongside purgeSessionData (chats/messages/contacts).
  * Business data — internal notes, chat tags, customer profiles, Forex News
  * targets — is deliberately kept. Each table is cleared independently so one
@@ -324,6 +324,7 @@ export async function purgePriorAccountState(sessionId) {
     "wa_message_secrets",
     "conversation_locks",
     "chat_user_prefs",
+    "chat_lists",
   ]) {
     try {
       await pool.query(`DELETE FROM ${table} WHERE session_id = $1`, [sessionId]);

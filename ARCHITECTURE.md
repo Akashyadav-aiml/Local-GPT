@@ -229,7 +229,7 @@ The schema inits run in this order:
    - Chats gain `claimed_by_user_id`, `claimed_at`, `status`, `resolved_at` and `resolved_by_user_id`.
    - Per-chat mute is **not** a chats column. It is a per-user `chat_user_prefs` row.
    - `initSchema` also creates the Phase 2A/2B/2C tables `tags`, `chat_tags`, `canned_replies`, `customer_profiles` and `agent_sla_daily`. The router modules contain no DDL.
-3. `initCollabSchema`: locks, notes, activity and `chat_user_prefs`; adds `replied_by_user_id` to messages.
+3. `initCollabSchema`: locks, notes, activity, `chat_user_prefs` and the custom chat lists (`chat_lists` + `chat_list_members`); adds `replied_by_user_id` to messages.
 4. `initWaEventsSchema`: `wa_connection_events`.
 5. `initNotificationSchema`: `notification_settings`.
 6. `initIssuesSchema`: `issues` + `issue_comments` (`boot_issues_schema_ready`).
@@ -282,7 +282,7 @@ One `sessionManager` is shared by every WA router. It is **multi-tenant by `sess
 - **Message retry / poll decrypt:** `getMessage` callback backed by `getMessageRaw(sessionId, jid, id)`.
 - **Reconnect:** exponential backoff 2 s → 60 s with jitter (`wa_reconnect_scheduled/_firing/_failed`).
 - **Identity change** (a different number pairs onto the company session): on `connection.open`, if `sock.user.id` ≠ stored phone, in order:
-  - `purgeSessionData` (chats, messages → receipts, contacts) + `purgePriorAccountState` (`group_metadata`, `wa_message_secrets`, `conversation_locks`, `chat_user_prefs`) + `_resetAccountCaches()` (all in-memory name / LID↔PN / group / secret maps).
+  - `purgeSessionData` (chats, messages → receipts, contacts) + `purgePriorAccountState` (`group_metadata`, `wa_message_secrets`, `conversation_locks`, `chat_user_prefs`, `chat_lists` → members) + `_resetAccountCaches()` (all in-memory name / LID↔PN / group / secret maps).
   - `discardSessionOutbox` / `discardSessionDlq` archive the old account's queued sends and inbound retries to the `.dead.jsonl` files with `archivedReason: "account_changed"`; a per-session cutoff makes a concurrently running drain/replay archive them too, so nothing is sent from (or written into) the new number.
   - Store the new phone and profile name (`device_name` is overwritten even with null), then emit `reset`; `CompanySessionProvider` refetches on `reset` and on every `status` connect, `useChats` refetches on `reset`.
   - **Kept on purpose:** internal notes, chat tags, customer profiles and Forex News target groups (business data; re-point News groups by hand).
@@ -440,6 +440,7 @@ The browser recorder also needs `Permissions-Policy: microphone=(self)` from `ne
 | `/api/wa/company/canned` | `canned-routes.js` | canned replies | `user_id IS NULL` = org-shared; `user_id=self` = private; PATCH/DELETE for owner or admin. |
 | `/api/wa/company/profiles` | `profile-routes.js` | per-(session,jid) `customer_profiles` | survives WhatsApp address-book resets. PUT upsert (admin+operator), DELETE (admin). |
 | `/api/wa/company/export` | `export-routes.js` | CSV transcript export | streams in 1k-row pages, no on-disk staging; CSRF-protected. |
+| `/api/wa/company/lists` | `chat-list-routes.js` | custom chat lists | Private per user, scoped to the session; GET (with `chatIds`), POST `{name, chatIds}`, PUT `{name?, chatIds?}` (replaces members), DELETE. Names unique per user case-insensitively (409), max 40 chars, 20 lists, 1000 chats each. Members have no `session_id`; every query goes through the owning `chat_lists` row. |
 | `/api/admin/agent-performance` | `routes/agent-performance.js` → `agent-sla.js` | admin SLA dashboard | `GET ?from=&to=` (≤365 d) reads `agent_sla_daily`; `POST /recompute?date=ms`. |
 | `/api/wa/sessions` | `routes.js` | legacy per-user sessions | back-compat; shared-inbox UI doesn't use it. |
 | `/api/whatsapp/{resync,recover,repair}` | `maintenance-routes.js` | self-service repair + admin repair | resync/recover: auth + CSRF, **no role gate**, one shared per-user bucket (`wa-maint`, 1 token / 120 s). `repair`: admin + CSRF, destructive. |
@@ -470,6 +471,7 @@ The browser recorder also needs `Permissions-Policy: microphone=(self)` from `ne
   - **Emits:** claim / unclaim / assign / status / bulk emit `chat:update` to `wa:<sessionId>` and record an `agent_activity` row. Tag apply/remove emit `chat:update` only. Tag CRUD emits nothing.
 - `/api/wa/company/canned` (`src/whatsapp/canned-routes.js`, Phase 2B) — canned replies. `user_id IS NULL` = org-shared (admin-curated); `user_id = self` = private. PATCH/DELETE allowed for owner OR admin; `POST /:id/use` bumps a usage counter. Composer matches on `/shortcut` prefix.
 - `/api/wa/company/profiles` (`src/whatsapp/profile-routes.js`, Phase 2B) — per-`(session,jid)` `customer_profiles` row that survives WhatsApp's address-book resets. PUT upsert (admin+operator), DELETE (admin only).
+- `/api/wa/company/lists` (`src/whatsapp/chat-list-routes.js`) — the user's own named chat lists behind the "+" chip under the chat search. The inbox (`WhatsAppWidget` + `inbox/ChatFilterChips` + `inbox/ChatListDialog`) shows chips **All / Unread / Groups / my lists / +**: Unread and Groups filter client-side from the per-user unread map (`useNotification().unreadByChat`, falling back to `chats.unread`); counts are unread chats (Groups = groups with unread), taken from the current archive view; the open chat stays visible under Unread after it is read. Clicking the active list chip (or right-clicking any list chip) edits it; delete re-confirms with `useConfirm`. Pinned chats still sort first; tag chips (`FilterBar`) and search combine with the chip filter.
 - `/api/wa/company/export` (`src/whatsapp/export-routes.js`, Phase 3H) — `POST /chat/:chatId` streams CSV transcript in 1k-row pages (no async job, no on-disk staging). CSRF-protected because the download is an audit-worthy side effect.
 - `/api/admin/agent-performance` (`src/routes/agent-performance.js` → `src/whatsapp/agent-sla.js`, Phase 2C) — admin SLA dashboard. `GET ?from=&to=` (max 365d window) reads pre-aggregated `agent_sla_daily`; `POST /recompute?date=ms` re-runs the aggregator for a specific day.
 - `/api/wa/sessions` (`src/whatsapp/routes.js`) — legacy per-user sessions. Kept for back-compat; shared-inbox UI doesn't hit it.
