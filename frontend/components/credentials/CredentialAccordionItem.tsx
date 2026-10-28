@@ -1,7 +1,7 @@
 "use client";
 import { useId, useState } from "react";
 import clsx from "clsx";
-import { ChevronRight, Copy, Loader2, Pencil, Trash2 } from "lucide-react";
+import { ChevronRight, Copy, History, Loader2, Pencil, Trash2 } from "lucide-react";
 import { notify } from "@/lib/notify";
 import {
   CLIPBOARD_CLEAR_LABEL,
@@ -12,6 +12,7 @@ import {
   type Credential,
   type CredentialSummary,
 } from "@/lib/credentials";
+import { CredentialHistoryDialog } from "./CredentialHistoryDialog";
 import { SecretValue } from "./SecretValue";
 
 const iconButton =
@@ -36,6 +37,7 @@ export function CredentialAccordionItem({
   const [loading, setLoading] = useState(false);
   const [copying, setCopying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   async function load(): Promise<Credential | null> {
     setError(null);
@@ -117,6 +119,17 @@ export function CredentialAccordionItem({
         >
           {copying ? <Loader2 size={18} className="animate-spin" /> : <Copy size={18} />}
         </button>
+        {(item.versionCount ?? 0) > 0 && (
+          <button
+            type="button"
+            onClick={() => setHistoryOpen(true)}
+            aria-label={`Previous versions of ${item.summary}`}
+            title={`Previous versions (${item.versionCount})`}
+            className={iconButton}
+          >
+            <History size={18} />
+          </button>
+        )}
         <button
           type="button"
           onClick={() => onEdit(item)}
@@ -167,6 +180,7 @@ export function CredentialAccordionItem({
           ) : null}
         </div>
       )}
+      <CredentialHistoryDialog item={historyOpen ? item : null} onClose={() => setHistoryOpen(false)} />
     </li>
   );
 }

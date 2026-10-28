@@ -18,6 +18,7 @@ import {
   FilePlus2,
   FolderPen,
   KeyRound,
+  History,
   Loader2,
   Lock,
   LockOpen,
@@ -52,6 +53,7 @@ const ACTION: Record<ActivityAction, { label: string; icon: LucideIcon; tone: To
   update: { label: "Edited credential", icon: Pencil, tone: "muted" },
   delete: { label: "Deleted credential", icon: Trash2, tone: "bad" },
   restore: { label: "Restored credential", icon: RotateCcw, tone: "ok" },
+  view_version: { label: "Viewed old version", icon: History, tone: "accent" },
   project_create: { label: "Created project", icon: FolderPen, tone: "ok" },
   project_update: { label: "Edited project", icon: FolderPen, tone: "muted" },
   project_delete: { label: "Deleted project", icon: Trash2, tone: "bad" },
@@ -119,6 +121,10 @@ function describe(item: ActivityItem, names: Map<number, string>): string {
     const p = num(d.projectCount);
     const c = num(d.credentialCount);
     if (p !== null && c !== null) parts.push(`${p} ${p === 1 ? "project" : "projects"}, ${c} ${c === 1 ? "credential" : "credentials"}`);
+  }
+  if (item.action === "view_version") {
+    const at = num(d.replacedAt);
+    if (at !== null) parts.push(`version replaced ${new Date(at).toLocaleString()}`);
   }
   if (item.action === "create" || item.action === "update") {
     const n = num(d.fieldCount);

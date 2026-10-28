@@ -40,7 +40,30 @@ export type CredentialSummary = {
   id: number;
   summary: string;
   fieldCount: number;
+  /** Previous versions kept for this credential (0 = never edited). */
+  versionCount?: number;
   updatedAt: number;
+};
+
+/** A previous version, as listed: no values. */
+export type CredentialVersionSummary = {
+  id: number;
+  summary: string;
+  fieldCount: number;
+  savedAt: number;
+  savedBy: string | null;
+  replacedAt: number;
+  replacedBy: string | null;
+};
+
+/** A previous version WITH decrypted values. */
+export type CredentialVersion = {
+  id: number;
+  credentialId: number;
+  summary: string;
+  fields: CredentialField[];
+  savedAt: number;
+  replacedAt: number;
 };
 
 export type CredentialField = { id: number; name: string; value: string; isSecret: boolean };
@@ -129,6 +152,13 @@ export const listDeletedCredentials = (projectId: number) =>
 
 /** Decrypted values. The server records a `view` for every call. */
 export const getCredential = (id: number) => guarded(getJSON<Credential>(`${BASE}/${id}`, noStore));
+
+export const listCredentialVersions = (id: number) =>
+  guarded(getJSON<CredentialVersionSummary[]>(`${BASE}/${id}/versions`, noStore));
+
+/** Decrypted values of an old version. The server records a `view_version`. */
+export const getCredentialVersion = (id: number, versionId: number) =>
+  guarded(getJSON<CredentialVersion>(`${BASE}/${id}/versions/${versionId}`, noStore));
 
 export const createCredential = (projectId: number, input: CredentialInput) =>
   guarded(postJSON<CredentialSummary>(`${BASE}/projects/${projectId}`, input));
@@ -244,6 +274,7 @@ export const ACTIVITY_ACTIONS = [
   "update",
   "delete",
   "restore",
+  "view_version",
   "project_create",
   "project_update",
   "project_delete",

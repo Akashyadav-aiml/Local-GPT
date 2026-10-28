@@ -10,8 +10,9 @@
 // notification or presence code. Schema auto-creates on boot, per the repo's
 // no-migration-tool convention; down.sql in this folder reverses it.
 //
-// Values are only ever decrypted in getCredential(). Every list query
-// selects counts and summaries, never value columns.
+// Values are decrypted in getCredential(), getCredentialVersion() and the PDF
+// export's loadCredentialsForExport(), each behind its own audit row. Every
+// list query selects counts and summaries, never value columns.
 
 import { pool } from "../../db.js";
 import { credentialAad, decryptValue, encryptValue } from "./crypto.js";
@@ -26,6 +27,7 @@ export const AUDIT_ACTIONS = [
   "update",
   "delete",
   "restore",
+  "view_version",
   "project_create",
   "project_update",
   "project_delete", // no longer written; kept for older audit rows
@@ -101,6 +103,35 @@ export async function initCredentialsSchema() {
   await pool.query(
     `CREATE INDEX IF NOT EXISTS ix_credential_fields_credential ON credential_fields(credential_id, sort_order)`
   );
+
+  // Previous versions: updateCredential snapshots the summary and fields it is
+  // about to replace. Field ciphertexts are copied as they are (the AAD is the
+  // credential id, which doesn't change), so nothing is decrypted to keep them.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS credential_versions (
+      id                   SERIAL PRIMARY KEY,
+      credential_id        INTEGER NOT NULL REFERENCES credentials(id) ON DELETE CASCADE,
+      summary              TEXT NOT NULL,
+      saved_at             BIGINT NOT NULL,
+      saved_by_user_id     INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
+      replaced_at          BIGINT NOT NULL,
+      replaced_by_user_id  INTEGER REFERENCES auth_users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_credential_versions_credential
+      ON credential_versions(credential_id, replaced_at DESC);
+    CREATE TABLE IF NOT EXISTS credential_version_fields (
+      id               SERIAL PRIMARY KEY,
+      version_id       INTEGER NOT NULL REFERENCES credential_versions(id) ON DELETE CASCADE,
+      name             TEXT NOT NULL,
+      value_encrypted  BYTEA NOT NULL,
+      iv               BYTEA NOT NULL,
+      auth_tag         BYTEA NOT NULL,
+      is_secret        BOOLEAN NOT NULL DEFAULT FALSE,
+      sort_order       INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_credential_version_fields_version
+      ON credential_version_fields(version_id, sort_order);
+  `);
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS credential_audit_logs (
@@ -296,7 +327,8 @@ export async function updateProject(actor, ip, id, patch) {
 export async function listCredentials(projectId) {
   const { rows } = await pool.query(
     `SELECT c.id, c.summary, c.updated_at,
-            (SELECT COUNT(*)::int FROM credential_fields f WHERE f.credential_id = c.id) AS field_count
+            (SELECT COUNT(*)::int FROM credential_fields f WHERE f.credential_id = c.id) AS field_count,
+            (SELECT COUNT(*)::int FROM credential_versions v WHERE v.credential_id = c.id) AS version_count
        FROM credentials c
       WHERE c.project_id = $1 AND c.deleted_at IS NULL
       ORDER BY c.updated_at DESC, c.id DESC`,
@@ -306,6 +338,7 @@ export async function listCredentials(projectId) {
     id: r.id,
     summary: r.summary,
     fieldCount: r.field_count,
+    versionCount: r.version_count,
     updatedAt: Number(r.updated_at),
   }));
 }
@@ -363,6 +396,81 @@ export async function getCredential(actor, ip, id) {
   };
 }
 
+/** A live credential's previous versions, newest first. Names and counts only. */
+export async function listCredentialVersions(id) {
+  const { rows: live } = await pool.query(
+    `SELECT c.id FROM credentials c
+       JOIN credential_projects p ON p.id = c.project_id AND p.deleted_at IS NULL
+      WHERE c.id = $1 AND c.deleted_at IS NULL`,
+    [id]
+  );
+  if (!live[0]) return null;
+  const { rows } = await pool.query(
+    `SELECT v.id, v.summary, v.saved_at, v.replaced_at, s.username AS saved_by, r.username AS replaced_by,
+            (SELECT COUNT(*)::int FROM credential_version_fields f WHERE f.version_id = v.id) AS field_count
+       FROM credential_versions v
+       LEFT JOIN auth_users s ON s.id = v.saved_by_user_id
+       LEFT JOIN auth_users r ON r.id = v.replaced_by_user_id
+      WHERE v.credential_id = $1
+      ORDER BY v.replaced_at DESC, v.id DESC`,
+    [id]
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    summary: r.summary,
+    fieldCount: r.field_count,
+    savedAt: Number(r.saved_at),
+    savedBy: r.saved_by ?? null,
+    replacedAt: Number(r.replaced_at),
+    replacedBy: r.replaced_by ?? null,
+  }));
+}
+
+/**
+ * One previous version WITH decrypted values. Logs a `view_version` before
+ * returning them; if that insert fails, nothing is returned (fail closed).
+ */
+export async function getCredentialVersion(actor, ip, id, versionId) {
+  const { rows } = await pool.query(
+    `SELECT v.id, v.summary, v.saved_at, v.replaced_at, c.id AS credential_id, c.project_id
+       FROM credential_versions v
+       JOIN credentials c ON c.id = v.credential_id AND c.deleted_at IS NULL
+       JOIN credential_projects p ON p.id = c.project_id AND p.deleted_at IS NULL
+      WHERE v.id = $1 AND v.credential_id = $2`,
+    [versionId, id]
+  );
+  const v = rows[0];
+  if (!v) return null;
+  const { rows: fieldRows } = await pool.query(
+    `SELECT id, name, value_encrypted, iv, auth_tag, is_secret
+       FROM credential_version_fields WHERE version_id = $1 ORDER BY sort_order, id`,
+    [versionId]
+  );
+  const aad = credentialAad(v.credential_id);
+  const fields = fieldRows.map((f) => ({
+    id: f.id,
+    name: f.name,
+    value: decryptValue({ ciphertext: f.value_encrypted, iv: f.iv, tag: f.auth_tag }, aad),
+    isSecret: f.is_secret,
+  }));
+  await recordAudit(pool, {
+    actor,
+    ip,
+    action: "view_version",
+    credentialId: v.credential_id,
+    projectId: v.project_id,
+    detail: { versionId: v.id, replacedAt: Number(v.replaced_at) },
+  });
+  return {
+    id: v.id,
+    credentialId: v.credential_id,
+    summary: v.summary,
+    fields,
+    savedAt: Number(v.saved_at),
+    replacedAt: Number(v.replaced_at),
+  };
+}
+
 async function insertFields(db, credentialId, fields) {
   const aad = credentialAad(credentialId);
   for (const [i, f] of fields.entries()) {
@@ -405,11 +513,14 @@ export async function createCredential(actor, ip, projectId, input) {
   });
 }
 
-/** Replaces summary and the whole field list. */
+/** How many previous versions each credential keeps; older ones are dropped. */
+export const MAX_VERSIONS = 20;
+
+/** Replaces summary and the whole field list, keeping the old ones as a version. */
 export async function updateCredential(actor, ip, id, input) {
   return inTransaction(async (db) => {
     const { rows: cur } = await db.query(
-      `SELECT c.id, c.project_id
+      `SELECT c.id, c.project_id, c.summary, c.updated_at, c.updated_by_user_id
          FROM credentials c
          JOIN credential_projects p ON p.id = c.project_id AND p.deleted_at IS NULL
         WHERE c.id = $1 AND c.deleted_at IS NULL
@@ -417,12 +528,32 @@ export async function updateCredential(actor, ip, id, input) {
       [id]
     );
     if (!cur[0]) return null;
+    const now = Date.now();
+    // Snapshot what is about to be replaced: ciphertexts are copied, not decrypted.
+    const { rows: ver } = await db.query(
+      `INSERT INTO credential_versions (credential_id, summary, saved_at, saved_by_user_id, replaced_at, replaced_by_user_id)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+      [id, cur[0].summary, cur[0].updated_at, cur[0].updated_by_user_id, now, actor.id]
+    );
+    await db.query(
+      `INSERT INTO credential_version_fields (version_id, name, value_encrypted, iv, auth_tag, is_secret, sort_order)
+       SELECT $2, name, value_encrypted, iv, auth_tag, is_secret, sort_order
+         FROM credential_fields WHERE credential_id = $1`,
+      [id, ver[0].id]
+    );
+    await db.query(
+      `DELETE FROM credential_versions
+        WHERE credential_id = $1
+          AND id NOT IN (SELECT id FROM credential_versions WHERE credential_id = $1
+                          ORDER BY replaced_at DESC, id DESC LIMIT $2)`,
+      [id, MAX_VERSIONS]
+    );
     await db.query(`DELETE FROM credential_fields WHERE credential_id = $1`, [id]);
     await insertFields(db, id, input.fields);
     const { rows } = await db.query(
       `UPDATE credentials SET summary = $2, updated_by_user_id = $3, updated_at = $4
         WHERE id = $1 RETURNING id, summary, updated_at`,
-      [id, input.summary, actor.id, Date.now()]
+      [id, input.summary, actor.id, now]
     );
     await recordAudit(db, {
       actor,

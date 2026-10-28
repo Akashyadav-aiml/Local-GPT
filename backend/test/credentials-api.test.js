@@ -271,6 +271,65 @@ describe("credentials API", () => {
     assert.deepEqual(fetched.json.fields.map((f) => f.value), ["rotated"]);
   });
 
+  test("an update keeps the previous version; reading it decrypts and is audited", async () => {
+    // The update above replaced "Elvan RDP" (Username + Password) with "Elvan RDP (new)".
+    const list = await call("operator", "GET", `/${credentialId}/versions`);
+    assert.equal(list.status, 200);
+    assert.deepEqual(
+      list.json.map((v) => [v.summary, v.fieldCount, v.savedBy, v.replacedBy]),
+      [["Elvan RDP", 2, "operator", "operator"]]
+    );
+    assert.equal(list.text.includes(SECRET), false, "the list carries no values");
+    const detail = await call("operator", "GET", `/projects/${projectId}`);
+    assert.equal(detail.json.credentials[0].versionCount, 1);
+
+    const { rows: stored } = await pool.query(
+      `SELECT f.value_encrypted FROM credential_version_fields f
+         JOIN credential_versions v ON v.id = f.version_id WHERE v.credential_id = $1`,
+      [credentialId]
+    );
+    for (const x of stored) assert.equal(x.value_encrypted.includes(Buffer.from(SECRET)), false, "still encrypted at rest");
+
+    const versionId = list.json[0].id;
+    const old = await call("operator", "GET", `/${credentialId}/versions/${versionId}`);
+    assert.equal(old.status, 200);
+    assert.equal(old.json.summary, "Elvan RDP");
+    assert.deepEqual(
+      old.json.fields.map((f) => [f.name, f.value, f.isSecret]),
+      [["Username", "elvan", false], ["Password", SECRET, true]]
+    );
+    const { rows } = await pool.query(
+      `SELECT user_id, detail FROM credential_audit_logs WHERE credential_id = $1 AND action = 'view_version'`,
+      [credentialId]
+    );
+    assert.deepEqual(rows.map((r) => [r.user_id, r.detail.versionId]), [[users.operator.id, versionId]]);
+
+    assert.equal((await call("operator", "GET", `/${credentialId}/versions/999999`)).status, 404);
+    assert.equal((await call("viewer", "GET", `/${credentialId}/versions`)).status, 403);
+  });
+
+  test("only the newest versions are kept", async () => {
+    // Own project, removed at the end, so later tests see the data they expect.
+    const pid = (await call("operator", "POST", "/projects", { name: "History Churn" })).json.id;
+    const id = (
+      await call("operator", "POST", `/projects/${pid}`, { summary: "Churn", fields: [{ name: "Pin", value: "0" }] })
+    ).json.id;
+    try {
+      for (let i = 1; i <= 22; i++) {
+        await call("operator", "PUT", `/${id}`, { summary: "Churn", fields: [{ name: "Pin", value: String(i) }] });
+      }
+      const { MAX_VERSIONS } = await import("../src/credentials/db.js");
+      const list = await call("operator", "GET", `/${id}/versions`);
+      assert.equal(list.json.length, MAX_VERSIONS);
+      const newest = await call("operator", "GET", `/${id}/versions/${list.json[0].id}`);
+      assert.equal(newest.json.fields[0].value, "21", "the value replaced by the last update");
+      assert.equal((await call("operator", "DELETE", `/${id}`)).status, 204);
+      assert.equal((await call("operator", "GET", `/${id}/versions`)).status, 404, "a deleted credential hides its history");
+    } finally {
+      await pool.query(`DELETE FROM credential_projects WHERE id = $1`, [pid]);
+    }
+  });
+
   test("users delete too; delete is soft and only admins restore", async () => {
     assert.equal((await call("operator", "GET", "/vault/status")).json.role, "user");
     assert.equal((await call("operator", "DELETE", `/${credentialId}`)).status, 204);

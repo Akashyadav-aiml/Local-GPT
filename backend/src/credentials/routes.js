@@ -9,7 +9,9 @@
 //   GET    /projects/:projectId/deleted    admin: soft-deleted credentials
 //   POST   /projects/:projectId            create a credential
 //   GET    /:id                            one credential WITH decrypted values (audited, rate-limited)
-//   PUT    /:id                            replace summary + fields
+//   PUT    /:id                            replace summary + fields (the old ones are kept as a version)
+//   GET    /:id/versions                   previous versions, newest first (no values)
+//   GET    /:id/versions/:versionId        one previous version WITH decrypted values (audited `view_version`, rate-limited)
 //   DELETE /:id                            soft delete (any role; only admins restore)
 //   POST   /:id/restore                    admin: undo a soft delete
 //   POST   /:id/audit                      browser-reported reveal / copy
@@ -42,6 +44,8 @@ import {
   createProject,
   credentialProjectId,
   getCredential,
+  getCredentialVersion,
+  listCredentialVersions,
   getProject,
   listActivity,
   listActivityUsers,
@@ -215,6 +219,30 @@ router.get(
     const credential = await getCredential(actor, ip, id);
     if (!credential) throw notFound("Credential");
     res.json(credential);
+  })
+);
+
+router.get(
+  "/:id/versions",
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.id, "credential id");
+    const versions = await listCredentialVersions(id);
+    if (!versions) throw notFound("Credential");
+    res.json(versions);
+  })
+);
+
+// Same budget as GET /:id: an old version is plaintext secrets too.
+router.get(
+  "/:id/versions/:versionId",
+  revealLimit,
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.id, "credential id");
+    const versionId = parseId(req.params.versionId, "version id");
+    const { actor, ip } = ctx(req);
+    const version = await getCredentialVersion(actor, ip, id, versionId);
+    if (!version) throw notFound("Version");
+    res.json(version);
   })
 );
 
