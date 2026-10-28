@@ -110,6 +110,8 @@ router.post(
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
+      // Serializes one user's creates, so parallel POSTs can't pass the cap.
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('chat_lists'), $1)`, [req.user.id]);
       const { rows: count } = await client.query(
         `SELECT COUNT(*)::int AS n FROM chat_lists WHERE session_id = $1 AND user_id = $2`,
         [sessionId, req.user.id]
@@ -145,7 +147,7 @@ router.put(
   loadCompanySession,
   asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) return badRequest(res, "Invalid list.");
+    if (!Number.isInteger(id) || id <= 0 || id > 2147483647) return badRequest(res, "Invalid list.");
     const name = parseName(req.body?.name);
     if (name.error) return badRequest(res, name.error);
     const chatIds = parseChatIds(req.body?.chatIds);
@@ -186,7 +188,7 @@ router.delete(
   loadCompanySession,
   asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) return badRequest(res, "Invalid list.");
+    if (!Number.isInteger(id) || id <= 0 || id > 2147483647) return badRequest(res, "Invalid list.");
     const { rowCount } = await pool.query(
       `DELETE FROM chat_lists WHERE id = $1 AND session_id = $2 AND user_id = $3`,
       [id, req.companySession.id, req.user.id]

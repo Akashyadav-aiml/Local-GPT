@@ -132,7 +132,9 @@ export function parseClientAudit(body) {
   if (!CLIENT_AUDIT_ACTIONS.includes(action)) throw invalid("action must be reveal or copy", "action");
   const fieldName = text(body?.fieldName);
   if (fieldName.length > LIMITS.fieldName) throw invalid("fieldName too long", "fieldName");
-  return { action, fieldName: fieldName || null };
+  // Set when the value came from an old version (History dialog).
+  const versionId = body?.versionId == null ? null : parseId(body.versionId, "version id");
+  return { action, fieldName: fieldName || null, versionId };
 }
 
 /**

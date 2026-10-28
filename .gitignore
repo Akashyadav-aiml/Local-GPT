@@ -9,6 +9,7 @@ out/
 dist/
 build/
 *.tsbuildinfo
+/.deploy-pending
 
 # Env
 .env

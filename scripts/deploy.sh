@@ -36,6 +36,16 @@ run() { echo "+ $*"; [ "$DRY" = 1 ] || "$@"; }
 
 cd "$(dirname "$0")/.."
 
+# A deploy that failed after `git pull` (npm, build, restart) left the new
+# code on disk but not running; running again would see "nothing to deploy".
+# The commit it started from is kept here until a deploy finishes, so the
+# next run picks up where it stopped.
+PENDING=.deploy-pending
+if [ -z "$SINCE" ] && [ -s "$PENDING" ]; then
+  SINCE=$(cat "$PENDING")
+  echo "Resuming the unfinished deploy from $SINCE"
+fi
+
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "ERROR: tracked files have local edits; commit or stash them first:" >&2
   git status --short --untracked-files=no >&2
@@ -48,10 +58,13 @@ if [ "$DRY" = 1 ]; then
   git fetch -q
   NEW=$(git rev-parse '@{u}')
 else
+  echo "$OLD" >"$PENDING"
+  trap 'echo "DEPLOY FAILED. Fix the error above, then run scripts/deploy.sh again; it resumes from $OLD." >&2' ERR
   git pull --ff-only
   NEW=$(git rev-parse HEAD)
 fi
 if [ "$OLD" = "$NEW" ]; then
+  [ "$DRY" = 1 ] || rm -f "$PENDING"
   echo "Already up to date ($NEW). Nothing to deploy."
   exit 0
 fi
@@ -60,9 +73,10 @@ CHANGED=$(git diff --name-only "$OLD" "$NEW")
 changed() { grep -qE "$1" <<<"$CHANGED"; }
 
 # Dependencies first: a restart on top of missing packages would crash-loop.
+# `npm ci` installs exactly the committed lockfile and never rewrites it.
 for pkg in backend frontend "Meet Scheduler"; do
   if changed "^${pkg}/package(-lock)?\.json$"; then
-    run npm --prefix "$pkg" install --no-audit --no-fund
+    run npm --prefix "$pkg" ci --no-audit --no-fund
   fi
 done
 
@@ -77,9 +91,12 @@ if changed '^frontend/'; then
     run cp -a frontend/.next/cache frontend/.next-build/cache
   fi
   run env NODE_ENV=production NEXT_DIST_DIR=.next-build npm --prefix frontend run build
-  # Keep the previous chunks so already-open tabs can still lazy-load them.
+  # Keep the previous chunks so already-open tabs can still lazy-load them,
+  # but only for a week (cp -a keeps their old mtimes), so static/ can't grow
+  # forever across deploys.
   if [ -d frontend/.next/static ]; then
     run cp -an frontend/.next/static/. frontend/.next-build/static/
+    run find frontend/.next-build/static -type f -mtime +7 -delete
   fi
 fi
 
@@ -90,10 +107,12 @@ fi
 
 if changed '^frontend/'; then
   echo "== frontend: switching to the new build"
+  # Stop first, so the old server never loads chunks from the new tree.
+  run pm2 stop portal-frontend
   run rm -rf frontend/.next-prev
   if [ -d frontend/.next ]; then run mv frontend/.next frontend/.next-prev; fi
   run mv frontend/.next-build frontend/.next
-  run pm2 restart portal-frontend
+  run pm2 start portal-frontend
 fi
 
 if changed '^Meet Scheduler/'; then
@@ -106,6 +125,7 @@ if changed '^ecosystem\.config\.cjs$'; then
   echo "      pm2 startOrReload ecosystem.config.cjs"
 fi
 
+[ "$DRY" = 1 ] || rm -f "$PENDING"
 echo "Deployed $OLD -> $NEW"
 echo "Check: pm2 logs whatsapp-backend --lines 100   (boot_* phases, then wa_connected)"
 echo "Undo the frontend build: mv frontend/.next frontend/.next-bad && mv frontend/.next-prev frontend/.next && pm2 restart portal-frontend"

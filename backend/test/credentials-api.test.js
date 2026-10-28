@@ -306,6 +306,19 @@ describe("credentials API", () => {
 
     assert.equal((await call("operator", "GET", `/${credentialId}/versions/999999`)).status, 404);
     assert.equal((await call("viewer", "GET", `/${credentialId}/versions`)).status, 403);
+
+    // A copy from the History dialog names the version; another credential's version is refused.
+    const copy = await call("operator", "POST", `/${credentialId}/audit`, { action: "copy", fieldName: "Password", versionId });
+    assert.equal(copy.status, 204);
+    const { rows: copies } = await pool.query(
+      `SELECT detail FROM credential_audit_logs WHERE credential_id = $1 AND action = 'copy' ORDER BY id DESC LIMIT 1`,
+      [credentialId]
+    );
+    assert.deepEqual(copies[0].detail, { fieldName: "Password", versionId });
+    assert.equal(
+      (await call("operator", "POST", `/${credentialId}/audit`, { action: "copy", versionId: 999999 })).status,
+      404
+    );
   });
 
   test("only the newest versions are kept", async () => {

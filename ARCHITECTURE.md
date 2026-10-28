@@ -487,10 +487,10 @@ The browser recorder also needs `Permissions-Policy: microphone=(self)` from `ne
   - It emits `wa_alert` (`manual_repair_kickoff`) to `role:admin` and records a `manual_repair` connection event.
 
 ### 7.2 Manual history sync: one engine, several triggers
-1. **`POST /api/wa/company/sync`** (admin/operator, `requireCompanyConnected`):
+1. **`POST /api/wa/company/sync`** (admin only, `wa-maint` limiter, `requireCompanyConnected`):
    - Walks the top N chats by recency (body `chats`: default 20, max 100; `perChat`: default 50, max 200) and calls `sock.fetchMessageHistory(perChat, oldest.key, oldest.ts)` for each.
    - Results land via `messaging-history.set` → `_persistIncomingMessage`, and duplicates are dropped by the PK. Concurrent runs get 409.
-   - `POST /api/wa/company/recover-missing` (admin/operator) is an undocumented alias on the same engine.
+   - `POST /api/wa/company/recover-missing` is an undocumented alias on the same engine; it and `/sync` are admin-only and spend the shared `wa-maint` token.
    - Every run is recorded in `wa_sync_logs` (`trigger`, `started_at`, `chats_added`, `messages_added`, `contacts_added`, `status`).
 2. **Auto-backfill:**
    - A 12 s timer is armed on **every** `connection === "open"`: pairing, reconnects and boot resume, guarded per connection cycle.

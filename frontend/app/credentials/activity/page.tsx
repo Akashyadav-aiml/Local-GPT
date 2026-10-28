@@ -98,6 +98,9 @@ function describe(item: ActivityItem, names: Map<number, string>): string {
   const field = str(d.fieldName);
   if (field) parts.push(`field “${field}”`);
   if (d.allFields === true) parts.push("all fields");
+  if ((item.action === "reveal" || item.action === "copy") && typeof d.versionId === "number") {
+    parts.push("from an old version");
+  }
   if (item.action === "vault_failed") {
     parts.push(d.stage === "code" ? "wrong authenticator code" : "wrong username or password");
     const n = num(d.attempts);

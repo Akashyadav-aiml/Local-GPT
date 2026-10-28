@@ -52,7 +52,9 @@ const router = express.Router();
 // hundreds of upstream requests, so the cooldown must be measured in minutes,
 // not seconds. This is an anti-ban control, not spam protection.
 const MAINT_COOLDOWN_S = Number(process.env.WA_MAINT_COOLDOWN_S) || 900;
-const maintLimiter = rateLimit({
+// Exported: company-routes.js /sync and /recover-missing run the same engine
+// and spend the same token.
+export const maintLimiter = rateLimit({
   capacity: 1,
   refillPerSec: 1 / MAINT_COOLDOWN_S,
   scope: "wa-maint",

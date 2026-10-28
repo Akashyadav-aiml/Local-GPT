@@ -21,6 +21,7 @@ import {
 } from "./db.js";
 import { listRecentConnectionEvents } from "./events.js";
 import { sessionManager } from "./sessionManager.js";
+import { maintLimiter } from "./maintenance-routes.js";
 import { transcodeToWhatsAppVoice } from "./voice.js";
 import {
   repairHistoricalSenderNames,
@@ -873,7 +874,10 @@ router.post(
 router.post(
   "/sync",
   requireAuth(),
-  requireRole("admin", "operator"),
+  // Admin-only and on the same cooldown token as /api/whatsapp/resync and
+  // /recover: one run can get the company number rate-limited by WhatsApp.
+  requireRole("admin"),
+  maintLimiter,
   requireCsrf(),
   loadCompanySession,
   requireCompanyConnected,
@@ -894,7 +898,8 @@ router.post(
 router.post(
   "/recover-missing",
   requireAuth(),
-  requireRole("admin", "operator"),
+  requireRole("admin"),
+  maintLimiter,
   requireCsrf(),
   loadCompanySession,
   requireCompanyConnected,

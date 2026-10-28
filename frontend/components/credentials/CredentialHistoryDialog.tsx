@@ -76,11 +76,11 @@ export function CredentialHistoryDialog({
     }
   }
 
-  async function copyField(name: string, value: string) {
+  async function copyField(name: string, value: string, versionId: number) {
     if (!item) return;
     if (await copySecret(value)) {
       notify.success("Copied to clipboard", { description: CLIPBOARD_CLEAR_LABEL });
-      reportCredentialEvent(item.id, "copy", name);
+      reportCredentialEvent(item.id, "copy", name, versionId);
     } else {
       notify.error("Couldn't copy to clipboard");
     }
@@ -151,8 +151,8 @@ export function CredentialHistoryDialog({
                         label={f.name}
                         value={f.value}
                         secret={f.isSecret}
-                        onReveal={() => reportCredentialEvent(values.credentialId, "reveal", f.name)}
-                        onCopy={() => void copyField(f.name, f.value)}
+                        onReveal={() => reportCredentialEvent(values.credentialId, "reveal", f.name, values.id)}
+                        onCopy={() => void copyField(f.name, f.value, values.id)}
                       />
                     ))}
                   </dl>

@@ -412,7 +412,7 @@ export async function listCredentialVersions(id) {
        LEFT JOIN auth_users s ON s.id = v.saved_by_user_id
        LEFT JOIN auth_users r ON r.id = v.replaced_by_user_id
       WHERE v.credential_id = $1
-      ORDER BY v.replaced_at DESC, v.id DESC`,
+      ORDER BY v.id DESC`,
     [id]
   );
   return rows.map((r) => ({
@@ -545,7 +545,7 @@ export async function updateCredential(actor, ip, id, input) {
       `DELETE FROM credential_versions
         WHERE credential_id = $1
           AND id NOT IN (SELECT id FROM credential_versions WHERE credential_id = $1
-                          ORDER BY replaced_at DESC, id DESC LIMIT $2)`,
+                          ORDER BY id DESC LIMIT $2)`,
       [id, MAX_VERSIONS]
     );
     await db.query(`DELETE FROM credential_fields WHERE credential_id = $1`, [id]);

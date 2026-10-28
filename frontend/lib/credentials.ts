@@ -174,8 +174,13 @@ export const restoreCredential = (id: number) => guarded(postJSON<{ id: number }
  * Reveal and copy happen in the browser, so the browser reports them. Never
  * blocks the action: a failed report is dropped.
  */
-export function reportCredentialEvent(id: number, action: "reveal" | "copy", fieldName?: string) {
-  void guarded(postJSON<void>(`${BASE}/${id}/audit`, { action, fieldName })).catch(() => {});
+export function reportCredentialEvent(
+  id: number,
+  action: "reveal" | "copy",
+  fieldName?: string,
+  versionId?: number,
+) {
+  void guarded(postJSON<void>(`${BASE}/${id}/audit`, { action, fieldName, versionId })).catch(() => {});
 }
 
 // ---------- vault sign-in ----------

@@ -289,9 +289,16 @@ router.post(
   auditLimit,
   asyncRoute(async (req, res) => {
     const id = parseId(req.params.id, "credential id");
-    const { action, fieldName } = parseClientAudit(req.body);
+    const { action, fieldName, versionId } = parseClientAudit(req.body);
     const projectId = await credentialProjectId(id);
     if (projectId == null) throw notFound("Credential");
+    if (versionId != null) {
+      const { rowCount } = await pool.query(
+        `SELECT 1 FROM credential_versions WHERE id = $1 AND credential_id = $2`,
+        [versionId, id]
+      );
+      if (!rowCount) throw notFound("Version");
+    }
     const { actor, ip } = ctx(req);
     await recordAudit(pool, {
       actor,
@@ -299,7 +306,7 @@ router.post(
       action,
       credentialId: id,
       projectId,
-      detail: fieldName ? { fieldName } : { allFields: true },
+      detail: { ...(fieldName ? { fieldName } : { allFields: true }), ...(versionId != null ? { versionId } : {}) },
     });
     res.status(204).end();
   })
