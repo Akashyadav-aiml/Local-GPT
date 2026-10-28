@@ -2,9 +2,8 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Eye, EyeOff, Shield, UserRound, Sparkles } from "lucide-react";
+import { AlertCircle, Clock, Eye, EyeOff, Loader2, Shield, UserRound } from "lucide-react";
 import clsx from "clsx";
-import { motion } from "framer-motion";
 import { login, LoginMode } from "@/lib/auth";
 import { useAuth } from "@/components/AuthGate";
 
@@ -35,183 +34,166 @@ export default function LoginPage() {
       await reload();
       router.replace("/");
     } catch (e: any) {
-      setErr(e?.body?.error || e?.message || "Login failed.");
+      const msg: string = e?.body?.error || e?.message || "Login failed.";
+      // The backend answers "invalid credentials" for a wrong password and for
+      // a sign-in under the wrong option, on purpose (no role enumeration).
+      setErr(
+        msg === "invalid credentials"
+          ? `Username or password is incorrect, or this isn't ${mode === "admin" ? "an admin" : "an employee"} account.`
+          : msg.charAt(0).toUpperCase() + msg.slice(1),
+      );
     } finally {
       setBusy(false);
     }
   }
 
   const inputCls =
-    "w-full px-3 py-2.5 bg-bg-base text-text-primary placeholder:text-text-disabled border border-border-subtle rounded-lg focus:outline-none focus:border-text-accent transition-colors";
-  const labelCls = "text-xs font-semibold uppercase tracking-wider text-text-tertiary mb-1.5";
-
-  const modeMeta =
-    mode === "admin"
-      ? { title: "Admin sign in", hint: "Full administrative access. Only admin accounts can sign in here." }
-      : { title: "Employee sign in", hint: "Operator access. Admins must use the Admin tab." };
+    "w-full h-11 px-3.5 bg-bg-surface text-[15px] text-text-primary placeholder:text-text-disabled border border-border-subtle rounded-lg outline-none transition-colors focus:border-[color-mix(in_srgb,var(--text-accent)_70%,transparent)] focus:shadow-[var(--focus-ring)]";
+  const labelCls = "block text-sm font-semibold text-text-secondary mb-2";
 
   return (
-    <div className="relative min-h-screen flex items-center justify-center px-6 overflow-hidden">
-      {/* Animated gradient background */}
-      <div aria-hidden className="absolute inset-0 -z-10">
-        <div className="absolute inset-0 bg-gradient-to-br from-bg-base via-bg-base to-bg-surface" />
-        <motion.div
-          initial={{ opacity: 0.6 }}
-          animate={{ opacity: [0.4, 0.7, 0.4] }}
-          transition={{ duration: 8, repeat: Infinity, ease: "easeInOut" }}
-          className="absolute -top-32 -left-32 w-[520px] h-[520px] rounded-full blur-3xl"
-          style={{ background: "radial-gradient(closest-side, var(--text-accent) 0%, transparent 70%)", opacity: 0.18 }}
-        />
-        <motion.div
-          initial={{ opacity: 0.4 }}
-          animate={{ opacity: [0.3, 0.6, 0.3] }}
-          transition={{ duration: 10, repeat: Infinity, ease: "easeInOut", delay: 1 }}
-          className="absolute -bottom-40 -right-32 w-[600px] h-[600px] rounded-full blur-3xl"
-          style={{ background: "radial-gradient(closest-side, var(--text-accent) 0%, transparent 70%)", opacity: 0.12 }}
-        />
-        <div className="absolute inset-0 [background-image:radial-gradient(rgba(255,255,255,0.04)_1px,transparent_1px)] [background-size:24px_24px]" />
-      </div>
-
-      <motion.div
-        initial={{ opacity: 0, y: 12, scale: 0.98 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={{ duration: 0.3, ease: "easeOut" }}
-        className="w-full max-w-md"
-      >
-        {/* Brand mark */}
-        <div className="flex items-center justify-center gap-2 mb-6">
+    <div className="min-h-dvh flex flex-col bg-bg-base border-t-[3px] border-text-accent">
+      <header className="app-safe-top flex min-h-16 shrink-0 items-center justify-between border-b border-border-subtle px-6 sm:px-10">
+        <div className="flex items-center gap-2.5">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src="/icons/icon.jpg"
-            alt="4XBO Support"
-            className="w-9 h-9 rounded-lg object-cover"
-          />
-          <div className="text-lg font-semibold text-text-primary tracking-tight">4XBO Support</div>
+          <img src="/icons/icon.jpg" alt="" className="h-8 w-8 rounded-md object-cover" />
+          <span className="text-[15px] font-semibold tracking-tight text-text-primary">4XBO Support</span>
         </div>
+        <span className="text-xs font-medium text-text-tertiary">Internal operations portal</span>
+      </header>
 
-        <form
-          onSubmit={submit}
-          className="bg-bg-surface/80 backdrop-blur-xl border border-border-subtle rounded-2xl p-7 space-y-5 shadow-2xl"
-        >
-          <div>
-            <h1 className="text-2xl font-semibold text-text-primary tracking-tight">{modeMeta.title}</h1>
-            <div className="flex items-center gap-1.5 text-[11px] text-text-accent uppercase tracking-[0.18em] font-medium mt-1.5">
-              <Sparkles size={11} />
-              Operations Portal · Internal use
-            </div>
-            <p className="text-sm text-text-tertiary mt-2">{modeMeta.hint}</p>
-          </div>
+      <main className="flex flex-1 items-center justify-center px-6 py-12">
+        <div className="w-full max-w-[400px]">
+          <h1 className="text-[2rem] font-semibold leading-tight tracking-[-0.02em] text-text-primary">Sign in</h1>
+          <p className="mt-2 text-[15px] text-text-tertiary">
+            {mode === "admin"
+              ? "Admin accounts only. Operators sign in as Employee."
+              : "Use the username and password from your admin."}
+          </p>
 
           {reasonMessage && (
-            <motion.div
-              initial={{ opacity: 0, y: -4 }}
-              animate={{ opacity: 1, y: 0 }}
-              className="text-sm text-text-accent bg-[var(--gold-hover)] border border-border-subtle rounded-lg px-3 py-2"
-            >
+            <div className="mt-6 flex items-start gap-2.5 rounded-lg border border-border-subtle bg-bg-surface px-3.5 py-3 text-sm text-text-secondary">
+              <Clock size={16} className="mt-0.5 shrink-0 text-text-accent" aria-hidden />
               {reasonMessage}
-            </motion.div>
+            </div>
           )}
 
-          <div
-            role="tablist"
-            aria-label="Sign-in mode"
-            className="grid grid-cols-2 gap-1 p-1 bg-bg-base border border-border-subtle rounded-lg"
-          >
-            <ModeTab
-              active={mode === "employee"}
-              onClick={() => {
-                setMode("employee");
-                setErr(null);
-              }}
-              Icon={UserRound}
-              label="Employee"
-            />
-            <ModeTab
-              active={mode === "admin"}
-              onClick={() => {
-                setMode("admin");
-                setErr(null);
-              }}
-              Icon={Shield}
-              label="Admin"
-            />
-          </div>
+          <form onSubmit={submit} className="mt-8 space-y-5">
+            <div>
+              <span id="login-mode" className={labelCls}>
+                Sign in as
+              </span>
+              <div
+                role="radiogroup"
+                aria-labelledby="login-mode"
+                className="grid grid-cols-2 gap-1 rounded-lg border border-border-subtle bg-bg-surface p-1"
+              >
+                <ModeOption
+                  active={mode === "employee"}
+                  onClick={() => {
+                    setMode("employee");
+                    setErr(null);
+                  }}
+                  Icon={UserRound}
+                  label="Employee"
+                />
+                <ModeOption
+                  active={mode === "admin"}
+                  onClick={() => {
+                    setMode("admin");
+                    setErr(null);
+                  }}
+                  Icon={Shield}
+                  label="Admin"
+                />
+              </div>
+            </div>
 
-          <label className="block">
-            <div className={labelCls}>Username</div>
-            <input
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              autoComplete="username"
-              required
-              className={inputCls}
-              placeholder="your.username"
-            />
-          </label>
-          <label className="block">
-            <div className={labelCls}>Password</div>
-            <div className="relative">
+            <div>
+              <label htmlFor="login-username" className={labelCls}>
+                Username
+              </label>
               <input
-                type={showPw ? "text" : "password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="current-password"
+                id="login-username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
                 required
-                className={inputCls + " pr-10"}
-                placeholder="••••••••••••"
+                className={inputCls}
+                placeholder="your.username"
               />
-              <button
-                type="button"
-                onClick={() => setShowPw((v) => !v)}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-text-tertiary hover:text-text-primary transition-colors"
-                aria-label={showPw ? "hide password" : "show password"}
-                tabIndex={-1}
-              >
-                {showPw ? <EyeOff size={16} /> : <Eye size={16} />}
-              </button>
             </div>
-          </label>
 
-          {err && (
-            <motion.div
-              initial={{ opacity: 0, y: -4 }}
-              animate={{ opacity: 1, y: 0 }}
-              className="text-sm text-status-offline bg-status-offline/10 border border-status-offline/20 rounded-lg px-3 py-2"
+            <div>
+              <div className="mb-2 flex items-baseline justify-between">
+                <label htmlFor="login-password" className="text-sm font-semibold text-text-secondary">
+                  Password
+                </label>
+                {mode === "admin" && (
+                  <Link
+                    href="/forgot-password"
+                    className="text-[13px] font-medium text-text-tertiary transition-colors hover:text-text-primary"
+                  >
+                    Forgot password?
+                  </Link>
+                )}
+              </div>
+              <div className="relative">
+                <input
+                  id="login-password"
+                  type={showPw ? "text" : "password"}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="current-password"
+                  required
+                  className={inputCls + " pr-11"}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPw((v) => !v)}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-text-tertiary transition-colors hover:text-text-primary"
+                  aria-label={showPw ? "Hide password" : "Show password"}
+                  tabIndex={-1}
+                >
+                  {showPw ? <EyeOff size={17} /> : <Eye size={17} />}
+                </button>
+              </div>
+            </div>
+
+            {err && (
+              <p role="alert" className="flex items-start gap-2 text-sm text-status-offline">
+                <AlertCircle size={16} className="mt-0.5 shrink-0" aria-hidden />
+                {err}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-text-accent text-[15px] font-semibold text-bg-base transition-opacity duration-200 hover:opacity-90 disabled:opacity-60"
             >
-              {err}
-            </motion.div>
-          )}
+              {busy && <Loader2 size={16} className="animate-spin" aria-hidden />}
+              {busy ? "Signing in…" : "Sign in"}
+            </button>
+          </form>
 
-          <motion.button
-            type="submit"
-            disabled={busy}
-            whileTap={{ scale: 0.99 }}
-            className="w-full bg-text-accent hover:opacity-90 text-bg-base py-2.5 rounded-lg font-semibold disabled:opacity-60 transition-opacity"
-          >
-            {busy ? "Signing in…" : `Sign in as ${mode}`}
-          </motion.button>
-
-          {mode === "admin" && (
-            <div className="text-center pt-1">
-              <Link
-                href="/forgot-password"
-                className="text-xs text-text-tertiary hover:text-text-primary transition-colors"
-              >
-                Forgot password?
-              </Link>
-            </div>
-          )}
-        </form>
-
-        <div className="text-center text-[11px] text-text-tertiary mt-5">
-          Protected internal portal · {new Date().getFullYear()}
+          <p className="mt-8 border-t border-border-subtle pt-5 text-[13px] leading-relaxed text-text-tertiary">
+            Every sign-in is recorded with its IP address. Repeated wrong passwords lock the account for a while.
+          </p>
         </div>
-      </motion.div>
+      </main>
+
+      <footer className="flex shrink-0 items-center justify-between border-t border-border-subtle px-6 py-4 text-xs text-text-tertiary sm:px-10">
+        <span>© {new Date().getFullYear()} 4XBO</span>
+        <span>Authorised staff only</span>
+      </footer>
     </div>
   );
 }
 
-function ModeTab({
+function ModeOption({
   active,
   onClick,
   Icon,
@@ -225,17 +207,17 @@ function ModeTab({
   return (
     <button
       type="button"
-      role="tab"
-      aria-selected={active}
+      role="radio"
+      aria-checked={active}
       onClick={onClick}
       className={clsx(
-        "flex items-center justify-center gap-2 px-3 py-2 text-sm font-medium rounded-md transition-colors",
+        "flex h-9 items-center justify-center gap-2 rounded-md text-sm font-semibold transition-colors duration-200",
         active
-          ? "bg-text-accent text-bg-base"
-          : "text-text-secondary hover:bg-bg-elevated hover:text-text-primary",
+          ? "bg-bg-elevated text-text-primary"
+          : "text-text-tertiary hover:text-text-primary",
       )}
     >
-      <Icon size={14} />
+      <Icon size={15} className={clsx(active && "text-text-accent")} aria-hidden />
       {label}
     </button>
   );
