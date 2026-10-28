@@ -137,11 +137,11 @@ export function CredentialAccordionItem({
         </button>
       </div>
       {open && (
-        <div id={panelId} className="border-t border-border-subtle px-4 py-3">
+        <div id={panelId} className="px-4 pb-4 sm:px-6 sm:pb-5">
           {loading ? (
-            <div className="space-y-2 animate-pulse" aria-label="Loading fields">
+            <div className="space-y-2.5 animate-pulse" aria-label="Loading fields">
               {Array.from({ length: Math.min(item.fieldCount || 1, 4) }, (_, i) => (
-                <div key={i} className="h-5 rounded bg-bg-elevated" />
+                <div key={i} className="h-[72px] rounded-lg bg-bg-elevated" />
               ))}
             </div>
           ) : error ? (
@@ -152,23 +152,16 @@ export function CredentialAccordionItem({
               </button>
             </p>
           ) : credential ? (
-            <dl className="divide-y divide-[var(--border-subtle)]">
+            <dl className="space-y-2.5">
               {credential.fields.map((f) => (
-                <div
+                <SecretValue
                   key={f.id}
-                  className="grid grid-cols-1 sm:grid-cols-[minmax(140px,220px)_1fr] sm:items-center gap-x-6 gap-y-1 py-3"
-                >
-                  <dt className="text-sm font-medium text-text-secondary break-words">{f.name}</dt>
-                  <dd className="min-w-0">
-                    <SecretValue
-                      label={f.name}
-                      value={f.value}
-                      secret={f.isSecret}
-                      onReveal={() => reportCredentialEvent(credential.id, "reveal", f.name)}
-                      onCopy={() => void copyField(f.name, f.value)}
-                    />
-                  </dd>
-                </div>
+                  label={f.name}
+                  value={f.value}
+                  secret={f.isSecret}
+                  onReveal={() => reportCredentialEvent(credential.id, "reveal", f.name)}
+                  onCopy={() => void copyField(f.name, f.value)}
+                />
               ))}
             </dl>
           ) : null}
