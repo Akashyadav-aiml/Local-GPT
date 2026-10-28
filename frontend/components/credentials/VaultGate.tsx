@@ -264,9 +264,6 @@ function SignIn({
             {busy ? "Checking…" : setup ? "Verify" : "Unlock"}
           </button>
 
-          {!setup && (
-            <p className="text-center text-[12px] text-text-tertiary">Lost your phone? Ask an admin to reset.</p>
-          )}
         </form>
       )}
     </div>
