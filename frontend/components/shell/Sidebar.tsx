@@ -47,6 +47,7 @@ type NavItem = {
 const TOP_NAV: NavItem[] = [
   { href: "/credentials", label: "Credentials", icon: Lock, visible: canAccessCredentials },
   { href: "/meetings", label: "Meetings", icon: CalendarClock },
+  { href: "/employees", label: "Employees", icon: Users },
 ];
 // Everything else is pinned to the bottom of the sidebar.
 // Chat Tags (/admin/tags) and Canned Replies (/settings/canned-replies) are
@@ -54,7 +55,6 @@ const TOP_NAV: NavItem[] = [
 // The routes, pages, APIs, DB tables, and permissions are all left intact and
 // still reachable by URL; this is a navigation-visibility change only.
 const BOTTOM_NAV: NavItem[] = [
-  { href: "/employees", label: "Employees", icon: Users },
   { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
   { href: "/admin/agent-performance", label: "Agent Performance", icon: BarChart3, adminOnly: true },
   // Admin-only, like /api/whatsapp/{resync,recover} (requireRole admin + CSRF).
