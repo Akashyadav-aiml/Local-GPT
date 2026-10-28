@@ -207,11 +207,8 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
           >
             <Avatar initials={initials} src={user.photoUrl} />
             <div className="hidden sm:block text-left">
-              <div className="text-sm font-medium text-text-primary leading-tight truncate max-w-[140px]">
+              <div className="text-sm font-medium text-text-primary leading-tight truncate max-w-[200px]">
                 {user.displayName || user.username}
-              </div>
-              <div className="text-[11px] text-text-tertiary capitalize leading-tight">
-                {user.role}
               </div>
             </div>
             <ChevronDown size={14} className="text-text-tertiary hidden sm:block" />
