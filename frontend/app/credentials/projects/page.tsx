@@ -149,7 +149,7 @@ export default function ProjectsPage() {
         </div>
         <div className="flex items-center gap-2 w-full sm:w-auto">
           {allowed && projects.length > 0 && (
-            <div className="flex items-center bg-bg-surface border border-border-subtle rounded-lg px-3 flex-1 sm:w-72">
+            <div className="flex items-center bg-bg-surface border border-border-subtle rounded-lg px-3 flex-1 min-w-0 sm:w-72">
               <Search size={14} className="text-text-tertiary shrink-0" aria-hidden />
               <input
                 type="search"
@@ -157,12 +157,16 @@ export default function ProjectsPage() {
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search projects or modules"
                 aria-label="Search projects or modules"
-                className="bg-transparent flex-1 px-2 py-2 text-sm text-text-primary outline-none focus-visible:shadow-none placeholder:text-text-disabled"
+                className="bg-transparent flex-1 min-w-0 w-full px-2 py-2 text-sm text-text-primary outline-none focus-visible:shadow-none placeholder:text-text-disabled"
               />
             </div>
           )}
           {state.kind === "ready" && (
-            <button type="button" onClick={() => setEditing({ open: true, project: null })} className={primaryButton}>
+            <button
+              type="button"
+              onClick={() => setEditing({ open: true, project: null })}
+              className={`${primaryButton} shrink-0 whitespace-nowrap`}
+            >
               <Plus size={15} aria-hidden /> New Project
             </button>
           )}

@@ -427,7 +427,7 @@ function Segmented<T extends string>({
     <div
       role="group"
       aria-label={label}
-      className="inline-flex max-w-full overflow-x-auto p-1 rounded-xl border border-border-subtle bg-bg-surface"
+      className="inline-flex flex-wrap max-w-full gap-0.5 p-1 rounded-xl border border-border-subtle bg-bg-surface"
     >
       {options.map(([v, text, n]) => (
         <button

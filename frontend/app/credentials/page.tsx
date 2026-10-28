@@ -79,7 +79,7 @@ export default function CredentialsPage() {
         </div>
         <div className="flex items-center gap-2 w-full sm:w-auto">
           {allowed && total > 0 && (
-            <div className="flex items-center bg-bg-surface border border-border-subtle rounded-lg px-3 flex-1 sm:w-72">
+            <div className="flex items-center bg-bg-surface border border-border-subtle rounded-lg px-3 flex-1 min-w-0 sm:w-72">
               <Search size={14} className="text-text-tertiary shrink-0" aria-hidden />
               <input
                 type="search"
@@ -87,13 +87,20 @@ export default function CredentialsPage() {
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search projects"
                 aria-label="Search projects"
-                className="bg-transparent flex-1 px-2 py-2 text-sm text-text-primary outline-none focus-visible:shadow-none placeholder:text-text-disabled"
+                className="bg-transparent flex-1 min-w-0 w-full px-2 py-2 text-sm text-text-primary outline-none focus-visible:shadow-none placeholder:text-text-disabled"
               />
             </div>
           )}
           {canExport && total > 0 && (
-            <button type="button" onClick={() => setExporting(true)} className={`${secondaryButton} h-10 shrink-0`}>
-              <FileLock2 size={15} aria-hidden /> Download PDF
+            <button
+              type="button"
+              onClick={() => setExporting(true)}
+              aria-label="Download PDF"
+              className={`${secondaryButton} h-10 shrink-0 whitespace-nowrap`}
+            >
+              <FileLock2 size={15} aria-hidden />
+              <span className="sm:hidden">PDF</span>
+              <span className="hidden sm:inline">Download PDF</span>
             </button>
           )}
         </div>

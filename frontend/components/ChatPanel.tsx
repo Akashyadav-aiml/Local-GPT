@@ -4344,8 +4344,10 @@ function MediaSlot({
   return (
     <div className="flex items-center gap-2.5 rounded-md p-2 mb-1 bg-wa-panel">
       <Icon size={18} className="text-wa-text shrink-0" />
-      <span className="text-[13px] truncate max-w-[180px] text-wa-text">{label}</span>
-      <div className="ml-auto flex gap-1">
+      {/* min-w-0 + flex-1: a long file name truncates instead of squeezing
+          the buttons into two lines on a narrow phone bubble. */}
+      <span className="text-[13px] truncate min-w-0 flex-1 text-wa-text">{label}</span>
+      <div className="flex shrink-0 gap-1 whitespace-nowrap">
         {playable && (
           <button
             onClick={() => setLoaded(true)}

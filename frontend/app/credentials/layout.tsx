@@ -153,11 +153,12 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
                     href={href}
                     aria-current={active ? "page" : undefined}
                     className={clsx(
-                      "flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-3 sm:px-4 h-10 rounded-lg text-sm font-semibold whitespace-nowrap transition-colors duration-200",
+                      // Phones: icon over label so all four tabs fit without scrolling.
+                      "flex-1 sm:flex-none inline-flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-1.5 sm:px-4 py-1.5 sm:py-0 sm:h-10 rounded-lg text-[11px] sm:text-sm font-semibold whitespace-nowrap transition-colors duration-200",
                       active ? "bg-bg-elevated text-text-primary" : "text-text-tertiary hover:text-text-primary",
                     )}
                   >
-                    <Icon size={16} className={clsx(active && "text-text-accent")} aria-hidden />
+                    <Icon size={16} className={clsx("shrink-0", active && "text-text-accent")} aria-hidden />
                     {label}
                   </Link>
                 );

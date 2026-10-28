@@ -159,9 +159,9 @@ export default function AgentPerformancePage() {
   }
 
   return (
-    <div className="max-w-5xl mx-auto px-6 py-8">
-      <div className="flex items-end justify-between mb-6 pb-3 border-b border-border-subtle gap-3">
-        <div>
+    <div className="max-w-5xl mx-auto px-4 md:px-6 py-6 md:py-8">
+      <div className="flex flex-wrap items-end justify-between mb-6 pb-3 border-b border-border-subtle gap-3">
+        <div className="min-w-0 basis-full sm:basis-auto sm:flex-1">
           <h1 className="text-2xl font-semibold text-text-primary tracking-tight">
             Agent performance
           </h1>
@@ -215,7 +215,9 @@ export default function AgentPerformancePage() {
         <div className="px-4 py-3 border-b border-border-subtle text-sm font-semibold text-text-primary">
           Agent leaderboard ({days} days)
         </div>
-        <table className="w-full text-[13px]">
+        {/* Seven columns: scroll sideways on phones instead of pushing the page wide. */}
+        <div className="overflow-x-auto">
+        <table className="w-full min-w-[640px] text-[13px] [&_th]:whitespace-nowrap">
           <thead className="text-[11px] uppercase tracking-wider text-text-tertiary bg-bg-elevated/40">
             <tr>
               <th className="px-4 py-2 text-left">Agent</th>
@@ -232,7 +234,7 @@ export default function AgentPerformancePage() {
               <tr>
                 <td
                   colSpan={7}
-                  className="px-4 py-6 text-center text-text-tertiary"
+                  className="px-4 py-6 text-left sm:text-center text-text-tertiary"
                 >
                   No agent activity in the selected range.
                 </td>
@@ -267,6 +269,7 @@ export default function AgentPerformancePage() {
             )}
           </tbody>
         </table>
+        </div>
       </div>
     </div>
   );

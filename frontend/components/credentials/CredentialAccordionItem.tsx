@@ -16,7 +16,7 @@ import { CredentialHistoryDialog } from "./CredentialHistoryDialog";
 import { SecretValue } from "./SecretValue";
 
 const iconButton =
-  "p-2 rounded-md text-text-tertiary hover:bg-bg-elevated hover:text-text-primary transition-colors disabled:opacity-50";
+  "p-1.5 sm:p-2 rounded-md text-text-tertiary hover:bg-bg-elevated hover:text-text-primary transition-colors disabled:opacity-50";
 
 /**
  * Collapsed: summary + field count + actions. Expanding fetches the values
@@ -91,22 +91,28 @@ export function CredentialAccordionItem({
 
   return (
     <li className="rounded-xl border border-border-subtle bg-bg-surface">
-      <div className="flex items-center gap-1 pr-2">
+      <div className="flex items-center gap-0.5 sm:gap-1 pr-1.5 sm:pr-2">
         <button
           type="button"
           onClick={toggle}
           aria-expanded={open}
           aria-controls={panelId}
-          className="flex-1 min-w-0 flex items-center gap-3 px-5 py-4 text-left rounded-xl"
+          className="flex-1 min-w-0 flex items-center gap-2 sm:gap-3 pl-3 pr-1 sm:px-5 py-3.5 sm:py-4 text-left rounded-xl"
         >
           <ChevronRight
             size={18}
             aria-hidden
             className={clsx("shrink-0 text-text-tertiary transition-transform", open && "rotate-90")}
           />
-          <span className="min-w-0 truncate text-base font-semibold text-text-primary tracking-tight">{item.summary}</span>
-          <span className="shrink-0 text-sm text-text-tertiary">
-            {item.fieldCount} {item.fieldCount === 1 ? "field" : "fields"}
+          {/* Phones: the name gets two lines and the count moves under it, so
+              the four action buttons don't squeeze it to a few letters. */}
+          <span className="min-w-0 flex flex-col sm:flex-row sm:items-center sm:gap-3">
+            <span className="min-w-0 line-clamp-2 sm:line-clamp-none sm:truncate text-[15px] sm:text-base font-semibold leading-snug text-text-primary tracking-tight">
+              {item.summary}
+            </span>
+            <span className="shrink-0 text-xs sm:text-sm text-text-tertiary">
+              {item.fieldCount} {item.fieldCount === 1 ? "field" : "fields"}
+            </span>
           </span>
         </button>
         <button
@@ -144,7 +150,7 @@ export function CredentialAccordionItem({
           onClick={() => onDelete(item)}
           aria-label={`Delete ${item.summary}`}
           title="Delete"
-          className="p-2 rounded-md text-status-offline hover:bg-bg-elevated transition-colors"
+          className="p-1.5 sm:p-2 rounded-md text-status-offline hover:bg-bg-elevated transition-colors"
         >
           <Trash2 size={18} />
         </button>
