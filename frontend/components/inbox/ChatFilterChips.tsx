@@ -3,14 +3,21 @@
 /**
  * WhatsApp-style chips under the chat search: All, Unread, Groups, then the
  * user's own lists and "+" to make one. Counts are unread chats, as in
- * WhatsApp (Groups counts groups with unread messages). The active custom
- * list shows a pencil to edit it; right-click works too.
+ * WhatsApp (Groups counts groups with unread messages).
+ *
+ * A list chip selects on a tap. A double tap (or double-click) shows a pencil
+ * on it, and the pencil opens the edit dialog; right-click opens it directly.
+ * Double taps are detected from click timing because mobile browsers don't
+ * reliably send dblclick.
  */
 
+import { useRef, useState } from "react";
 import { Pencil, Plus } from "lucide-react";
 import clsx from "clsx";
 
 import type { ChatList } from "@/lib/chat-lists";
+
+const DOUBLE_TAP_MS = 350;
 
 export type ChipFilter = { kind: "all" } | { kind: "unread" } | { kind: "groups" } | { kind: "list"; id: number };
 
@@ -45,6 +52,23 @@ export function ChatFilterChips({
     { kind: "groups", label: "Groups", count: unreadGroupCount },
   ];
 
+  // The list chip that was double-tapped and now shows its pencil.
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const lastTap = useRef<{ id: number; at: number } | null>(null);
+
+  function tapList(l: ChatList) {
+    const now = Date.now();
+    const prev = lastTap.current;
+    lastTap.current = { id: l.id, at: now };
+    onChange({ kind: "list", id: l.id });
+    if (prev && prev.id === l.id && now - prev.at < DOUBLE_TAP_MS) {
+      setEditingId(l.id);
+      lastTap.current = null;
+    } else if (editingId !== l.id) {
+      setEditingId(null);
+    }
+  }
+
   return (
     <div
       role="toolbar"
@@ -58,7 +82,10 @@ export function ChatFilterChips({
             key={b.kind}
             type="button"
             aria-pressed={on}
-            onClick={() => onChange({ kind: b.kind })}
+            onClick={() => {
+              setEditingId(null);
+              onChange({ kind: b.kind });
+            }}
             className={clsx(chip, on ? active : idle)}
           >
             {b.label}
@@ -68,24 +95,39 @@ export function ChatFilterChips({
       })}
       {lists.map((l) => {
         const on = value.kind === "list" && value.id === l.id;
+        const editing = on && editingId === l.id;
         const count = listUnread(l);
         return (
-          <button
-            key={l.id}
-            type="button"
-            aria-pressed={on}
-            onClick={() => (on ? onEditList(l) : onChange({ kind: "list", id: l.id }))}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              onEditList(l);
-            }}
-            title={on ? `Edit ${l.name}` : l.name}
-            className={clsx(chip, "max-w-[180px]", on ? active : idle)}
-          >
-            <span className="truncate">{l.name}</span>
-            {count > 0 && <span className="text-[12px] text-wa-text-muted">{count}</span>}
-            {on && <Pencil size={12} className="shrink-0 text-wa-text-muted" aria-hidden />}
-          </button>
+          <span key={l.id} className={clsx(chip, "max-w-[200px]", on ? active : idle, editing && "!pr-1.5")}>
+            <button
+              type="button"
+              aria-pressed={on}
+              onClick={() => tapList(l)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                onEditList(l);
+              }}
+              title={l.name}
+              className="flex min-w-0 items-center gap-1.5"
+            >
+              <span className="truncate">{l.name}</span>
+              {count > 0 && <span className="text-[12px] text-wa-text-muted">{count}</span>}
+            </button>
+            {editing && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingId(null);
+                  onEditList(l);
+                }}
+                aria-label={`Edit ${l.name}`}
+                title={`Edit ${l.name}`}
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-wa-text-muted transition-colors hover:bg-wa-hover hover:text-wa-text"
+              >
+                <Pencil size={13} />
+              </button>
+            )}
+          </span>
         );
       })}
       <button
