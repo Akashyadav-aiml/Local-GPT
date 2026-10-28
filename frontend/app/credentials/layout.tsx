@@ -11,10 +11,11 @@
  * authenticator (their own included) without unlocking.
  */
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import clsx from "clsx";
-import { Activity, FolderKanban, Lock, UserCog } from "lucide-react";
+import { Activity, FolderKanban, Lock, PanelLeftClose, PanelLeftOpen, UserCog } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
 import { VaultGate } from "@/components/credentials/VaultGate";
 import { VaultProvider, useVault } from "@/components/credentials/VaultProvider";
@@ -29,6 +30,7 @@ const SECTIONS = [
 ] as const;
 
 const ACCESS = "/credentials/access";
+const RAIL_KEY = "credentials-rail-collapsed";
 
 export default function CredentialsLayout({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
@@ -57,24 +59,52 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
   // isn't a portal admin unlocks first.
   const gated = !(portalAdmin && path.startsWith(ACCESS));
   const unlocked = !!status?.unlocked;
+  const [collapsed, setCollapsed] = useState(false);
+
+  // Read after mount: the server render has no localStorage.
+  useEffect(() => {
+    setCollapsed(window.localStorage.getItem(RAIL_KEY) === "1");
+  }, []);
+
+  function toggleRail() {
+    const next = !collapsed;
+    setCollapsed(next);
+    window.localStorage.setItem(RAIL_KEY, next ? "1" : "0");
+  }
 
   return (
     <div className="lg:flex min-h-full">
       <nav
         aria-label="Credentials sections"
-        className="hidden lg:flex lg:flex-col w-60 shrink-0 border-r border-border-subtle bg-bg-surface px-3 py-6 sticky top-0 self-start h-[calc(100dvh-3.5rem)]"
+        className={clsx(
+          "hidden lg:flex lg:flex-col shrink-0 border-r border-border-subtle bg-bg-surface py-6 sticky top-0 self-start h-[calc(100dvh-3.5rem)] transition-[width] duration-200",
+          collapsed ? "w-[72px] px-2" : "w-60 px-3",
+        )}
       >
-        <div className="mb-5 flex items-center gap-3 px-3">
-          <span
-            aria-hidden
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-text-accent text-bg-base"
+        <div className={clsx("mb-5 flex items-center gap-3", collapsed ? "justify-center" : "px-3")}>
+          {!collapsed && (
+            <>
+              <span
+                aria-hidden
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-text-accent text-bg-base"
+              >
+                <Lock size={17} strokeWidth={2.2} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-semibold tracking-tight text-text-primary">Vault</p>
+                <p className="text-xs text-text-tertiary">{unlocked ? "Unlocked" : "Locked"}</p>
+              </div>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={toggleRail}
+            aria-label={collapsed ? "Expand Credentials menu" : "Collapse Credentials menu"}
+            title={collapsed ? "Expand menu" : "Collapse menu"}
+            className="shrink-0 rounded-md p-1.5 text-text-tertiary transition-colors hover:bg-bg-elevated hover:text-text-primary"
           >
-            <Lock size={17} strokeWidth={2.2} />
-          </span>
-          <div className="min-w-0">
-            <p className="text-sm font-semibold tracking-tight text-text-primary">Vault</p>
-            <p className="text-xs text-text-tertiary">{unlocked ? "Unlocked" : "Locked"}</p>
-          </div>
+            {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+          </button>
         </div>
         <ul className="space-y-1">
           {sections.map(({ href, label, icon: Icon }) => {
@@ -84,8 +114,11 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
                 <Link
                   href={href}
                   aria-current={active ? "page" : undefined}
+                  aria-label={collapsed ? label : undefined}
+                  title={collapsed ? label : undefined}
                   className={clsx(
-                    "relative flex items-center gap-3 h-11 px-3 rounded-lg text-[15px] font-semibold transition-colors duration-200",
+                    "relative flex items-center gap-3 h-11 rounded-lg text-[15px] font-semibold transition-colors duration-200",
+                    collapsed ? "justify-center" : "px-3",
                     active
                       ? "bg-bg-elevated text-text-primary"
                       : "text-text-tertiary hover:bg-bg-elevated hover:text-text-primary",
@@ -100,7 +133,7 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
                     className={clsx("shrink-0", active && "text-text-accent")}
                     aria-hidden
                   />
-                  {label}
+                  {!collapsed && label}
                 </Link>
               </li>
             );
