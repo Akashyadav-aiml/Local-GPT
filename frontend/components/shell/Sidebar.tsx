@@ -38,13 +38,20 @@ type NavItem = {
   visible?: (role: Role) => boolean;
 };
 
-// Nav stripped for WhatsApp-only demo. Restore the full nav from git history
-// when the portal is reopened. WhatsApp button below stays.
+// Top of the sidebar, under Chat. Meetings is the Google Meet scheduler
+// (/meetings frames Meet Scheduler at /meet); every user has their own
+// dashboard there, so it is not adminOnly. Credentials holds client logins,
+// so viewers don't get the link (the API refuses them too).
+const TOP_NAV: NavItem[] = [
+  { href: "/credentials", label: "Credentials", icon: Lock, visible: canAccessCredentials },
+  { href: "/meetings", label: "Meetings", icon: CalendarClock },
+];
+// Everything else is pinned to the bottom of the sidebar.
 // Chat Tags (/admin/tags) and Canned Replies (/settings/canned-replies) are
 // intentionally NOT listed here — they were removed from navigation per request.
 // The routes, pages, APIs, DB tables, and permissions are all left intact and
 // still reachable by URL; this is a navigation-visibility change only.
-const MENU: NavItem[] = [
+const BOTTOM_NAV: NavItem[] = [
   { href: "/employees", label: "Employees", icon: Users },
   { href: "/settings/notifications", label: "Notifications", icon: Bell },
   { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
@@ -56,16 +63,6 @@ const MENU: NavItem[] = [
   { href: "/sync", label: "Sync & Recovery", icon: RefreshCw },
   { href: "/news-bot", label: "Forex News", icon: Newspaper, adminOnly: true },
   { href: "/apps", label: "Download Apps", icon: Download },
-];
-const NAV: NavItem[] = [];
-const ADMIN_NAV: NavItem[] = [];
-// Pinned to the bottom of the sidebar, under the main menu. Meetings is the
-// Google Meet scheduler (/meetings frames Meet Scheduler at /meet); every user
-// has their own dashboard there, so it is not adminOnly. Credentials holds
-// client logins, so viewers don't get the link (the API refuses them too).
-const BOTTOM_NAV: NavItem[] = [
-  { href: "/credentials", label: "Credentials", icon: Lock, visible: canAccessCredentials },
-  { href: "/meetings", label: "Meetings", icon: CalendarClock },
 ];
 
 const STORAGE_KEY = "portal-sidebar-collapsed";
@@ -98,11 +95,7 @@ export function Sidebar({
     }
   }
 
-  const items = [
-    ...NAV,
-    ...MENU.filter((it) => !it.adminOnly || isAdmin),
-    ...(isAdmin ? ADMIN_NAV : []),
-  ];
+  const shown = (it: NavItem) => (!it.adminOnly || isAdmin) && (!it.visible || it.visible(role));
 
   function isActive(it: NavItem): boolean {
     if (it.match) return it.match(path);
@@ -154,7 +147,7 @@ export function Sidebar({
           />
         )}
       </Link>
-      {items.map(navLink)}
+      {TOP_NAV.filter(shown).map(navLink)}
     </>
   );
 
@@ -188,8 +181,8 @@ export function Sidebar({
   }
 
   const renderBottom = (
-    <div className="shrink-0 px-2 py-3 space-y-1 border-t border-border-subtle">
-      {BOTTOM_NAV.filter((it) => !it.visible || it.visible(role)).map(navLink)}
+    <div className="shrink-0 max-h-[55%] overflow-y-auto px-2 py-3 space-y-1 border-t border-border-subtle">
+      {BOTTOM_NAV.filter(shown).map(navLink)}
     </div>
   );
 
