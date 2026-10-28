@@ -3,9 +3,8 @@
 //   GET    /projects                       projects + live credential counts
 //   POST   /projects                       create a project (any role)
 //   PATCH  /projects/:projectId            rename / set active|inactive / tags (any role)
-//   DELETE /projects/:projectId            soft delete, with its credentials (any role; only admins restore)
-//   GET    /projects/deleted               admin: soft-deleted projects
-//   POST   /projects/:projectId/restore    admin: undo a project delete
+//   GET    /projects/deleted               admin: projects deleted before project delete was removed
+//   POST   /projects/:projectId/restore    admin: restore one of those
 //   GET    /projects/:projectId            project + credential summaries (no values)
 //   GET    /projects/:projectId/deleted    admin: soft-deleted credentials
 //   POST   /projects/:projectId            create a credential
@@ -55,7 +54,6 @@ import {
   restoreCredential,
   restoreProject,
   softDeleteCredential,
-  softDeleteProject,
   updateCredential,
   updateProject,
 } from "./db.js";
@@ -150,17 +148,6 @@ router.patch(
     const project = await updateProject(actor, ip, id, parseProjectInput(req.body, { partial: true }));
     if (!project) throw notFound("Project");
     res.json(project);
-  })
-);
-
-router.delete(
-  "/projects/:projectId",
-  requireCsrf(),
-  asyncRoute(async (req, res) => {
-    const id = parseId(req.params.projectId, "project id");
-    const { actor, ip } = ctx(req);
-    if (!(await softDeleteProject(actor, ip, id))) throw notFound("Project");
-    res.status(204).end();
   })
 );
 

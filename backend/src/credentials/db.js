@@ -1,6 +1,7 @@
 // Credentials — client logins (RDP, MT5 manager, CRM…) grouped by project.
 //
-//   credential_projects     a client/project; active or inactive; soft-deleted via deleted_at
+//   credential_projects     a client/project; active or inactive. Never deleted: deleted_at is set
+//                           only on rows deleted before that was removed, and an admin restores them
 //   credentials             one login set; soft-deleted via deleted_at
 //   credential_fields       name + AES-256-GCM value (own IV + tag per value)
 //   credential_audit_logs   who viewed / revealed / copied / changed what
@@ -27,7 +28,7 @@ export const AUDIT_ACTIONS = [
   "restore",
   "project_create",
   "project_update",
-  "project_delete",
+  "project_delete", // no longer written; kept for older audit rows
   "project_restore",
   // Vault sign-in (vault.js)
   "vault_unlock",
@@ -212,32 +213,6 @@ export async function listDeletedProjects() {
     deletedAt: Number(r.deleted_at),
     deletedBy: r.deleted_by ?? null,
   }));
-}
-
-/**
- * Soft delete: the project and every credential in it disappear for everyone
- * (their own deleted_at is left alone), and an admin can restore it.
- */
-export async function softDeleteProject(actor, ip, id) {
-  return inTransaction(async (db) => {
-    const { rows } = await db.query(
-      `UPDATE credential_projects p SET deleted_at = $2, deleted_by_user_id = $3
-        WHERE p.id = $1 AND p.deleted_at IS NULL
-      RETURNING p.name,
-                (SELECT COUNT(*)::int FROM credentials c WHERE c.project_id = p.id AND c.deleted_at IS NULL)
-                  AS credential_count`,
-      [id, Date.now(), actor.id]
-    );
-    if (!rows[0]) return null;
-    await recordAudit(db, {
-      actor,
-      ip,
-      action: "project_delete",
-      projectId: id,
-      detail: { name: rows[0].name, credentialCount: rows[0].credential_count },
-    });
-    return { id };
-  });
 }
 
 export async function restoreProject(actor, ip, id) {

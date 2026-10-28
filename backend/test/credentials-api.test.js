@@ -308,7 +308,7 @@ describe("credentials API", () => {
     assert.deepEqual([created.json.tags, created.json.status], [["RMS"], "active"]);
   });
 
-  test("users delete projects; delete is soft, hides its credentials, only admins restore", async () => {
+  test("nobody deletes projects; ones deleted earlier stay hidden and only admins restore", async () => {
     const id = (await call("operator", "POST", "/projects", { name: "Short Lived" })).json.id;
     const credId = (
       await call("operator", "POST", `/projects/${id}`, {
@@ -317,8 +317,19 @@ describe("credentials API", () => {
       })
     ).json.id;
 
-    assert.equal((await call("operator", "DELETE", `/projects/${id}`)).status, 204);
-    assert.equal((await call("operator", "DELETE", `/projects/${id}`)).status, 404, "already deleted");
+    for (const who of ["operator", "admin"]) {
+      assert.equal((await call(who, "DELETE", `/projects/${id}`)).status, 404, `${who} cannot delete`);
+    }
+    assert.equal((await call("operator", "GET", "/projects")).json.some((p) => p.id === id), true);
+
+    // A project deleted before the option was removed.
+    const markDeleted = (projectId) =>
+      pool.query(`UPDATE credential_projects SET deleted_at = $2, deleted_by_user_id = $3 WHERE id = $1`, [
+        projectId,
+        Date.now(),
+        users.operator.id,
+      ]);
+    await markDeleted(id);
     assert.equal((await call("operator", "GET", "/projects")).json.some((p) => p.id === id), false);
     for (const [method, path, body] of [
       ["GET", `/projects/${id}`],
@@ -344,13 +355,13 @@ describe("credentials API", () => {
     const reuse = await call("operator", "POST", "/projects", { name: "short lived" });
     assert.equal(reuse.status, 201);
     assert.equal((await call("admin", "POST", `/projects/${id}/restore`)).status, 409);
-    assert.equal((await call("operator", "DELETE", `/projects/${reuse.json.id}`)).status, 204);
+    await markDeleted(reuse.json.id);
 
     const restored = await call("admin", "POST", `/projects/${id}/restore`);
     assert.equal(restored.status, 200);
     assert.equal((await call("operator", "GET", `/${credId}`)).status, 200, "its credentials come back");
     // Left deleted: the export tests below expect only their own active project.
-    assert.equal((await call("operator", "DELETE", `/projects/${id}`)).status, 204);
+    await markDeleted(id);
   });
 
   test("reveal endpoint is rate-limited per user", async () => {
