@@ -7,20 +7,13 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, FolderKanban, Plus, RefreshCw, SearchX } from "lucide-react";
+import clsx from "clsx";
+import { AlertTriangle, ChevronRight, FolderKanban, Plus, RefreshCw, RotateCcw, Search } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
 import { useVault } from "@/components/credentials/VaultProvider";
 import { primaryButton, secondaryButton } from "@/components/credentials/Modal";
 import { ProjectCard, ProjectCardSkeleton } from "@/components/credentials/ProjectCard";
 import { ProjectFormModal } from "@/components/credentials/ProjectFormModal";
-import {
-  DeletedRow,
-  DisclosureTitle,
-  PageHeader,
-  Panel,
-  SearchField,
-  SectionTitle,
-} from "@/components/credentials/ui";
 import { notify } from "@/lib/notify";
 import {
   apiErrorStatus,
@@ -144,45 +137,40 @@ export default function ProjectsPage() {
     </div>
   );
 
-  const stats =
-    state.kind === "ready" && projects.length > 0
-      ? [
-          { label: "Projects", value: projects.length, accent: true },
-          { label: "Modules", value: tagPool.length },
-          { label: "Inactive", value: projects.filter((p) => p.status === "inactive").length },
-        ]
-      : undefined;
-
   return (
-    <div className="max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-10">
-      <PageHeader
-        eyebrow="Client list"
-        title="Projects"
-        subtitle="Every client, the modules you run for them and whether they're active."
-        stats={stats}
-        actions={
-          <>
-            {allowed && projects.length > 0 && (
-              <SearchField value={query} onChange={setQuery} placeholder="Search projects or modules" />
-            )}
-            {state.kind === "ready" && (
-              <button type="button" onClick={() => setEditing({ open: true, project: null })} className={`${primaryButton} shrink-0`}>
-                <Plus size={16} aria-hidden /> New Project
-              </button>
-            )}
-          </>
-        }
-      />
+    <div className="max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-8">
+      <div className="flex items-end justify-between mb-6 gap-3 flex-wrap">
+        <div>
+          <h1 className="text-2xl font-semibold text-text-primary tracking-tight">Projects</h1>
+          <p className="text-sm text-text-tertiary mt-1">Manage and track all your projects</p>
+        </div>
+        <div className="flex items-center gap-2 w-full sm:w-auto">
+          {allowed && projects.length > 0 && (
+            <div className="flex items-center bg-bg-surface border border-border-subtle rounded-lg px-3 flex-1 sm:w-72">
+              <Search size={14} className="text-text-tertiary shrink-0" aria-hidden />
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search projects or modules"
+                aria-label="Search projects or modules"
+                className="bg-transparent flex-1 px-2 py-2 text-sm text-text-primary outline-none focus-visible:shadow-none placeholder:text-text-disabled"
+              />
+            </div>
+          )}
+          {state.kind === "ready" && (
+            <button type="button" onClick={() => setEditing({ open: true, project: null })} className={primaryButton}>
+              <Plus size={15} aria-hidden /> New Project
+            </button>
+          )}
+        </div>
+      </div>
 
       {!allowed || (state.kind === "error" && state.forbidden) ? (
-        <Panel
-          icon={<FolderKanban size={22} />}
-          title="No access"
-          body="Your role can't view projects. Ask an admin if you need access."
-        />
+        <Notice title="No access" body="Your role can't view projects. Ask an admin if you need access." />
       ) : state.kind === "loading" ? (
         <section>
-          <SectionTitle title="Active" />
+          <h2 className="mb-4 text-lg font-semibold text-text-primary tracking-tight">Active Projects</h2>
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {Array.from({ length: 6 }, (_, i) => (
               <ProjectCardSkeleton key={i} />
@@ -190,31 +178,31 @@ export default function ProjectsPage() {
           </div>
         </section>
       ) : state.kind === "error" ? (
-        <Panel
-          icon={<AlertTriangle size={22} className="text-text-accent" />}
-          title="Couldn’t load projects"
-          body={state.message}
-          action={
-            <button type="button" onClick={() => void load()} className={secondaryButton}>
-              <RefreshCw size={14} aria-hidden /> Retry
-            </button>
-          }
-        />
+        <div className="rounded-xl border border-border-subtle bg-bg-surface p-6 flex flex-col items-center text-center gap-3">
+          <AlertTriangle size={22} className="text-text-accent" aria-hidden />
+          <div>
+            <p className="text-sm font-semibold text-text-primary">Couldn’t load projects</p>
+            <p className="mt-1 text-[13px] text-text-tertiary break-words">{state.message}</p>
+          </div>
+          <button type="button" onClick={() => void load()} className={secondaryButton}>
+            <RefreshCw size={14} aria-hidden /> Retry
+          </button>
+        </div>
       ) : projects.length === 0 ? (
-        <Panel icon={<FolderKanban size={22} />} title="No projects yet" body="Create the first one with New Project." />
+        <Notice title="No projects yet" body="Create the first one with New Project." />
       ) : active.length === 0 && inactive.length === 0 ? (
-        <Panel icon={<SearchX size={22} />} title="No matching projects" body={`Nothing matches “${query.trim()}”.`} />
+        <Notice title="No matching projects" body={`Nothing matches “${query.trim()}”.`} />
       ) : (
-        <div className="space-y-10">
+        <div className="space-y-8">
           {active.length > 0 && (
             <section>
-              <SectionTitle title="Active" count={active.length} />
+              <SectionTitle title="Active Projects" count={active.length} />
               {renderGrid(active)}
             </section>
           )}
           {inactive.length > 0 && (
             <section>
-              <SectionTitle title="Inactive" count={inactive.length} />
+              <SectionTitle title="Inactive Projects" count={inactive.length} />
               {renderGrid(inactive)}
             </section>
           )}
@@ -222,24 +210,39 @@ export default function ProjectsPage() {
       )}
 
       {isAdmin && deleted && deleted.length > 0 && (
-        <section className="mt-10">
-          <DisclosureTitle
-            title="Recently deleted"
-            count={deleted.length}
-            open={showDeleted}
-            onToggle={() => setShowDeleted((s) => !s)}
-          />
+        <section className="mt-8">
+          <button
+            type="button"
+            onClick={() => setShowDeleted((s) => !s)}
+            aria-expanded={showDeleted}
+            className="flex items-center gap-2 text-sm font-medium text-text-secondary hover:text-text-primary"
+          >
+            <ChevronRight size={15} aria-hidden className={clsx("transition-transform", showDeleted && "rotate-90")} />
+            Recently deleted <span className="text-text-tertiary">({deleted.length})</span>
+          </button>
           {showDeleted && (
-            <ul className="mt-4 space-y-2">
+            <ul className="mt-3 space-y-2">
               {deleted.map((d) => (
-                <DeletedRow
+                <li
                   key={d.id}
-                  title={d.name}
-                  meta={`${credentialCountLabel(d.credentialCount)} · deleted ${new Date(d.deletedAt).toLocaleString()}${
-                    d.deletedBy ? ` by ${d.deletedBy}` : ""
-                  }`}
-                  onRestore={() => void restore(d)}
-                />
+                  className="flex items-center gap-3 rounded-xl border border-border-subtle bg-bg-surface px-4 py-3 opacity-70"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-text-primary truncate">{d.name}</p>
+                    <p className="text-[12px] text-text-tertiary">
+                      {credentialCountLabel(d.credentialCount)} · deleted {new Date(d.deletedAt).toLocaleString()}
+                      {d.deletedBy ? ` by ${d.deletedBy}` : ""}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void restore(d)}
+                    aria-label={`Restore ${d.name}`}
+                    className={secondaryButton}
+                  >
+                    <RotateCcw size={14} aria-hidden /> Restore
+                  </button>
+                </li>
               ))}
             </ul>
           )}
@@ -253,6 +256,25 @@ export default function ProjectsPage() {
         onClose={() => setEditing({ open: false })}
         onSubmit={save}
       />
+    </div>
+  );
+}
+
+function SectionTitle({ title, count }: { title: string; count: number }) {
+  return (
+    <h2 className="mb-4 flex items-baseline gap-2 text-lg font-semibold text-text-primary tracking-tight">
+      {title}
+      <span className="text-sm font-normal text-text-tertiary">({count})</span>
+    </h2>
+  );
+}
+
+function Notice({ title, body }: { title: string; body: string }) {
+  return (
+    <div className="rounded-xl border border-border-subtle bg-bg-surface p-8 flex flex-col items-center text-center gap-2">
+      <FolderKanban size={24} className="text-text-tertiary" aria-hidden />
+      <p className="text-sm font-semibold text-text-primary">{title}</p>
+      <p className="text-[13px] text-text-tertiary">{body}</p>
     </div>
   );
 }
