@@ -746,10 +746,10 @@ Branded route loading is centralized in `RouteLoader` (anti-flicker delay) via p
 `frontend/app/globals.css` + `frontend/tailwind.config.js`, sourced from `design-system/whatsapp-operations-portal/MASTER.md`. **No hex in components** — use `text-text-*` / `bg-bg-*` token classes.
 
 ### 12.7 Sidebar (`components/shell/Sidebar.tsx`)
-- **Main menu:** deliberately stripped to WhatsApp-first. It has a hardcoded `/whatsapp` link plus `MENU`: Employees, Notifications, System Health, Agent Performance, Issues, Sync & Recovery, Forex News.
-- **Admin-only items** (System Health, Agent Performance, Forex News) are hidden by `MENU.filter((it) => !it.adminOnly || isAdmin)`.
+- **Top (`TOP_NAV`):** a hardcoded **Chat** link (`/whatsapp`, unread badge) then **Credentials** (`Lock`, `/credentials`, admin + operator: `visible: canAccessCredentials`, §22) and **Meetings** (`CalendarClock`, `/meetings`, not admin-only). `Sidebar` takes the user's `role` for these per-item `visible` checks.
+- **Bottom (`BOTTOM_NAV`):** pinned under the main nav (border-top), in both the desktop aside and the mobile drawer: Employees, System Health, Agent Performance, Sync & Recovery, Forex News, Download Apps, and last a **Settings** group (`SETTINGS_NAV`): a button with a chevron that opens an indented list of **Notifications** (`/settings/notifications`) and **Issues** (`/issues`). It opens by itself while one of those pages is showing and is highlighted when closed over one.
+- **Admin-only items** (System Health, Agent Performance, Sync & Recovery, Forex News) are hidden by `shown()` (`!it.adminOnly || isAdmin`).
 - **Unlisted pages:** Chat Tags and Canned Replies are intentionally left out, so several pages are reachable by URL only.
-- **`BOTTOM_NAV`:** a separate section pinned under the main nav (border-top), in both the desktop aside and the mobile drawer. It holds **Credentials** (`Lock`, `/credentials`, admin + operator: `visible: canAccessCredentials`, §22) above **Meetings** (`CalendarClock`, `/meetings`, not admin-only). `Sidebar` takes the user's `role` for these per-item `visible` checks.
 - Item rendering is factored into `navLink(it)`.
 
 ### 12.8 Chat-UI behaviours (`ChatPanel.tsx` + friends)
@@ -939,7 +939,7 @@ An agent can turn a rough draft into clear, professional English before sending 
 - **Portal wiring (the CRM backend code is unchanged):**
   - `frontend/next.config.js` rewrites `/meet` and `/meet/:path*` to `MEET_URL`. The default is `http://127.0.0.1:3100`; an empty value disables it. The rewrite is added even when `BACKEND_URL` is unset. `MEET_URL` is documented in `frontend/.env.example`.
   - A later header rule gives `/meet/:path*` `X-Frame-Options: SAMEORIGIN`. The global rule is `DENY`.
-  - The sidebar link **Meetings** (`CalendarClock`, `/meetings`, not admin-only) sits in `BOTTOM_NAV` (§12.7).
+  - The sidebar link **Meetings** (`CalendarClock`, `/meetings`, not admin-only) sits in `TOP_NAV` (§12.7).
 - **`/meetings` page** (`frontend/app/meetings/page.tsx`; Topbar keeps the default "4XBO Support", as on Forex News):
   - Header in the Forex News layout: `CalendarClock` icon tile, **Meetings**, subtitle "Google Meet · booking links · scheduling · reminders", a Google status (dot + connected account, "Google not connected" or "Reconnect Google", from `GET /meet/api/admin/overview`, re-read on every frame load), and, once Google is usable, a **Schedule meeting** button and a settings icon that set the frame's hash (`#schedule`, `#settings`).
   - Frames `/meet/admin`. Framed, the panel's `theme.js` adds `in-portal` and `admin.css` lays it out for the frame: its own top bar is hidden, its card menu becomes a row of tabs (Dashboard, Bookings) above the content, and its `.portal-dup` copies of what the header or the tabs offer (Bookings' **Schedule a meeting**, **Settings** in its menu, the Dashboard's **All bookings**) are hidden, so each action appears once.

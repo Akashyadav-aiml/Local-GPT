@@ -27,6 +27,7 @@ import {
   CalendarClock,
   Download,
   Lock,
+  ChevronDown,
 } from "lucide-react";
 
 type NavItem = {
@@ -54,14 +55,17 @@ const TOP_NAV: NavItem[] = [
 // still reachable by URL; this is a navigation-visibility change only.
 const BOTTOM_NAV: NavItem[] = [
   { href: "/employees", label: "Employees", icon: Users },
-  { href: "/settings/notifications", label: "Notifications", icon: Bell },
   { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
   { href: "/admin/agent-performance", label: "Agent Performance", icon: BarChart3, adminOnly: true },
-  { href: "/issues", label: "Issues", icon: CircleDot },
   // Admin-only, like /api/whatsapp/{resync,recover} (requireRole admin + CSRF).
   { href: "/sync", label: "Sync & Recovery", icon: RefreshCw, adminOnly: true },
   { href: "/news-bot", label: "Forex News", icon: Newspaper, adminOnly: true },
   { href: "/apps", label: "Download Apps", icon: Download },
+];
+// Last item of the sidebar: a Settings group that opens to show these.
+const SETTINGS_NAV: NavItem[] = [
+  { href: "/settings/notifications", label: "Notifications", icon: Bell },
+  { href: "/issues", label: "Issues", icon: CircleDot },
 ];
 
 const STORAGE_KEY = "portal-sidebar-collapsed";
@@ -100,6 +104,13 @@ export function Sidebar({
     if (it.match) return it.match(path);
     return path === it.href || path.startsWith(it.href + "/");
   }
+
+  // Open while one of its pages is showing; otherwise the user toggles it.
+  const settingsActive = SETTINGS_NAV.some(isActive);
+  const [settingsOpen, setSettingsOpen] = useState(settingsActive);
+  useEffect(() => {
+    if (settingsActive) setSettingsOpen(true);
+  }, [settingsActive]);
 
   const waActive = path === "/whatsapp" || path.startsWith("/whatsapp/");
 
@@ -182,6 +193,39 @@ export function Sidebar({
   const renderBottom = (
     <div className="shrink-0 max-h-[55%] overflow-y-auto px-2 py-3 space-y-1 border-t border-border-subtle">
       {BOTTOM_NAV.filter(shown).map(navLink)}
+      <button
+        type="button"
+        onClick={() => setSettingsOpen((o) => !o)}
+        aria-expanded={settingsOpen}
+        title={collapsed ? "Settings" : undefined}
+        aria-label="Settings"
+        className={clsx(
+          "w-full flex items-center gap-3 px-3 py-2 rounded-lg transition-colors text-sm font-medium",
+          settingsActive && !settingsOpen
+            ? "bg-text-accent/10 text-text-accent"
+            : "text-text-secondary hover:bg-bg-elevated hover:text-text-primary",
+        )}
+      >
+        <Settings size={18} strokeWidth={settingsActive ? 2.2 : 1.8} className="shrink-0" />
+        {!collapsed && <span className="truncate">Settings</span>}
+        {!collapsed && (
+          <ChevronDown
+            size={15}
+            aria-hidden
+            className={clsx("ml-auto shrink-0 transition-transform duration-200", settingsOpen && "rotate-180")}
+          />
+        )}
+      </button>
+      {settingsOpen && (
+        <div
+          className={clsx(
+            "space-y-1",
+            collapsed ? "mx-2 border-y border-border-subtle py-1" : "ml-[1.3rem] pl-2 border-l border-border-subtle",
+          )}
+        >
+          {SETTINGS_NAV.filter(shown).map(navLink)}
+        </div>
+      )}
     </div>
   );
 
