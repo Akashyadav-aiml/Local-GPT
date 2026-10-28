@@ -20,39 +20,63 @@ function onUnauthenticated() {
   window.location.replace("/login?next=" + encodeURIComponent(back));
 }
 
+// What users read when a request fails for a reason that isn't theirs to fix.
+// The technical detail goes to the console and stays on `e.body`.
+const SERVER_DOWN = "Server unavailable. Try again in a moment.";
+const OFFLINE = "Can't reach the server. Check your connection.";
+
+function shortStatusMessage(status: number): string {
+  if (status === 404) return "Not found.";
+  if (status === 413) return "File is too large.";
+  if (status === 429) return "Too many attempts. Wait a moment and try again.";
+  if (status >= 400 && status < 500) return "Something went wrong. Try again.";
+  return SERVER_DOWN;
+}
+
+type ApiError = Error & { status: number; body: unknown };
+
+function apiError(message: string, status: number, body: unknown): ApiError {
+  return Object.assign(new Error(message), { status, body });
+}
+
+/** fetch, but a dropped connection becomes a short ApiError (status 0). */
+async function send(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (cause) {
+    console.warn("api: request failed", url, cause);
+    throw apiError(OFFLINE, 0, { error: OFFLINE, code: "network_error" });
+  }
+}
+
 async function handle<T>(r: Response): Promise<T> {
   if (r.status === 204) return undefined as unknown as T;
   const ctype = r.headers.get("content-type") || "";
-  // If the API returns HTML/text instead of JSON, the request is hitting the
-  // wrong origin — most often a missing BACKEND_URL on Vercel (next.config.js
-  // rewrites return [] when unset, so /api/* hits the frontend 404 page) or a
-  // missing NEXT_PUBLIC_API when running without rewrites. Fail loud here so
-  // the misconfig surfaces in 5 seconds instead of cascading into a generic
-  // "HTTP 404" with no clue.
+  // HTML/text instead of JSON: the backend is down or restarting (the proxy
+  // answers for it), or BACKEND_URL / NEXT_PUBLIC_API is wrong on the deploy.
+  // Users get a short message; the detail goes to the console.
   if (!ctype.includes("application/json")) {
     const snippet = (await r.text().catch(() => "")).slice(0, 200);
-    const e = new Error(
-      `Expected JSON from API but got "${ctype || "no content-type"}" (HTTP ${r.status}). ` +
-        `Backend likely unreachable — check BACKEND_URL (server) or NEXT_PUBLIC_API (browser) on the deploy.`,
-    ) as any;
-    e.status = r.status;
-    e.body = { error: "non_json_response", contentType: ctype, snippet };
-    throw e;
+    console.warn(
+      `api: expected JSON, got "${ctype || "no content-type"}" (HTTP ${r.status}) from ${r.url}. ` +
+        "Backend unreachable? Check BACKEND_URL (server) or NEXT_PUBLIC_API (browser).",
+    );
+    const message = shortStatusMessage(r.status);
+    // Many pages show `e.body.error` first, so it carries the same short text.
+    throw apiError(message, r.status, { error: message, code: "non_json_response", contentType: ctype, snippet });
   }
   const body = await r.json().catch(() => ({}));
   if (!r.ok) {
-    const err = typeof body === "object" && body !== null ? body : { error: String(body) };
-    if (r.status === 401 && (err as any).code === "no_session") {
+    const err: Record<string, unknown> = typeof body === "object" && body !== null ? body : { error: String(body) };
+    if (r.status === 401 && err.code === "no_session") {
       onUnauthenticated();
-      const e = new Error("Session expired — please sign in again.") as any;
-      e.status = 401;
-      e.body = err;
-      throw e;
+      throw apiError("Session expired. Please sign in again.", 401, err);
     }
-    const e = new Error((err as any).error || `HTTP ${r.status}`) as any;
-    e.status = r.status;
-    e.body = err;
-    throw e;
+    // 500/502/504 bodies are internal ("auth error", "internal error"); a 503
+    // carries a reason meant for users (e.g. WhatsApp not connected).
+    const serverFault = r.status >= 500 && r.status !== 503;
+    const reason = typeof err.error === "string" ? err.error : "";
+    throw apiError(serverFault ? SERVER_DOWN : reason || shortStatusMessage(r.status), r.status, err);
   }
   return body as T;
 }
@@ -77,12 +101,12 @@ export async function getJSON<T>(path: string, opts?: { noStore?: boolean }): Pr
     init.cache = "no-store";
     init.headers = { "Cache-Control": "no-cache" };
   }
-  const r = await fetch(`${API}${path}`, init);
+  const r = await send(`${API}${path}`, init);
   return handle<T>(r);
 }
 
 export async function postJSON<T>(path: string, body: any): Promise<T> {
-  const r = await fetch(`${API}${path}`, {
+  const r = await send(`${API}${path}`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json", ...csrfHeader() },
@@ -92,7 +116,7 @@ export async function postJSON<T>(path: string, body: any): Promise<T> {
 }
 
 export async function patchJSON<T>(path: string, body: any): Promise<T> {
-  const r = await fetch(`${API}${path}`, {
+  const r = await send(`${API}${path}`, {
     method: "PATCH",
     credentials: "include",
     headers: { "Content-Type": "application/json", ...csrfHeader() },
@@ -102,7 +126,7 @@ export async function patchJSON<T>(path: string, body: any): Promise<T> {
 }
 
 export async function putJSON<T>(path: string, body: any): Promise<T> {
-  const r = await fetch(`${API}${path}`, {
+  const r = await send(`${API}${path}`, {
     method: "PUT",
     credentials: "include",
     headers: { "Content-Type": "application/json", ...csrfHeader() },
@@ -112,7 +136,7 @@ export async function putJSON<T>(path: string, body: any): Promise<T> {
 }
 
 export async function deleteJSON<T>(path: string): Promise<T> {
-  const r = await fetch(`${API}${path}`, {
+  const r = await send(`${API}${path}`, {
     method: "DELETE",
     credentials: "include",
     headers: { ...csrfHeader() },
@@ -125,7 +149,7 @@ export async function deleteJSON<T>(path: string): Promise<T> {
  * a JSON error body becomes the thrown Error with `status` and `body`.
  */
 export async function postForBlob(path: string, body: unknown): Promise<{ blob: Blob; filename: string | null }> {
-  const r = await fetch(`${API}${path}`, {
+  const r = await send(`${API}${path}`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json", ...csrfHeader() },
@@ -138,7 +162,7 @@ export async function postForBlob(path: string, body: unknown): Promise<{ blob: 
 }
 
 export async function postForm<T>(path: string, form: FormData): Promise<T> {
-  const r = await fetch(`${API}${path}`, {
+  const r = await send(`${API}${path}`, {
     method: "POST",
     credentials: "include",
     headers: { ...csrfHeader() },
@@ -187,7 +211,7 @@ export function postFormWithProgress<T>(
     try {
       body = JSON.parse(xhr.responseText || "{}");
     } catch {
-      body = { error: "non_json_response" };
+      body = { code: "non_json_response" };
     }
     if (xhr.status >= 200 && xhr.status < 300) {
       resolve(body as T);
@@ -196,22 +220,15 @@ export function postFormWithProgress<T>(
     if (xhr.status === 401 && body?.code === "no_session") {
       onUnauthenticated();
     }
-    const e = new Error(body?.error || `HTTP ${xhr.status}`) as any;
-    e.status = xhr.status;
-    e.body = body;
-    reject(e);
+    const reason = typeof body?.error === "string" ? body.error : "";
+    const serverFault = xhr.status >= 500 && xhr.status !== 503;
+    reject(apiError(serverFault ? SERVER_DOWN : reason || shortStatusMessage(xhr.status), xhr.status, body));
   };
   xhr.onerror = () => {
-    const e = new Error("network error during upload") as any;
-    e.status = 0;
-    e.body = { error: "network_error" };
-    reject(e);
+    reject(apiError(OFFLINE, 0, { error: OFFLINE, code: "network_error" }));
   };
   xhr.onabort = () => {
-    const e = new Error("upload cancelled") as any;
-    e.status = 0;
-    e.body = { error: "aborted" };
-    reject(e);
+    reject(apiError("Upload cancelled.", 0, { error: "aborted" }));
   };
   xhr.send(form);
   return promise;

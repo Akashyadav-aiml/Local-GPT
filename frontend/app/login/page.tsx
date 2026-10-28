@@ -33,14 +33,22 @@ export default function LoginPage() {
       await login(username, password, mode);
       await reload();
       router.replace("/");
-    } catch (e: any) {
-      const msg: string = e?.body?.error || e?.message || "Login failed.";
-      // The backend answers "invalid credentials" for a wrong password and for
-      // a sign-in under the wrong option, on purpose (no role enumeration).
+    } catch (e: unknown) {
+      // The backend's reason is on body.error; lib/api already turns server
+      // and network failures into a short sentence there and on .message.
+      const body = typeof e === "object" && e !== null && "body" in e ? e.body : undefined;
+      const reason = typeof body === "object" && body !== null && "error" in body ? String(body.error) : "";
+      const fallback = e instanceof Error ? e.message : "Sign-in failed. Try again.";
+      // "invalid credentials" covers a wrong password and a sign-in under the
+      // wrong option, on purpose (no role enumeration).
       setErr(
-        msg === "invalid credentials"
-          ? `Username or password is incorrect, or this isn't ${mode === "admin" ? "an admin" : "an employee"} account.`
-          : msg.charAt(0).toUpperCase() + msg.slice(1),
+        reason === "invalid credentials"
+          ? `Wrong username or password, or not ${mode === "admin" ? "an admin" : "an employee"} account.`
+          : reason === "account locked, try again later"
+            ? "Too many attempts. Account locked for a while."
+            : reason
+              ? reason.charAt(0).toUpperCase() + reason.slice(1)
+              : fallback,
       );
     } finally {
       setBusy(false);

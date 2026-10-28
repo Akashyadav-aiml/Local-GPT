@@ -217,7 +217,6 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
                   <div className="text-sm font-medium text-text-primary truncate">
                     {user.displayName || user.username}
                   </div>
-                  <div className="text-xs text-text-tertiary capitalize">{user.role}</div>
                 </div>
                 {/* Admin-only: Disconnect company WhatsApp. Re-confirms in
                     the shared popup before calling `disconnect()` from
