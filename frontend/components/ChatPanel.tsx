@@ -4018,29 +4018,16 @@ function ReactionsChip({
     grouped.set(r.emoji, (grouped.get(r.emoji) || 0) + 1);
   }
   if (grouped.size === 0) return null;
-  // Pill kisses the bubble's bottom corner the same way WhatsApp Web
-  // does it. Mechanics:
-  //   * `-mt-3` pulls the chip up ~12px so roughly the top half overlaps
-  //     the bubble (creates the "attached" look).
-  //   * `mr-3` for outgoing / `ml-3` for incoming insets the chip from
-  //     the bubble's outer edge so it hugs the chat-side corner.
-  //   * `mb-2` reserves clear space below so the chip never overlaps
-  //     the next message.
-  //   * `z-10` floats it above the bubble's own background; the bubble
-  //     has its own corner clipping so the chip sits cleanly on the
-  //     border seam.
-  // Sibling-in-column layout means the chip still participates in
-  // document flow — it scrolls with the bubble, never overlaps adjacent
-  // messages, and survives refresh because the data lives on `m.reactions`.
-  // The chip is pulled up `-14px` (≈60% of its own height) so it
-  // clearly overlaps the bubble's bottom edge — the WhatsApp Web
-  // "kiss". A 2-pixel border in the surface color isolates the chip
-  // from the bubble's color so the join reads cleanly, and `mb-2`
-  // keeps a comfortable gap to the next message. Side anchoring
-  // matches the bubble: outgoing chip pinned to the right edge
-  // (`mr-2`), incoming chip pinned to the left edge (`ml-2`).
-  // Sibling-in-column DOM means the chip scrolls with the bubble,
-  // never floats over neighbours.
+  // Pill under the bubble's bottom edge, the way WhatsApp draws it:
+  //   * `-mt-1.5` overlaps only the bubble's bottom padding (6px), so the
+  //     pill touches the bubble without covering its last line of text.
+  //   * Background = the incoming-bubble colour (`wa-in`: #202C33 dark,
+  //     white light) with a 2px ring in the wallpaper colour, which cuts
+  //     it out cleanly where it meets the bubble. A soft shadow lifts it.
+  //   * Inset from the bubble's outer edge: `mr-2` outgoing, `ml-2`
+  //     incoming. `mb-1` keeps it clear of the next message.
+  // It's a sibling of the bubble in the column wrapper (not absolute), so
+  // it scrolls with the bubble and pushes the next message down.
   const total = reactions.filter((r) => r?.emoji).length;
 
   return (
@@ -4051,15 +4038,15 @@ function ReactionsChip({
         aria-label={`${total} reaction${total === 1 ? "" : "s"} — see who reacted`}
         title="See who reacted"
         className={clsx(
-          "-mt-[14px] mb-2 inline-flex items-center gap-1 bg-bg-elevated border-2 border-bg-surface rounded-full px-2 py-0.5 shadow-md z-10 hover:bg-bg-base transition-colors",
+          "relative z-10 -mt-1.5 mb-1 inline-flex h-[26px] items-center gap-1 rounded-full border-2 border-wa-wallpaper bg-wa-in px-1.5 shadow-[var(--wa-bubble-shadow)] hover:bg-wa-hover transition-colors",
           me ? "mr-2" : "ml-2"
         )}
       >
         {[...grouped.entries()].map(([emoji, count]) => (
-          <span key={emoji} className="text-[13px] leading-none inline-flex items-center">
+          <span key={emoji} className="text-[15px] leading-none inline-flex items-center">
             <span>{emoji}</span>
             {count > 1 && (
-              <span className="ml-0.5 text-[11px] font-medium text-text-secondary">
+              <span className="ml-0.5 text-[12px] font-medium text-wa-text-muted">
                 {count}
               </span>
             )}
