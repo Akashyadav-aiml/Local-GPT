@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState, createContext, useContext } from "react";
+import { useEffect, useRef, useState, createContext, useContext } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { me, SessionUser } from "@/lib/auth";
 import { disconnectSocket } from "@/lib/socket";
@@ -16,7 +16,7 @@ import {
   initNativePushListeners,
 } from "@/lib/native/push-native";
 import { isNativeApp } from "@/lib/native/capacitor";
-import AppBootScreen from "@/components/ui/AppBootScreen";
+import AppBootScreen, { BrandedLoader } from "@/components/ui/AppBootScreen";
 
 type Ctx = {
   user: SessionUser | null;
@@ -59,24 +59,46 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
   const path = usePathname();
   const [user, setUser] = useState<SessionUser | null>(null);
   const [ready, setReady] = useState(false);
+  // The session check couldn't reach the server (deploy restart, network blip).
+  const [reconnecting, setReconnecting] = useState(false);
+  const retryDelay = useRef(1000);
 
-  async function reload() {
+  async function reload(): Promise<void> {
     try {
       const r = await me();
       setUser(r.user);
-    } catch (e: any) {
+      setReconnecting(false);
+      retryDelay.current = 1000;
+      setReady(true);
+    } catch (e: unknown) {
       if (DISABLE_AUTH) {
         setUser(DEMO_USER);
-      } else {
+        setReady(true);
+        return;
+      }
+      // Only a 401 means "not signed in". Anything else (502/500 or a non-JSON
+      // page while the backend restarts, a dropped connection) says nothing
+      // about the session: the cookie is still valid and the session row is in
+      // Postgres. Keep what we have and ask again, so a deploy never bounces
+      // a signed-in user to /login.
+      const status = typeof e === "object" && e !== null && "status" in e ? e.status : undefined;
+      if (status === 401) {
         setUser(null);
-        if (typeof window !== "undefined" && e?.status === 401 && !PUBLIC_PATHS.has(window.location.pathname)) {
+        setReconnecting(false);
+        setReady(true);
+        if (typeof window !== "undefined" && !PUBLIC_PATHS.has(window.location.pathname)) {
           const back = window.location.pathname + window.location.search;
           window.location.replace("/login?reason=session_expired&next=" + encodeURIComponent(back));
-          return;
         }
+        return;
       }
-    } finally {
-      setReady(true);
+      setReconnecting(true);
+      // The login page can render without knowing; protected pages wait.
+      if (typeof window !== "undefined" && PUBLIC_PATHS.has(window.location.pathname)) setReady(true);
+      const delay = retryDelay.current;
+      retryDelay.current = Math.min(delay * 2, 10_000);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      return reload();
     }
   }
 
@@ -168,7 +190,11 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
   }, [ready, user, path, router]);
 
   if (!ready) {
-    return <AppBootScreen />;
+    return reconnecting ? (
+      <BrandedLoader className="h-screen w-screen" label="Reconnecting to the server…" />
+    ) : (
+      <AppBootScreen />
+    );
   }
 
   if (!DISABLE_AUTH && !user && !PUBLIC_PATHS.has(path || "")) {
