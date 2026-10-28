@@ -6,7 +6,6 @@ import {
   Menu,
   Sun,
   Moon,
-  Bell,
   LogOut,
   ChevronDown,
   PowerOff,
@@ -180,16 +179,6 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
               {resolved === "dark" ? <Sun size={16} /> : <Moon size={16} />}
             </motion.span>
           </AnimatePresence>
-        </button>
-
-        <button
-          type="button"
-          className="min-w-11 min-h-11 inline-flex items-center justify-center rounded-md text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition-colors relative"
-          aria-label="notifications"
-          title="Notifications"
-          onClick={() => notify.info("No new notifications")}
-        >
-          <Bell size={16} />
         </button>
 
         <div className="h-6 w-px bg-border-subtle mx-1 hidden sm:block" />
