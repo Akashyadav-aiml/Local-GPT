@@ -29,21 +29,25 @@ class NotificationSound {
   private lastPlayedAt = 0;
   private volume = 0.8;
   private initialized = false;
+  /** The user's uploaded chime, or the shipped default. */
+  private src = SOUND_URL;
 
   /** Idempotent. Safe to call from React effect on every mount. */
   init() {
     if (this.initialized) return;
     if (typeof window === "undefined") return;
     this.initialized = true;
-    this.audio = new Audio(SOUND_URL);
+    this.audio = new Audio(this.src);
     this.audio.preload = "auto";
     this.audio.volume = this.volume;
     // Surface a single console line if the asset is missing — silent
     // failure makes "the sound stopped working" a 30-minute debugging
-    // session.
+    // session. A custom sound that can't load (deleted on another device,
+    // a codec this browser lacks) falls back to the default chime.
     this.audio.addEventListener("error", () => {
       // eslint-disable-next-line no-console
-      console.warn("[notification] audio failed to load:", SOUND_URL);
+      console.warn("[notification] audio failed to load:", this.src);
+      if (this.src !== SOUND_URL) this.setSource(null);
     });
     window.addEventListener("click", this.unlock, { once: true, capture: true });
     window.addEventListener("keydown", this.unlock, { once: true, capture: true });
@@ -83,6 +87,20 @@ class NotificationSound {
     if (!Number.isFinite(next)) return;
     this.volume = next;
     if (this.audio) this.audio.volume = next;
+  }
+
+  /**
+   * Play the user's uploaded chime (`url`), or the default one (`null`).
+   * Reuses the same element, so autoplay stays unlocked.
+   */
+  setSource(url: string | null) {
+    const next = url || SOUND_URL;
+    if (next === this.src) return;
+    this.src = next;
+    const a = this.audio;
+    if (!a) return; // init() picks it up
+    a.src = next;
+    a.load();
   }
 
   /**

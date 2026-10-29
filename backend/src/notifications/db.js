@@ -59,6 +59,19 @@ export async function initNotificationSchema() {
       WHERE unread_baseline_ts IS NULL`,
     [Date.now()]
   );
+  // A custom chime the user uploaded (Settings → Notification sound). One per
+  // user, kept in Postgres so it follows them to every device and is in the
+  // nightly DB backup. Small by design (NOTIFICATION_SOUND_MAX_BYTES).
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS notification_sounds (
+      user_id    INTEGER PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE,
+      name       TEXT    NOT NULL,
+      mime       TEXT    NOT NULL,
+      size       INTEGER NOT NULL,
+      data       BYTEA   NOT NULL,
+      updated_at BIGINT  NOT NULL
+    );
+  `);
 }
 
 function rowToApi(r) {
@@ -71,6 +84,10 @@ function rowToApi(r) {
     quietHoursStart: r.quiet_hours_start == null ? null : Number(r.quiet_hours_start),
     quietHoursEnd: r.quiet_hours_end == null ? null : Number(r.quiet_hours_end),
     timeZone: r.time_zone || null,
+    // The uploaded chime (never its bytes): the client plays
+    // GET /api/notification-settings/sound?v=<updatedAt>. null = default chime.
+    customSound:
+      r.sound_name == null ? null : { name: r.sound_name, updatedAt: Number(r.sound_updated_at) },
     updatedAt: Number(r.updated_at),
   };
 }
@@ -89,6 +106,7 @@ export async function getOrCreateSettings(userId) {
       quietHoursStart: null,
       quietHoursEnd: null,
       timeZone: null,
+      customSound: null,
       updatedAt: Date.now(),
     };
   }
@@ -100,7 +118,10 @@ export async function getOrCreateSettings(userId) {
     [userId, now]
   );
   const { rows } = await pool.query(
-    `SELECT * FROM notification_settings WHERE user_id = $1`,
+    `SELECT ns.*, s.name AS sound_name, s.updated_at AS sound_updated_at
+       FROM notification_settings ns
+       LEFT JOIN notification_sounds s ON s.user_id = ns.user_id
+      WHERE ns.user_id = $1`,
     [userId]
   );
   return rowToApi(rows[0]);
@@ -176,5 +197,79 @@ export async function updateSettings(userId, patch) {
     `UPDATE notification_settings SET ${sets.join(", ")} WHERE user_id = $1`,
     params
   );
+  return getOrCreateSettings(userId);
+}
+
+// ---- Custom notification sound ----
+
+export const NOTIFICATION_SOUND_MAX_BYTES = 1024 * 1024;
+
+/**
+ * The audio type from the file's first bytes, or null when it isn't one of
+ * the formats browsers play (WAV, MP3, OGG/Opus, WebM, M4A/AAC/MP4, FLAC).
+ * The browser-supplied Content-Type and file name are never trusted.
+ */
+export function sniffAudioMime(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  const ascii = (start, end) => buf.toString("latin1", start, end);
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WAVE") return "audio/wav";
+  if (ascii(0, 3) === "ID3") return "audio/mpeg";
+  if (ascii(0, 4) === "OggS") return "audio/ogg";
+  if (ascii(0, 4) === "fLaC") return "audio/flac";
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return "audio/webm";
+  if (ascii(4, 8) === "ftyp") return "audio/mp4";
+  if (buf[0] === 0xff) {
+    // Raw AAC (ADTS): 12 sync bits, layer 00.
+    if ((buf[1] & 0xf6) === 0xf0) return "audio/aac";
+    // MPEG audio frame: 11 sync bits, layer not "reserved".
+    if ((buf[1] & 0xe0) === 0xe0 && (buf[1] & 0x06) !== 0) return "audio/mpeg";
+  }
+  return null;
+}
+
+/** A display name for the uploaded file: no control characters or folders, ≤ 100 chars. */
+export function cleanSoundName(raw) {
+  const base = String(raw || "")
+    .split(/[\\/]/)
+    .pop()
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim()
+    .slice(0, 100);
+  return base || "Custom sound";
+}
+
+// Bumps the settings row's updated_at so every device's "newer than mine"
+// check accepts the change pushed over the socket.
+async function touchSettings(userId) {
+  await getOrCreateSettings(userId);
+  await pool.query(`UPDATE notification_settings SET updated_at = $2 WHERE user_id = $1`, [userId, Date.now()]);
+}
+
+export async function saveCustomSound(userId, { name, mime, data }) {
+  await pool.query(
+    `INSERT INTO notification_sounds (user_id, name, mime, size, data, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (user_id) DO UPDATE
+       SET name = EXCLUDED.name, mime = EXCLUDED.mime, size = EXCLUDED.size,
+           data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+    [userId, name, mime, data.length, data, Date.now()]
+  );
+  await touchSettings(userId);
+  return getOrCreateSettings(userId);
+}
+
+/** The caller's own sound: `{ mime, data, updatedAt }`, or null. */
+export async function getCustomSound(userId) {
+  const { rows } = await pool.query(
+    `SELECT mime, data, updated_at FROM notification_sounds WHERE user_id = $1`,
+    [userId]
+  );
+  const r = rows[0];
+  return r ? { mime: r.mime, data: r.data, updatedAt: Number(r.updated_at) } : null;
+}
+
+export async function deleteCustomSound(userId) {
+  await pool.query(`DELETE FROM notification_sounds WHERE user_id = $1`, [userId]);
+  await touchSettings(userId);
   return getOrCreateSettings(userId);
 }

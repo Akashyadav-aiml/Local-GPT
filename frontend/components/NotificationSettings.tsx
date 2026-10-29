@@ -7,14 +7,14 @@
  *
  * Controls:
  *   - Desktop popups  (toggle + one-time browser-permission prompt)
- *   - Sound chime     (toggle + volume + a "Test" button)
+ *   - Sound chime     (toggle + volume + a "Test" button + your own uploaded sound)
  *   - Mute            (snooze all alerts for a fixed window)
  *   - Quiet hours     (silence within a daily window)
  *
  * No hex — design tokens only (text-text-*, bg-bg-*, border-border-*).
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bell,
   Volume2,
@@ -26,7 +26,10 @@ import {
   Info,
   ChevronDown,
   ChevronUp,
+  Music,
+  Upload,
 } from "lucide-react";
+import { toast } from "sonner";
 import { useNotifications } from "@/lib/hooks/useNotifications";
 import { localTimeZone, useNotificationSound } from "@/lib/notification-context";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -72,11 +75,15 @@ export default function NotificationSettings() {
   const {
     settings,
     updateSettings,
+    uploadSound,
+    resetSound,
     desktopPermission,
     requestDesktopPermission,
   } = useNotifications();
   const sound = useNotificationSound();
   const [busy, setBusy] = useState(false);
+  const [soundErr, setSoundErr] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   // Local draft for the volume slider while the user is dragging. The provider
   // re-renders on every socket `chats` / `chat:update` (unread total changes);
   // without this, a controlled `value={settings.volume}` snaps the slider back
@@ -108,6 +115,40 @@ export default function NotificationSettings() {
     setBusy(true);
     try {
       await updateSettings(p);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onPickSound(file: File | undefined) {
+    if (!file) return;
+    setSoundErr(null);
+    // Same limit as the server (NOTIFICATION_SOUND_MAX_BYTES); the server also
+    // checks the file really is audio.
+    if (file.size > 1024 * 1024) {
+      setSoundErr("The sound must be 1 MB or smaller.");
+      return;
+    }
+    setBusy(true);
+    try {
+      await uploadSound(file);
+      toast.success("Notification sound updated");
+      sound.play();
+    } catch (e: unknown) {
+      setSoundErr(e instanceof Error && e.message ? e.message : "Couldn't upload the sound.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onDefaultSound() {
+    setSoundErr(null);
+    setBusy(true);
+    try {
+      await resetSound();
+      toast.success("Back to the default sound");
+    } catch (e: unknown) {
+      setSoundErr(e instanceof Error && e.message ? e.message : "Couldn't reset the sound.");
     } finally {
       setBusy(false);
     }
@@ -213,6 +254,7 @@ export default function NotificationSettings() {
         />
       </Row>
       {settings.soundEnabled && (
+        <>
         <div className="px-5 py-4 flex items-center gap-3">
           <Volume2 size={16} className="text-text-tertiary shrink-0" />
           <input
@@ -258,6 +300,60 @@ export default function NotificationSettings() {
             Test
           </button>
         </div>
+        <div className="px-5 py-4 flex items-start gap-3 flex-wrap md:flex-nowrap">
+          <Music size={16} className="text-text-tertiary shrink-0 mt-0.5" />
+          <div className="flex-1 min-w-0">
+            <div className="text-sm text-text-primary">
+              Sound:{" "}
+              <span className="font-medium break-all">
+                {settings.customSound ? settings.customSound.name : "Default chime"}
+              </span>
+            </div>
+            <div className="text-xs text-text-tertiary mt-0.5 leading-relaxed">
+              Upload your own sound (MP3, WAV, OGG, M4A, up to 1 MB). It plays for new messages on every
+              device you&apos;re signed in on while the portal is open. Phone and computer notifications
+              shown while it&apos;s closed use the device&apos;s own sound.
+            </div>
+            {soundErr && (
+              <div role="alert" className="text-xs text-status-offline mt-1">
+                {soundErr}
+              </div>
+            )}
+          </div>
+          <div className="flex items-center gap-2 w-full pl-7 md:w-auto md:pl-0 shrink-0">
+            <input
+              ref={fileRef}
+              type="file"
+              accept="audio/*,.mp3,.wav,.ogg,.m4a,.aac,.webm,.flac"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                // Same file picked twice in a row must still fire onChange.
+                e.target.value = "";
+                onPickSound(f);
+              }}
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => fileRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border border-border-subtle text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition-colors disabled:opacity-50"
+            >
+              <Upload size={13} /> {settings.customSound ? "Change" : "Upload sound"}
+            </button>
+            {settings.customSound && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onDefaultSound}
+                className="px-3 py-1.5 rounded-md text-xs font-medium text-text-accent hover:underline disabled:opacity-50"
+              >
+                Use default
+              </button>
+            )}
+          </div>
+        </div>
+        </>
       )}
 
       {/* Mute */}

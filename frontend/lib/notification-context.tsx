@@ -33,7 +33,7 @@ import {
 } from "react";
 import { useRouter } from "next/navigation";
 
-import { getJSON, patchJSON, mediaUrl } from "@/lib/api";
+import { getJSON, patchJSON, postForm, deleteJSON, mediaUrl } from "@/lib/api";
 import { useSocketEvent, useOnReconnect, useRealtime } from "@/lib/realtime";
 import { notificationSound } from "@/lib/notification-sound";
 import {
@@ -53,8 +53,19 @@ export type NotificationSettings = {
   quietHoursStart: number | null; // 0..23
   quietHoursEnd: number | null; // 0..23
   timeZone?: string | null; // IANA zone the quiet hours were set in; the push gate reads hours there
+  /** The user's uploaded chime; null = the default one. */
+  customSound?: { name: string; updatedAt: number } | null;
   updatedAt?: number;
 };
+
+const SOUND_PATH = "/api/notification-settings/sound";
+
+/** Point the shared chime at these settings' volume and sound. */
+function applySound(s: NotificationSettings | null) {
+  notificationSound.setVolume((s?.volume ?? 80) / 100);
+  // ?v= changes with every upload, so the cached copy is never stale.
+  notificationSound.setSource(s?.customSound ? mediaUrl(`${SOUND_PATH}?v=${s.customSound.updatedAt}`) : null);
+}
 
 type NotificationPayload = {
   sessionId?: string;
@@ -110,6 +121,10 @@ type Ctx = {
   requestDesktopPermission: () => Promise<DesktopPermission>;
   setActiveChatId: (id: string | null) => void;
   updateSettings: (patch: Partial<NotificationSettings>) => Promise<void>;
+  /** Upload an audio file as this user's chime (all their devices). */
+  uploadSound: (file: File) => Promise<void>;
+  /** Back to the default chime. */
+  resetSound: () => Promise<void>;
   refreshSettings: () => Promise<void>;
 };
 
@@ -238,7 +253,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     try {
       const s = await getJSON<NotificationSettings>(SETTINGS_PATH, { noStore: true });
       setSettings(s);
-      notificationSound.setVolume((s?.volume ?? 80) / 100);
+      applySound(s);
       // Quiet hours saved before their zone was stored: give the server this
       // device's zone once, so phone and desktop push go quiet at the right hours.
       if (s && (s.quietHoursStart != null || s.quietHoursEnd != null) && !s.timeZone) {
@@ -260,7 +275,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         quietHoursEnd: null,
       };
       setSettings(fallback);
-      notificationSound.setVolume(0.8);
+      applySound(fallback);
     }
   }, [user?.id]);
 
@@ -277,7 +292,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     const cur = settingsRef.current;
     if (cur?.updatedAt && s.updatedAt && s.updatedAt < cur.updatedAt) return;
     setSettings(s);
-    notificationSound.setVolume((s.volume ?? 80) / 100);
+    applySound(s);
   });
   // Saved while this device was disconnected (an app asleep in the background):
   // fetch them when the socket comes back.
@@ -677,7 +692,21 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const updateSettings = useCallback(async (patch: Partial<NotificationSettings>) => {
     const next = await patchJSON<NotificationSettings>(SETTINGS_PATH, patch);
     setSettings(next);
-    notificationSound.setVolume((next?.volume ?? 80) / 100);
+    applySound(next);
+  }, []);
+
+  const uploadSound = useCallback(async (file: File) => {
+    const form = new FormData();
+    form.append("sound", file, file.name);
+    const next = await postForm<NotificationSettings>(SOUND_PATH, form);
+    setSettings(next);
+    applySound(next);
+  }, []);
+
+  const resetSound = useCallback(async () => {
+    const next = await deleteJSON<NotificationSettings>(SOUND_PATH);
+    setSettings(next);
+    applySound(next);
   }, []);
 
   const value = useMemo<Ctx>(
@@ -691,6 +720,8 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       requestDesktopPermission,
       setActiveChatId,
       updateSettings,
+      uploadSound,
+      resetSound,
       refreshSettings,
     }),
     [
@@ -703,6 +734,8 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       requestDesktopPermission,
       setActiveChatId,
       updateSettings,
+      uploadSound,
+      resetSound,
       refreshSettings,
     ]
   );
