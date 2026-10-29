@@ -16,11 +16,10 @@
 import { useEffect, useState } from "react";
 import { Download, Monitor, Smartphone } from "lucide-react";
 
+// manifest.json also carries version, size and updatedAt per file; the page
+// shows only the download itself.
 type AppFile = {
   file: string;
-  version?: string;
-  size?: number;
-  updatedAt?: string;
 };
 
 type Manifest = {
@@ -54,7 +53,6 @@ export default function DownloadAppsPage() {
           icon={<Monitor size={18} />}
           title="Windows App"
           description="Desktop app for Windows 10/11 with tray icon and start-with-Windows."
-          note="Unsigned installer: if Windows SmartScreen warns, choose More info → Run anyway. Devices with Smart App Control on will block it — use Edge → Apps → Install this site as an app instead."
           app={manifest?.windows}
           loading={loading}
         />
@@ -62,7 +60,6 @@ export default function DownloadAppsPage() {
           icon={<Smartphone size={18} />}
           title="Android App"
           description="Android app with native push notifications."
-          note="Open the downloaded file and allow “Install unknown apps” for your browser when Android asks."
           app={manifest?.android}
           loading={loading}
         />
@@ -76,32 +73,19 @@ export default function DownloadAppsPage() {
   );
 }
 
-function formatSize(bytes?: number): string | null {
-  if (!bytes || bytes <= 0) return null;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 function AppCard({
   icon,
   title,
   description,
-  note,
   app,
   loading,
 }: {
   icon: React.ReactNode;
   title: string;
   description: string;
-  note: string;
   app: AppFile | null | undefined;
   loading: boolean;
 }) {
-  const meta = [
-    app?.version ? `Version ${app.version}` : null,
-    formatSize(app?.size),
-    app?.updatedAt ? `Updated ${new Date(app.updatedAt).toLocaleDateString()}` : null,
-  ].filter(Boolean);
-
   return (
     <section className="rounded-lg border border-border-subtle bg-bg-surface p-4">
       <div className="flex flex-wrap items-start gap-3">
@@ -111,12 +95,6 @@ function AppCard({
           <p className="mt-1 text-[13px] text-text-tertiary leading-relaxed">
             {description}
           </p>
-          {meta.length > 0 && (
-            <p className="mt-2 text-[12px] text-text-secondary">{meta.join(" · ")}</p>
-          )}
-          {app && (
-            <p className="mt-2 text-[12px] text-text-tertiary leading-relaxed">{note}</p>
-          )}
         </div>
         {app ? (
           <a

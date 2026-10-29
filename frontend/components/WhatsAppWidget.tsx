@@ -514,15 +514,18 @@ export default function WhatsAppWidget() {
                 activeChat ? "hidden md:flex" : "flex flex-1 md:flex-none"
               )}
             >
-              {/* Drag to resize the list; double-click or Home resets it. */}
+              {/* Drag to resize the list; double-click or Home resets it.
+                  WhatsApp-style: the divider stays the plain 1px line, only
+                  slightly lighter (grey, never the accent colour) under the
+                  pointer or while dragging. */}
               <div
                 {...listPane.separatorProps}
                 className="group hidden md:block absolute top-0 -right-[4px] z-20 h-full w-[7px] cursor-col-resize touch-none outline-none"
               >
                 <span
                   className={clsx(
-                    "absolute inset-y-0 left-[2px] w-[3px] rounded-full bg-text-accent transition-opacity",
-                    listPane.dragging ? "opacity-100" : "opacity-0 group-hover:opacity-60 group-focus-visible:opacity-100"
+                    "absolute inset-y-0 left-[3px] w-px bg-wa-text-muted transition-opacity",
+                    listPane.dragging ? "opacity-60" : "opacity-0 group-hover:opacity-40 group-focus-visible:opacity-60"
                   )}
                 />
               </div>
