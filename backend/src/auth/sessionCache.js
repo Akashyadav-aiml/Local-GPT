@@ -39,7 +39,10 @@ export function cacheInvalidate(sid) {
 export function cacheInvalidateUser(userId) {
   if (userId == null) return;
   for (const [sid, entry] of cache) {
-    if (entry?.value?.user?.id === userId) cache.delete(sid);
+    // loadSession caches `{ session, _absExp, _idleExp }`, so the user sits at
+    // value.session.user. Reading value.user (as this did) matched nothing,
+    // and revokeAllForUser left revoked sessions usable until the TTL ran out.
+    if (entry?.value?.session?.user?.id === userId) cache.delete(sid);
   }
 }
 

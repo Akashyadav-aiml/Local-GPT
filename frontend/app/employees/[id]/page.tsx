@@ -1,36 +1,80 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { ArrowLeft, Eye, EyeOff, Pencil } from "lucide-react";
+import { toast } from "sonner";
 import { useAuth } from "@/components/AuthGate";
 import { useConfirm } from "@/components/ConfirmDialog";
+import { RolePill } from "@/components/employees/RolePill";
 import { API, getJSON, patchJSON, postJSON } from "@/lib/api";
-import type { Department, Employee } from "@/lib/types";
+import { apiFailure, createRole, listRoles, passwordPolicyError } from "@/lib/employees";
+import { SelectWithCreate } from "@/components/employees/SelectWithCreate";
+import type { Department, Employee, EmployeePage, EmployeeRole } from "@/lib/types";
 import { Skeleton } from "@/components/ui/Skeleton";
+
+// Fields the server can blame in a `{ error, field }` answer, shown inline.
+type FormField =
+  | "name"
+  | "email"
+  | "phone"
+  | "job_title"
+  | "department_id"
+  | "manager_id"
+  | "role_id"
+  | "employment_status"
+  | "bio"
+  | "password"
+  | "confirm";
+const FORM_FIELDS: readonly string[] = [
+  "name",
+  "email",
+  "phone",
+  "job_title",
+  "department_id",
+  "manager_id",
+  "role_id",
+  "employment_status",
+  "bio",
+  "password",
+  "confirm",
+];
+function isFormField(f: string | null): f is FormField {
+  return f !== null && FORM_FIELDS.includes(f);
+}
 
 /**
  * Employee Details — a dedicated page (replaces the old right-side drawer).
  *
  * Default view: a centered, read-only details card matching the "New Employee"
- * design language (Full Name, Email, Password [masked], Phone) with an optional
- * avatar / name / status header. Admins get an "Edit" button that reveals the
- * full editable form (name/email/phone/job/department/status/bio) + Archive —
- * the existing edit/archive logic is preserved exactly, just gated behind the
- * toggle so viewing is the calm default. No API, schema, auth, or business-rule
- * changes — presentation + navigation only.
+ * design language (Full Name, Email, Password [masked], Phone, Role) with an
+ * avatar / name / status header. Admins get an "Edit" button (also reachable
+ * from the Employees list's Edit action as `?edit=1`) that reveals the full
+ * editable form (name/email/phone/job/department/manager/role/status/bio), a
+ * separate Reset password section, and Archive.
  *
  * Password: employee passwords are bcrypt-hashed and never returned by the API,
  * so there is nothing to reveal. The eye toggle swaps the masked dots for an
- * honest security note rather than any real value.
+ * honest security note rather than any real value. Reset password sends a new
+ * one with the same PATCH (blank = unchanged); the server applies the account
+ * password policy, hashes it and signs that login out everywhere.
  */
 export default function EmployeeDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const router = useRouter();
+  // ?edit=1: opened from the Employees list's Edit action. Open straight in
+  // the edit form, and go back to the list after saving.
+  const fromListEdit = useSearchParams().get("edit") === "1";
   const { user } = useAuth();
   const [emp, setEmp] = useState<Employee | null>(null);
   const [depts, setDepts] = useState<Department[]>([]);
+  const [roles, setRoles] = useState<EmployeeRole[]>([]);
+  const [people, setPeople] = useState<Employee[]>([]);
   const [edit, setEdit] = useState(false);
   const [draft, setDraft] = useState<Partial<Employee>>({});
+  const [pw, setPw] = useState({ next: "", confirm: "" });
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [fieldErr, setFieldErr] = useState<Partial<Record<FormField, string>>>({});
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showPw, setShowPw] = useState(false);
@@ -48,11 +92,14 @@ export default function EmployeeDetailPage() {
         job_title: r.job_title,
         department_id: r.department_id,
         manager_id: r.manager_id,
+        role_id: r.role_id,
         employment_status: r.employment_status === "terminated" ? "active" : r.employment_status,
         bio: r.bio,
       });
-    } catch (e: any) {
-      setErr(e?.body?.error || e?.message || "load failed");
+      setPw({ next: "", confirm: "" });
+      setFieldErr({});
+    } catch (e: unknown) {
+      setErr(apiFailure(e, "load failed").message);
     }
   }
 
@@ -61,6 +108,20 @@ export default function EmployeeDetailPage() {
     getJSON<Department[]>("/api/departments").then(setDepts).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+
+  const isAdminUser = user?.role === "admin";
+  // Role and manager pickers: admins only (they're the only ones who edit).
+  useEffect(() => {
+    if (!isAdminUser) return;
+    listRoles().then(setRoles).catch(() => {});
+    getJSON<EmployeePage>("/api/employees?page_size=100")
+      .then((r) => setPeople(r.items))
+      .catch(() => {});
+  }, [isAdminUser]);
+
+  useEffect(() => {
+    if (fromListEdit && isAdminUser && emp && emp.employment_status !== "terminated") setEdit(true);
+  }, [fromListEdit, isAdminUser, emp?.id, emp?.employment_status]);
 
   if (err && !emp)
     return (
@@ -97,34 +158,64 @@ export default function EmployeeDetailPage() {
 
   async function save() {
     if (!emp) return;
-    setBusy(true);
     setErr(null);
+
+    // Client checks first; the server enforces the same rules again.
+    const errs: Partial<Record<FormField, string>> = {};
+    if (!(draft.name || "").trim()) errs.name = "Enter a name.";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test((draft.email || "").trim())) errs.email = "Enter a valid email.";
+    const resetting = pw.next !== "" || pw.confirm !== "";
+    if (resetting) {
+      const policy = passwordPolicyError(pw.next);
+      if (policy) errs.password = policy;
+      else if (pw.next !== pw.confirm) errs.confirm = "Passwords don't match.";
+    }
+    setFieldErr(errs);
+    if (Object.keys(errs).length) return;
+
+    setBusy(true);
     try {
-      const payload: any = {};
-      const editable: (keyof Employee)[] = [
-        "name",
-        "email",
-        "phone",
-        "job_title",
-        "department_id",
-        "manager_id",
-        "employment_status",
-        "bio",
-      ];
-      for (const k of editable) {
-        const v = (draft as any)[k];
-        if (v === undefined) continue;
-        if (v === "" && (k === "department_id" || k === "manager_id")) (payload as any)[k] = null;
-        else (payload as any)[k] = v;
-      }
+      const payload: Record<string, string | number | null> = {
+        name: (draft.name || "").trim(),
+        email: (draft.email || "").trim(),
+        phone: draft.phone ?? null,
+        job_title: draft.job_title ?? null,
+        department_id: draft.department_id ?? null,
+        manager_id: draft.manager_id ?? null,
+        role_id: draft.role_id ?? null,
+        employment_status: draft.employment_status || "active",
+        bio: draft.bio ?? null,
+      };
+      // Blank = unchanged: the password key is only sent when one was typed.
+      if (resetting) payload.password = pw.next;
       const updated = await patchJSON<Employee>(`/api/employees/${emp.id}`, payload);
+      setPw({ next: "", confirm: "" });
+      toast.success(
+        resetting ? `${updated.name} saved · password reset, signed out on every device` : `${updated.name} saved`
+      );
+      if (fromListEdit) {
+        // The list refetches on mount, so the row shows the saved values.
+        router.push("/employees");
+        return;
+      }
       setEmp(updated);
       setEdit(false);
-    } catch (e: any) {
-      setErr(e?.body?.error || e?.message || "save failed");
+    } catch (e: unknown) {
+      const { message, field } = apiFailure(e, "save failed");
+      if (isFormField(field)) setFieldErr({ [field]: message });
+      else setErr(message);
     } finally {
       setBusy(false);
     }
+  }
+
+  function cancelEdit() {
+    if (fromListEdit) {
+      router.push("/employees");
+      return;
+    }
+    setEdit(false);
+    load();
   }
 
   async function archive() {
@@ -231,39 +322,94 @@ export default function EmployeeDetailPage() {
             <Field label="Phone Number">
               <ReadOnlyBox value={emp.phone || "Not assigned"} />
             </Field>
+            <Field label="Role">
+              <div className="w-full rounded-md border border-border-subtle bg-bg-base text-sm py-2 px-3 min-h-[38px] flex items-center">
+                <RolePill name={emp.role_name} color={emp.role_color} />
+              </div>
+            </Field>
           </div>
         </div>
       ) : (
-        /* ---- Edit form (admin) — existing logic preserved ---- */
+        /* ---- Edit form (admin) ---- */
         <div className="mt-5 bg-bg-surface rounded-lg border border-border-subtle p-6 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-5">
-          <Field label="Full name">
-            <input value={draft.name || ""} onChange={(e) => setDraft({ ...draft, name: e.target.value })} className="input" />
+          <Field label="Full name" error={fieldErr.name}>
+            <input
+              value={draft.name || ""}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              aria-invalid={!!fieldErr.name}
+              className="input"
+            />
           </Field>
-          <Field label="Email">
-            <input type="email" value={draft.email || ""} onChange={(e) => setDraft({ ...draft, email: e.target.value })} className="input" />
+          <Field label="Email" error={fieldErr.email}>
+            <input
+              type="email"
+              value={draft.email || ""}
+              onChange={(e) => setDraft({ ...draft, email: e.target.value })}
+              aria-invalid={!!fieldErr.email}
+              className="input"
+            />
           </Field>
-          <Field label="Phone">
+          <Field label="Phone" error={fieldErr.phone}>
             <input value={draft.phone || ""} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} className="input" />
           </Field>
-          <Field label="Job title">
+          <Field label="Job title" error={fieldErr.job_title}>
             <input value={draft.job_title || ""} onChange={(e) => setDraft({ ...draft, job_title: e.target.value })} className="input" />
           </Field>
-          <Field label="Department">
+          <Field label="Department" error={fieldErr.department_id}>
+            <SelectWithCreate
+              value={draft.department_id ?? null}
+              options={depts.filter((d) => !d.archived)}
+              emptyLabel="—"
+              newLabel="department"
+              onChange={(department_id) => setDraft({ ...draft, department_id })}
+              onCreate={async (name) => {
+                const d = await postJSON<Department>("/api/departments", { name });
+                setDepts((cur) => [...cur, d].sort((a, b) => a.name.localeCompare(b.name)));
+                return d;
+              }}
+              invalid={!!fieldErr.department_id}
+            />
+          </Field>
+          <Field label="Manager" error={fieldErr.manager_id}>
             <select
-              value={draft.department_id == null ? "" : draft.department_id}
-              onChange={(e) => setDraft({ ...draft, department_id: e.target.value === "" ? null : Number(e.target.value) })}
+              value={draft.manager_id == null ? "" : draft.manager_id}
+              onChange={(e) => setDraft({ ...draft, manager_id: e.target.value === "" ? null : Number(e.target.value) })}
+              aria-invalid={!!fieldErr.manager_id}
               className="input"
             >
               <option value="">—</option>
-              {depts.filter((d) => !d.archived).map((d) => (
-                <option key={d.id} value={d.id}>{d.name}</option>
-              ))}
+              {/* The current manager stays listed even if not on the first page. */}
+              {draft.manager_id != null && !people.some((p) => p.id === draft.manager_id) && (
+                <option value={draft.manager_id}>{emp.manager_name || `#${draft.manager_id}`}</option>
+              )}
+              {people
+                .filter((p) => p.id !== emp.id)
+                .map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
             </select>
           </Field>
-          <Field label="Status">
+          <Field label="Role" error={fieldErr.role_id}>
+            <SelectWithCreate
+              value={draft.role_id ?? null}
+              options={roles}
+              emptyLabel="Unassigned"
+              newLabel="role"
+              onChange={(role_id) => setDraft({ ...draft, role_id })}
+              onCreate={async (name) => {
+                const r = await createRole({ name });
+                setRoles((cur) => [...cur, r].sort((a, b) => a.name.localeCompare(b.name)));
+                return r;
+              }}
+              invalid={!!fieldErr.role_id}
+            />
+          </Field>
+          <Field label="Status" error={fieldErr.employment_status}>
             <select
               value={draft.employment_status || "active"}
-              onChange={(e) => setDraft({ ...draft, employment_status: e.target.value as any })}
+              onChange={(e) =>
+                setDraft({ ...draft, employment_status: e.target.value === "on_leave" ? "on_leave" : "active" })
+              }
               className="input"
             >
               <option value="active">active</option>
@@ -278,10 +424,46 @@ export default function EmployeeDetailPage() {
               rows={4}
               className="input"
             />
+            {fieldErr.bio && <div className="mt-1 text-xs text-status-offline">{fieldErr.bio}</div>}
           </div>
+
+          {/* ---- Reset password: separate from the profile fields ---- */}
+          <div className="md:col-span-2 border-t border-border-subtle pt-5">
+            <div className="text-base font-semibold text-text-primary">Reset password</div>
+            <p className="text-xs text-text-tertiary mt-1 leading-relaxed">
+              Leave blank to keep the current password. A new one needs 12–24 characters with at least 3 of:
+              lowercase, uppercase, a number, a symbol. Saving it signs {user?.id === emp.user_id ? "you" : emp.name} out
+              on every device.
+            </p>
+          </div>
+          <Field label="New password" error={fieldErr.password}>
+            <PasswordInput
+              value={pw.next}
+              onChange={(v) => {
+                setPw({ ...pw, next: v });
+                setFieldErr((f) => ({ ...f, password: undefined }));
+              }}
+              shown={showNewPw}
+              onToggle={() => setShowNewPw((v) => !v)}
+              invalid={!!fieldErr.password}
+            />
+          </Field>
+          <Field label="Confirm password" error={fieldErr.confirm}>
+            <PasswordInput
+              value={pw.confirm}
+              onChange={(v) => {
+                setPw({ ...pw, confirm: v });
+                setFieldErr((f) => ({ ...f, confirm: undefined }));
+              }}
+              shown={showNewPw}
+              onToggle={() => setShowNewPw((v) => !v)}
+              invalid={!!fieldErr.confirm}
+            />
+          </Field>
+
           <div className="md:col-span-2 flex justify-end gap-3 pt-1">
             <button
-              onClick={() => { setEdit(false); load(); }}
+              onClick={cancelEdit}
               className="px-4 py-2 border border-border-subtle rounded-md text-sm text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition-colors"
             >
               Cancel
@@ -314,6 +496,9 @@ export default function EmployeeDetailPage() {
           border-color: var(--text-accent);
           box-shadow: var(--focus-ring);
         }
+        :global(.input[aria-invalid="true"]) {
+          border-color: var(--status-offline);
+        }
       `}</style>
       {confirmDialog}
     </Wrap>
@@ -339,13 +524,55 @@ function ReadOnlyBox({ value }: { value: string }) {
   );
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
+function PasswordInput({
+  value,
+  onChange,
+  shown,
+  onToggle,
+  invalid,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  shown: boolean;
+  onToggle: () => void;
+  invalid: boolean;
+}) {
+  return (
+    <div className="relative">
+      <input
+        type={shown ? "text" : "password"}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        maxLength={24}
+        autoComplete="new-password"
+        aria-invalid={invalid}
+        className="input pr-10"
+      />
+      <button
+        type="button"
+        onClick={onToggle}
+        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-text-tertiary hover:text-text-primary transition-colors"
+        aria-label={shown ? "hide password" : "show password"}
+        tabIndex={-1}
+      >
+        {shown ? <EyeOff size={16} /> : <Eye size={16} />}
+      </button>
+    </div>
+  );
+}
+
+function Field({ label, error, children }: { label: string; error?: string; children: React.ReactNode }) {
   return (
     <label className="block">
       <div className="text-xs font-semibold uppercase tracking-wider text-text-secondary mb-1.5">
         {label}
       </div>
       {children}
+      {error && (
+        <div role="alert" className="mt-1 text-xs text-status-offline">
+          {error}
+        </div>
+      )}
     </label>
   );
 }

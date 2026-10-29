@@ -26,9 +26,13 @@ import {
 } from "../activity.js";
 import { getPool } from "../../auth/db.js";
 import { getPresenceLog } from "../../presence/db.js";
+import rolesRouter from "./roles.js";
 
 const router = express.Router();
 router.use(requireAuth());
+// Custom roles live under the Employees module only. Mounted before the
+// `/:id` routes, which would otherwise take "roles" as an employee id.
+router.use("/roles", rolesRouter);
 
 const upload = multer({ dest: path.join(os.tmpdir(), "hr-uploads"), limits: { fileSize: 4 * 1024 * 1024 } });
 
@@ -46,6 +50,8 @@ router.get("/", async (req, res) => {
     const r = await listEmployees({
       canSeeTerminated: req.user.role === "admin",
       departmentId: req.query.department_id ? Number(req.query.department_id) : null,
+      // A role id, or "none" for employees without a role.
+      roleId: req.query.role_id === "none" ? "none" : req.query.role_id ? Number(req.query.role_id) : null,
       managerId: req.query.manager_id ? Number(req.query.manager_id) : null,
       status: req.query.status ? String(req.query.status) : null,
       q: req.query.q ? String(req.query.q) : null,
@@ -259,7 +265,17 @@ router.patch("/:id", requireRole("admin"), requireCsrf(), async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id)) return res.status(400).json({ error: "bad id" });
     const r = await updateEmployeeAdmin({ id, actor: req.user, sourceIp: ipOf(req), body: req.body || {} });
-    res.json(r);
+    // A new password revoked every session of that login (service); also
+    // close their open sockets so a recovered socket can't outlive the
+    // revoke, as /api/users does. Best-effort.
+    if (r.passwordChanged) {
+      try {
+        req.app.get("io")?.in(`user:${r.employee.user_id}`).disconnectSockets(true);
+      } catch (err) {
+        console.error("employee password reset disconnectSockets fail:", err.message);
+      }
+    }
+    res.json(r.employee);
   } catch (e) {
     send(res, e);
   }

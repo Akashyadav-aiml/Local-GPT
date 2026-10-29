@@ -1,25 +1,27 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Eye, EyeOff } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
 import { postJSON } from "@/lib/api";
-import type { Employee } from "@/lib/types";
+import { createRole, listRoles } from "@/lib/employees";
+import { SelectWithCreate } from "@/components/employees/SelectWithCreate";
+import type { Employee, EmployeeRole } from "@/lib/types";
 
 /**
- * Simplified employee creation. Admins enter only the four required fields —
- * Full Name, Email, Password, Phone. Everything else uses system/back-end
+ * Simplified employee creation. Admins enter the four required fields —
+ * Full Name, Email, Password, Phone — plus an optional custom Role (from
+ * Manage roles; Unassigned by default). Everything else uses system/back-end
  * defaults and is editable later from the employee's profile:
  *
- *   role            → "operator"        (sent here; spec default)
+ *   role            → "operator"        (portal access role; sent here; spec default)
  *   employment_status → "active"        (back-end default in createEmployeeWithUser)
  *   department / manager / bio / job_title → empty (back-end defaults to NULL)
  *   joining_date    → current date      (sent here)
  *   created_by      → current admin     (recorded in the audit log by the API)
  *   username (login) → the email        (no separate username to type)
  *
- * This is a UI/UX simplification only — no API, schema, auth, or business-rule
- * changes. The back-end createEmployeeWithUser already accepts this payload.
+ * The back-end createEmployeeWithUser accepts this payload.
  */
 export default function NewEmployeePage() {
   const { user } = useAuth();
@@ -28,6 +30,13 @@ export default function NewEmployeePage() {
   const [showPw, setShowPw] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Custom Employees-page role; "" = Unassigned.
+  const [roleId, setRoleId] = useState<number | "">("");
+  const [roles, setRoles] = useState<EmployeeRole[]>([]);
+
+  useEffect(() => {
+    listRoles().then(setRoles).catch(() => {});
+  }, []);
 
   if (user && user.role !== "admin") {
     return <div className="max-w-2xl mx-auto px-6 py-8 text-text-accent">Admin only.</div>;
@@ -50,6 +59,7 @@ export default function NewEmployeePage() {
         password: form.password,
         phone: form.phone.trim(),
         role: "operator", // default role
+        role_id: roleId === "" ? null : roleId,
         joining_date: Date.now(), // current date
       };
       const created = await postJSON<Employee>("/api/employees", payload);
@@ -127,6 +137,21 @@ export default function NewEmployeePage() {
             required
             autoComplete="off"
             className="input"
+          />
+        </Field>
+
+        <Field label="Role">
+          <SelectWithCreate
+            value={roleId === "" ? null : roleId}
+            options={roles}
+            emptyLabel="Unassigned"
+            newLabel="role"
+            onChange={(id) => setRoleId(id ?? "")}
+            onCreate={async (name) => {
+              const r = await createRole({ name });
+              setRoles((cur) => [...cur, r].sort((a, b) => a.name.localeCompare(b.name)));
+              return r;
+            }}
           />
         </Field>
 

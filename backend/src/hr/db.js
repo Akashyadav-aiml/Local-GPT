@@ -37,6 +37,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_hr_employees_email_active
 CREATE INDEX IF NOT EXISTS ix_hr_employees_department ON hr_employees(department_id, employment_status);
 CREATE INDEX IF NOT EXISTS ix_hr_employees_manager ON hr_employees(manager_id);
 CREATE INDEX IF NOT EXISTS ix_hr_employees_status ON hr_employees(employment_status);
+
+-- Custom roles, defined by admins on the Employees page. Not the portal's
+-- access role (auth_users.role admin|operator|viewer): a role here is a label
+-- only and grants nothing. Deleting one unassigns its employees.
+CREATE TABLE IF NOT EXISTS hr_roles (
+  id           SERIAL PRIMARY KEY,
+  name         TEXT NOT NULL,
+  name_lc      TEXT NOT NULL UNIQUE,
+  description  TEXT,
+  color        TEXT,
+  created_at   BIGINT NOT NULL,
+  created_by   INTEGER REFERENCES auth_users(id) ON DELETE SET NULL
+);
+
+ALTER TABLE hr_employees
+  ADD COLUMN IF NOT EXISTS role_id INTEGER REFERENCES hr_roles(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS ix_hr_employees_role ON hr_employees(role_id);
 `;
 
 export async function initHrSchema() {

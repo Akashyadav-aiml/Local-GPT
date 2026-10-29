@@ -4,8 +4,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/AuthGate";
 import { deleteJSON, getJSON, postJSON } from "@/lib/api";
-import type { Employee, EmployeePage, Department } from "@/lib/types";
-import { Search, Plus, MessageSquare, UserX, Trash2 } from "lucide-react";
+import type { Employee, EmployeePage, Department, EmployeeRole } from "@/lib/types";
+import { Search, Plus, MessageSquare, UserX, Trash2, Pencil, Tags } from "lucide-react";
+import { listRoles } from "@/lib/employees";
+import { RolePill } from "@/components/employees/RolePill";
+import { ManageRolesDialog } from "@/components/employees/ManageRolesDialog";
 import {
   listPresence,
   PresenceRow,
@@ -55,6 +58,10 @@ export default function EmployeesPage() {
   const [presence, setPresence] = useState<Map<number, PresenceRow>>(new Map());
   const [filter, setFilter] = useState("");
   const [deptId, setDeptId] = useState<number | "">("");
+  // A role id, "none" (Unassigned) or "" (all roles).
+  const [roleFilter, setRoleFilter] = useState<number | "none" | "">("");
+  const [roles, setRoles] = useState<EmployeeRole[]>([]);
+  const [manageRolesOpen, setManageRolesOpen] = useState(false);
   const [showTerminated, setShowTerminated] = useState(false);
   const [page, setPage] = useState(1);
   const [err, setErr] = useState<string | null>(null);
@@ -65,6 +72,16 @@ export default function EmployeesPage() {
   // Tapping an employee opens the dedicated details page (replaces the old
   // right-side drawer).
   const openEmployee = (e: Employee) => router.push(`/employees/${e.id}`);
+  // Edit opens the same page straight in its edit form; saving returns here.
+  const editEmployee = (e: Employee) => router.push(`/employees/${e.id}?edit=1`);
+
+  async function reloadRoles() {
+    try {
+      setRoles(await listRoles());
+    } catch {
+      // The filter and badges just stay as they were.
+    }
+  }
 
   async function reload() {
     setErr(null);
@@ -72,6 +89,7 @@ export default function EmployeesPage() {
       const qs = new URLSearchParams();
       if (filter) qs.set("q", filter);
       if (deptId !== "") qs.set("department_id", String(deptId));
+      if (roleFilter !== "") qs.set("role_id", String(roleFilter));
       qs.set("page", String(page));
       qs.set("page_size", "25");
       if (showTerminated && user?.role === "admin") qs.set("status", "active,on_leave,terminated");
@@ -86,6 +104,7 @@ export default function EmployeesPage() {
     getJSON<Department[]>("/api/departments")
       .then(setDepts)
       .catch(() => {});
+    reloadRoles();
   }, []);
 
   useEffect(() => {
@@ -150,7 +169,7 @@ export default function EmployeesPage() {
   useEffect(() => {
     const id = setTimeout(reload, 200);
     return () => clearTimeout(id);
-  }, [filter, deptId, showTerminated, page]);
+  }, [filter, deptId, roleFilter, showTerminated, page]);
 
   const totalPages = useMemo(
     () => (data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1),
@@ -194,13 +213,22 @@ export default function EmployeesPage() {
             {data ? `${data.total} ${data.total === 1 ? "person" : "people"}` : "Loading directory"}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <Link
             href="/whatsapp"
             className="inline-flex items-center gap-1.5 bg-bg-surface border border-border-subtle hover:bg-bg-elevated text-text-secondary hover:text-text-primary font-medium px-3 py-2 rounded-lg text-sm transition-colors"
           >
             <MessageSquare size={14} /> Open WhatsApp
           </Link>
+          {user?.role === "admin" && (
+            <button
+              type="button"
+              onClick={() => setManageRolesOpen(true)}
+              className="inline-flex items-center gap-1.5 bg-bg-surface border border-border-subtle hover:bg-bg-elevated text-text-secondary hover:text-text-primary font-medium px-3 py-2 rounded-lg text-sm transition-colors"
+            >
+              <Tags size={14} /> Manage roles
+            </button>
+          )}
           {user?.role === "admin" && (
             <Link
               href="/employees/new"
@@ -221,7 +249,7 @@ export default function EmployeesPage() {
               setPage(1);
               setFilter(e.target.value);
             }}
-            placeholder="Search name, email, title"
+            placeholder="Search name, email, title, role"
             className="bg-transparent flex-1 px-2 py-1.5 text-sm text-text-primary outline-none placeholder:text-text-disabled"
           />
         </div>
@@ -239,6 +267,24 @@ export default function EmployeesPage() {
               {d.name}
             </option>
           ))}
+        </select>
+        <select
+          value={roleFilter}
+          onChange={(e) => {
+            const v = e.target.value;
+            setPage(1);
+            setRoleFilter(v === "" || v === "none" ? v : Number(v));
+          }}
+          aria-label="Filter by role"
+          className="px-3 py-1.5 border border-border-subtle rounded-md text-sm text-text-secondary bg-bg-base"
+        >
+          <option value="">All roles</option>
+          {roles.map((r) => (
+            <option key={r.id} value={r.id}>
+              {r.name}
+            </option>
+          ))}
+          <option value="none">Unassigned</option>
         </select>
         {user?.role === "admin" && (
           <label className="flex items-center gap-2 text-sm text-text-secondary">
@@ -262,13 +308,14 @@ export default function EmployeesPage() {
           horizontal scrolling on phones (the card list below takes over).
           Admins see all columns; employees see the simplified set. */}
       <div className="hidden md:block bg-bg-surface rounded-lg border border-border-subtle overflow-x-auto">
-        <table className="w-full text-sm min-w-[640px]">
+        <table className={`w-full text-sm ${isAdmin ? "min-w-[880px]" : "min-w-[640px]"}`}>
           <thead className="bg-bg-elevated">
             <tr>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Name</th>
               {isAdmin && (
                 <>
                   <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Title</th>
+                  <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Role</th>
                   <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Department</th>
                   <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Manager</th>
                 </>
@@ -285,8 +332,8 @@ export default function EmployeesPage() {
               <>
                 {[0, 1, 2, 3, 4].map((i) => (
                   <tr key={i}>
-                    <td colSpan={isAdmin ? 7 : 3}>
-                      <SkeletonRow cols={isAdmin ? 7 : 3} />
+                    <td colSpan={isAdmin ? 8 : 3}>
+                      <SkeletonRow cols={isAdmin ? 8 : 3} />
                     </td>
                   </tr>
                 ))}
@@ -300,6 +347,7 @@ export default function EmployeesPage() {
                 showPresence
                 isAdmin={isAdmin}
                 onOpen={isAdmin ? openEmployee : undefined}
+                onEdit={isAdmin ? editEmployee : undefined}
                 onDelete={isAdmin ? handleDelete : undefined}
                 deleting={deletingId === e.id}
               />
@@ -329,6 +377,7 @@ export default function EmployeesPage() {
             presence={presence.get(e.user_id) || null}
             isAdmin={isAdmin}
             onOpen={isAdmin ? openEmployee : undefined}
+            onEdit={isAdmin ? editEmployee : undefined}
             onDelete={isAdmin ? handleDelete : undefined}
             deleting={deletingId === e.id}
           />
@@ -342,9 +391,13 @@ export default function EmployeesPage() {
           <EmptyState
             icon={UserX}
             title="No employees match"
-            description={filter ? "Try clearing the search or changing the department filter." : "Add the first employee to populate the directory."}
+            description={
+              filter || deptId !== "" || roleFilter !== ""
+                ? "Try clearing the search or changing the department or role filter."
+                : "Add the first employee to populate the directory."
+            }
             action={
-              user?.role === "admin" && !filter ? (
+              user?.role === "admin" && !filter && deptId === "" && roleFilter === "" ? (
                 <Link
                   href="/employees/new"
                   className="inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm transition-opacity"
@@ -405,6 +458,17 @@ export default function EmployeesPage() {
         </div>
       )}
 
+      {manageRolesOpen && (
+        <ManageRolesDialog
+          roles={roles}
+          onClose={() => setManageRolesOpen(false)}
+          onChanged={async () => {
+            await reloadRoles();
+            await reload();
+          }}
+        />
+      )}
+
       {data && (
         <div className="flex items-center justify-between mt-4 text-sm text-text-tertiary">
           <div className="tabular-nums">{data.total} total · page {data.page} of {totalPages}</div>
@@ -430,12 +494,17 @@ export default function EmployeesPage() {
   );
 }
 
+// Row actions (Edit, Delete): one look so they line up.
+const ROW_ACTION_CLASS =
+  "inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-text-secondary hover:text-text-accent hover:bg-bg-base border border-transparent hover:border-border-subtle transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-text-secondary disabled:hover:bg-transparent disabled:hover:border-transparent";
+
 function EmployeeRow({
   e,
   presence,
   showPresence,
   isAdmin,
   onOpen,
+  onEdit,
   onDelete,
   deleting,
 }: {
@@ -444,6 +513,7 @@ function EmployeeRow({
   showPresence: boolean;
   isAdmin: boolean;
   onOpen?: (e: Employee) => void;
+  onEdit?: (e: Employee) => void;
   onDelete?: (e: Employee) => void;
   deleting?: boolean;
 }) {
@@ -468,6 +538,9 @@ function EmployeeRow({
       {isAdmin && (
         <>
           <td className="px-4 py-2.5 text-text-secondary font-medium">{e.job_title || <span className="text-text-disabled">—</span>}</td>
+          <td className="px-4 py-2.5">
+            <RolePill name={e.role_name} color={e.role_color} />
+          </td>
           <td className="px-4 py-2.5 text-text-secondary font-medium">{e.department_name || <span className="text-text-disabled">—</span>}</td>
           <td className="px-4 py-2.5 text-text-secondary font-medium">{e.manager_name || <span className="text-text-disabled">—</span>}</td>
         </>
@@ -487,17 +560,29 @@ function EmployeeRow({
         </td>
       )}
       {isAdmin && (
-        <td className="px-4 py-2.5 text-right">
-          <button
-            type="button"
-            onClick={() => onDelete?.(e)}
-            disabled={deleting}
-            title={alreadyTerminated ? "Delete permanently (frees the username)" : "Delete employee (mark terminated, disable login)"}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-text-secondary hover:text-text-accent hover:bg-bg-base border border-transparent hover:border-border-subtle transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-text-secondary disabled:hover:bg-transparent disabled:hover:border-transparent"
-          >
-            <Trash2 size={14} />
-            {deleting ? "Deleting…" : "Delete"}
-          </button>
+        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => onEdit?.(e)}
+              disabled={alreadyTerminated || deleting}
+              title={alreadyTerminated ? "Terminated employees can't be edited" : "Edit employee and reset password"}
+              className={ROW_ACTION_CLASS}
+            >
+              <Pencil size={14} />
+              Edit
+            </button>
+            <button
+              type="button"
+              onClick={() => onDelete?.(e)}
+              disabled={deleting}
+              title={alreadyTerminated ? "Delete permanently (frees the username)" : "Delete employee (mark terminated, disable login)"}
+              className={ROW_ACTION_CLASS}
+            >
+              <Trash2 size={14} />
+              {deleting ? "Deleting…" : "Delete"}
+            </button>
+          </div>
         </td>
       )}
     </tr>
@@ -515,6 +600,7 @@ function EmployeeCard({
   presence,
   isAdmin,
   onOpen,
+  onEdit,
   onDelete,
   deleting,
 }: {
@@ -522,6 +608,7 @@ function EmployeeCard({
   presence: PresenceRow | null;
   isAdmin: boolean;
   onOpen?: (e: Employee) => void;
+  onEdit?: (e: Employee) => void;
   onDelete?: (e: Employee) => void;
   deleting?: boolean;
 }) {
@@ -559,8 +646,9 @@ function EmployeeCard({
         </div>
       </div>
 
-      {isAdmin && (e.job_title || e.department_name) && (
-        <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-text-secondary">
+      {isAdmin && (e.job_title || e.department_name || e.role_name) && (
+        <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-secondary">
+          {e.role_name && <RolePill name={e.role_name} color={e.role_color} />}
           {e.job_title && <span className="break-words">{e.job_title}</span>}
           {e.job_title && e.department_name && <span className="text-text-disabled">·</span>}
           {e.department_name && <span className="break-words">{e.department_name}</span>}
@@ -576,20 +664,36 @@ function EmployeeCard({
           </span>
         </div>
         {isAdmin && (
-          <button
-            type="button"
-            onClick={(ev) => {
-              // Don't let the card's open-drawer click fire too.
-              ev.stopPropagation();
-              onDelete?.(e);
-            }}
-            disabled={deleting}
-            title={alreadyTerminated ? "Delete permanently (frees the username)" : "Delete employee (mark terminated, disable login)"}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-text-secondary hover:text-text-accent hover:bg-bg-base border border-transparent hover:border-border-subtle transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-text-secondary disabled:hover:bg-transparent disabled:hover:border-transparent shrink-0"
-          >
-            <Trash2 size={14} />
-            {deleting ? "Deleting…" : "Delete"}
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={(ev) => {
+                // Don't let the card's open-details click fire too.
+                ev.stopPropagation();
+                onEdit?.(e);
+              }}
+              disabled={alreadyTerminated || deleting}
+              title={alreadyTerminated ? "Terminated employees can't be edited" : "Edit employee and reset password"}
+              className={ROW_ACTION_CLASS}
+            >
+              <Pencil size={14} />
+              Edit
+            </button>
+            <button
+              type="button"
+              onClick={(ev) => {
+                // Don't let the card's open-drawer click fire too.
+                ev.stopPropagation();
+                onDelete?.(e);
+              }}
+              disabled={deleting}
+              title={alreadyTerminated ? "Delete permanently (frees the username)" : "Delete employee (mark terminated, disable login)"}
+              className={ROW_ACTION_CLASS}
+            >
+              <Trash2 size={14} />
+              {deleting ? "Deleting…" : "Delete"}
+            </button>
+          </div>
         )}
       </div>
     </div>

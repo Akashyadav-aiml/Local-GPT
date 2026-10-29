@@ -181,6 +181,10 @@ export type Employee = {
   department_name: string | null;
   manager_id: number | null;
   manager_name: string | null;
+  /** Custom Employees-page role (hr_roles); not the portal access `role`. */
+  role_id: number | null;
+  role_name: string | null;
+  role_color: EmployeeRoleColor | null;
   employment_status: EmploymentStatus;
   joining_date: number | null;
   photo_url: string | null;
@@ -204,6 +208,20 @@ export type Department = {
   created_at: number;
   archived_at: number | null;
   active_employee_count: number;
+};
+
+export type EmployeeRoleColor = "gray" | "red" | "orange" | "yellow" | "green" | "blue" | "purple" | "pink";
+
+/** A custom role defined on the Employees page (`/api/employees/roles`). */
+export type EmployeeRole = {
+  id: number;
+  name: string;
+  description: string | null;
+  color: EmployeeRoleColor | null;
+  created_at: number;
+  created_by: number | null;
+  /** Employees (terminated included) a delete would unassign. */
+  employee_count: number;
 };
 
 export type AuthUser = {
