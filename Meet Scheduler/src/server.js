@@ -610,7 +610,8 @@ function createApp(db) {
   });
 
   // Instant meeting: a Google Meet that starts now on the signed-in user's own calendar, for the host to
-  // join and share by hand. Not a booking: no client, no emails, nothing in Bookings; the event's busy
+  // join and share by hand. Not a booking: no client, no emails, no reminders; it is kept in
+  // instant_meetings and listed with the bookings (GET /api/admin/instant-meetings). The event's busy
   // hour keeps that user's booking links off it (freeBusy). Never a fake link (invariant 3): simulation
   // mode refuses, and an event Google gave no link for is deleted rather than left behind.
   const INSTANT_MIN = 60;
@@ -630,7 +631,40 @@ function createApp(db) {
       google.cancelEvent(uid, ev.eventId).catch(e => console.error('[google] cleanup of instant meeting failed', e.message));
       throw new BookingError(502, 'meet_pending', 'Google did not give a Meet link in time. Try again.');
     }
-    res.status(201).json({ meetLink, start: new Date(startUtc).toISOString(), end: new Date(endUtc).toISOString(), durationMin: INSTANT_MIN });
+    const id = Number(db.prepare(`INSERT INTO instant_meetings (user_id, calendar_event_id, meet_link, start_utc, end_utc, created_at)
+                                   VALUES (?, ?, ?, ?, ?, ?)`).run(uid, ev.eventId ?? null, meetLink, startUtc, endUtc, Date.now()).lastInsertRowid);
+    res.status(201).json({ id, meetLink, start: new Date(startUtc).toISOString(), end: new Date(endUtc).toISOString(), durationMin: INSTANT_MIN });
+  });
+
+  const instantView = m => ({
+    id: m.id, kind: 'instant', meetLink: m.meet_link, status: m.status,
+    start: new Date(m.start_utc).toISOString(), end: new Date(m.end_utc).toISOString(),
+    createdAt: new Date(m.created_at).toISOString(), cancelledAt: m.cancelled_at ? new Date(m.cancelled_at).toISOString() : null,
+  });
+  // The instant meetings of one dashboard, in the same views as Bookings. They have no client, name or
+  // reason, so a search finds none.
+  app.get('/api/admin/instant-meetings', (req, res) => {
+    const view = bookingViewParam(req.query.view);
+    if (String(req.query.q ?? '').trim()) return res.json([]);
+    const now = Date.now();
+    const where = { upcoming: `status = 'confirmed' AND end_utc >= ${now}`, past: `status = 'confirmed' AND end_utc < ${now}`,
+                    cancelled: `status = 'cancelled'`, all: '1 = 1' }[view];
+    const order = { upcoming: 'start_utc ASC', past: 'start_utc DESC', cancelled: 'cancelled_at DESC', all: 'start_utc DESC' }[view];
+    res.json(db.prepare(`SELECT * FROM instant_meetings WHERE user_id = ? AND ${where} ORDER BY ${order} LIMIT 500`).all(req.admin.userId).map(instantView));
+  });
+
+  // Cancel an instant meeting: its Calendar event is deleted (which frees the hour for booking links)
+  // and the row stays, cancelled. Nobody is emailed: it never had guests.
+  app.post('/api/admin/instant-meetings/:id/cancel', async (req, res) => {
+    const uid = req.admin.userId;
+    const m = db.prepare('SELECT * FROM instant_meetings WHERE id = ? AND user_id = ?').get(Number(req.params.id), uid);
+    if (!m) return res.status(404).json({ error: 'Meeting not found.' });
+    if (m.status !== 'confirmed') throw new BookingError(409, 'already_cancelled', 'This meeting is already cancelled.');
+    try { await google.cancelEvent(uid, m.calendar_event_id); }
+    catch (e) { console.error('[google] cancel of instant meeting failed', e.message); throw new BookingError(502, 'calendar_failed', 'We could not update Google Calendar. The meeting is still on. Try again.'); }
+    // Conditional (invariant 10): another tab may have cancelled it while Google was working.
+    db.prepare(`UPDATE instant_meetings SET status = 'cancelled', cancelled_at = ? WHERE id = ? AND status = 'confirmed'`).run(Date.now(), m.id);
+    res.json(instantView(db.prepare('SELECT * FROM instant_meetings WHERE id = ?').get(m.id)));
   });
 
   app.get('/api/admin/emails', (req, res) => {

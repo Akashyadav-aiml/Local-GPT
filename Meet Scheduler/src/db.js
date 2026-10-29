@@ -18,7 +18,7 @@ const DEFAULT_SETTINGS = {
 };
 
 // The tables that belong to one user's dashboard (user_id).
-const USER_TABLES = ['meeting_types', 'weekly_hours', 'date_overrides', 'bookings', 'notifications', 'cohost_hidden', 'cohost_saved'];
+const USER_TABLES = ['meeting_types', 'weekly_hours', 'date_overrides', 'bookings', 'notifications', 'cohost_hidden', 'cohost_saved', 'instant_meetings'];
 
 function open(dbPath) {
   if (dbPath !== ':memory:') fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -172,6 +172,23 @@ function open(dbPath) {
       saved_at INTEGER NOT NULL,
       PRIMARY KEY (user_id, email)
     );
+
+    -- Instant meetings (POST /api/admin/instant-meeting): a Google Meet started now on the user's own
+    -- calendar, with no client and no emails. Not bookings (nothing to remind or reschedule), but listed
+    -- with them in the panel. meet_link is always a real one (invariant 3): a row is written only once
+    -- Google gave it. Cancelling deletes the Calendar event and keeps the row.
+    CREATE TABLE IF NOT EXISTS instant_meetings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      calendar_event_id TEXT,
+      meet_link TEXT NOT NULL,
+      start_utc INTEGER NOT NULL,
+      end_utc INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed','cancelled')),
+      created_at INTEGER NOT NULL,
+      cancelled_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_instant_user ON instant_meetings(user_id, status, start_utc);
 
     -- Left by an unreleased build that saved the client secret and refresh token unencrypted from
     -- Settings. Both now come from .env and google_connections.

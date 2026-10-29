@@ -189,7 +189,7 @@
     // Load everything the three parts need first, then draw the whole page at once, so a refresh
     // after a save never shows half-empty sections.
     const [upcoming, types, hours, overrides] = await Promise.all([
-      api('GET', '/api/admin/bookings?view=upcoming'), api('GET', '/api/admin/types'),
+      loadMeetings('upcoming'), api('GET', '/api/admin/types'),
       api('GET', '/api/admin/weekly-hours'), api('GET', '/api/admin/overrides'),
     ]);
     main.innerHTML = `
@@ -231,6 +231,16 @@
     : b.meetLink
       ? `<a class="btn btn-small" href="${esc(b.meetLink)}" target="_blank" rel="noopener">${MS.videocam()}Join Meet</a>`
       : `<span class="tag warn">${overview.googleConnected ? 'Meet link pending' : 'No Meet link in simulation mode'}</span>`);
+  // Instant meetings (the portal's Instant meeting button) are listed with the bookings: no client, no
+  // emails, a Meet link from the start. Bookings and instant meetings in one list, in the view's order.
+  const isInstant = b => b.kind === 'instant';
+  async function loadMeetings(view, q = '') {
+    const qs = `view=${view}&q=${encodeURIComponent(q)}`;
+    const [bookings, instant] = await Promise.all([api('GET', `/api/admin/bookings?${qs}`), api('GET', `/api/admin/instant-meetings?${qs}`)]);
+    const key = view === 'cancelled' ? b => Date.parse(b.cancelledAt) : b => Date.parse(b.start);
+    const dir = view === 'upcoming' ? 1 : -1;
+    return [...bookings, ...instant].sort((a, b) => dir * (key(a) - key(b)));
+  }
 
   function glance(upcoming) {
     const now = Date.now();
@@ -246,7 +256,7 @@
     return `<section class="glance-grid block" aria-label="Next meeting">
       <div class="box glance"><p class="kicker">${live ? 'Happening now' : 'Next meeting'}</p>
         <p class="glance-when">${esc(dayName(dateKeyHost(next.start)))}, ${esc(fmtHost(next.start))} to ${esc(fmtHost(next.end))}</p>
-        <p class="glance-who"><strong>${esc(next.clientName)}</strong> <span>${esc(next.title)}</span></p>
+        <p class="glance-who">${isInstant(next) ? '<strong>Instant meeting</strong> <span>No client</span>' : `<strong>${esc(next.clientName)}</strong> <span>${esc(next.title)}</span>`}</p>
         <div class="glance-actions">${joinButton(next)}</div></div>
       ${counts}</section>`;
   }
@@ -255,8 +265,8 @@
     const q = encodeURIComponent(bookingQuery);
     const showingUpcoming = bookingView === 'upcoming' && !bookingQuery;
     const [list, upcomingAll] = await Promise.all([
-      api('GET', `/api/admin/bookings?view=${bookingView}&q=${q}`),
-      showingUpcoming ? null : api('GET', '/api/admin/bookings?view=upcoming'),
+      loadMeetings(bookingView, bookingQuery),
+      showingUpcoming ? null : loadMeetings('upcoming'),
     ]);
     const upcoming = upcomingAll || list;
     const groups = new Map();
@@ -291,6 +301,16 @@
         <section class="day-group"><h3>${esc(dayHeading(day))}</h3>
           <ul class="rows bookings">${items.map(b => {
             const open = b.status === 'confirmed' && Date.parse(b.end) >= Date.now();
+            if (isInstant(b)) return `
+            <li>
+              <div class="row-time">${esc(fmtHost(b.start))}<span>to ${esc(fmtHost(b.end))}</span></div>
+              <div class="row-main">
+                <p class="row-who"><strong>Instant meeting</strong><span class="tag">Google Meet</span>${b.status === 'cancelled' ? '<span class="tag bad">Cancelled by admin</span>' : ''}</p>
+                <p class="row-meta">No client.${open ? ' Share the Meet link with anyone you want in the meeting.' : ''}</p>
+                <p class="row-meta">Started from the Instant meeting button on ${esc(stamp(b.createdAt))}${b.cancelledAt ? `. Cancelled on ${esc(stamp(b.cancelledAt))}` : ''}</p>
+              </div>
+              <div class="row-actions">${open ? `${joinButton(b)}<button type="button" class="btn btn-quiet btn-small" data-copy="${esc(b.meetLink)}">Copy link</button><button type="button" class="btn btn-quiet btn-small" data-cancel-instant="${b.id}">Cancel</button>` : ''}</div>
+            </li>`;
             return `
             <li>
               <div class="row-time">${esc(fmtHost(b.start))}<span>to ${esc(fmtHost(b.end))}</span></div>
@@ -327,7 +347,18 @@
       catch (e) { done(); toastError(e); }
     }));
     main.querySelectorAll('[data-move]').forEach(btn => btn.addEventListener('click', () => {
-      rescheduleDialog(list.find(b => b.id === +btn.dataset.move));
+      rescheduleDialog(list.find(b => !isInstant(b) && b.id === +btn.dataset.move));
+    }));
+    main.querySelectorAll('[data-copy]').forEach(btn => btn.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(btn.dataset.copy); toast('Meet link copied.'); }
+      catch { toast('Copy did not work. Open the meeting and copy the link from Google Meet.'); }
+    }));
+    main.querySelectorAll('[data-cancel-instant]').forEach(btn => btn.addEventListener('click', async () => {
+      const ok = await confirmDialog({ title: 'Cancel this instant meeting?', body: 'The Google Calendar event and its Meet link are removed, which frees the hour for your booking links. Nobody is emailed.', yes: 'Cancel meeting' });
+      if (!ok) return;
+      const done = busy(btn, 'Cancelling…');
+      try { await api('POST', `/api/admin/instant-meetings/${btn.dataset.cancelInstant}/cancel`); toast('Instant meeting cancelled.'); route(); }
+      catch (e) { done(); toastError(e); }
     }));
   }
 
@@ -450,13 +481,15 @@
       try {
         const m = await api('POST', '/api/admin/instant-meeting');
         d.innerHTML = `<h2 id="instant-title">Your meeting is ready</h2>
-          <p>Join it now and send the link to anyone you want in the meeting. It is on your Google Calendar from ${esc(fmtHost(m.start))} to ${esc(fmtHost(m.end))}.</p>
+          <p>Join it now and send the link to anyone you want in the meeting. It is on your Google Calendar from ${esc(fmtHost(m.start))} to ${esc(fmtHost(m.end))}, and in Bookings with your other meetings.</p>
           <div class="link-row"><label class="sr-only" for="instant-url">Meet link</label><input id="instant-url" type="text" readonly value="${esc(m.meetLink)}"><button type="button" class="btn btn-quiet btn-small" data-act="copy">Copy</button></div>
           <div class="form-actions">
             <a class="btn" href="${esc(m.meetLink)}" target="_blank" rel="noopener" data-act="close">Join now</a>
             <button type="button" class="btn btn-quiet" data-act="close">Close</button>
           </div>`;
         d.querySelector('[data-act=copy]').focus();
+        // The Dashboard and Bookings list it now: refresh the one behind the dialog.
+        if (['home', 'bookings'].includes(document.getElementById('main')?.dataset.sec)) route();
       } catch (e) {
         if (e.status === 401) return toSignIn();
         d.innerHTML = `<h2 id="instant-title">Instant meeting</h2>
