@@ -115,13 +115,14 @@ fine, because the Baileys constraint forbids a second instance anyway.
 | `wa-chat-search` | 20 | 4/s | 20 burst, then 4/s | in-chat message search + date jump |
 | `wa-search` | 6 | 1/s | 6 burst, then 1/s | global cross-chat search |
 | `wa-name-repair` | **1** | **1/120s** | 1 per 2 minutes | historical sender-name backfill |
-| `wa-maint` | **1** | **1/120s** | 1 per 2 minutes | `/api/whatsapp/{resync,recover}` |
+| `wa-maint` | **1** | **1/`WA_MAINT_COOLDOWN_S`** (900 s) | 1 per 15 minutes, one shared bucket | `/api/whatsapp/{resync,recover}` + `POST /api/wa/company/{sync,recover-missing}` (all admin-only + CSRF; the limiter runs before CSRF, so a CSRF failure still spends the token) |
 | `news-refresh` | **3** | **1/60s** | 3 burst, then 1/min | `POST /api/news/refresh` (manual calendar scrape) |
 | `ai-improve` | 10 | 0.2/s | 10 burst, then 1 per 5 s | `POST /api/ai/improve` (paid Claude API call; also capped at 2000 chars / 4096 output tokens / 15 s) |
-| `cred-reveal` | 30 | 0.5/s | 30 burst, then 1 per 2 s | `GET /api/credentials/:id` (returns decrypted client passwords) |
+| `cred-reveal` | 30 | 0.5/s | 30 burst, then 1 per 2 s | `GET /api/credentials/:id` and `GET /api/credentials/:id/versions/:versionId` (return decrypted client passwords) |
 | `cred-audit` | 60 | 1/s | 60 burst, then 1/s | `POST /api/credentials/:id/audit` (browser-reported reveal / copy) |
 | `cred-vault-login` | 10 | 0.1/s | 10 burst, then 1 per 10 s | `POST /api/credentials/vault/{enroll,verify,unlock}`; on top, 5 wrong codes lock the vault login for 15 min |
 | `cred-export` | 5 | 1/60s | 5 burst, then 1/min | `POST /api/credentials/export` (whole-vault PDF; also needs a fresh authenticator code) |
+| `cred-project-delete` | 5 | 1/60s | 5 burst, then 1/min | `DELETE /api/credentials/projects/:projectId` (Credentials admin + fresh authenticator code) |
 
 **`send` covers** (`company-routes.js`): `POST /send/text`, `/send/media`,
 `/send/retry`, `/send/voice`, `/send/contact`, `/send/location`,
@@ -132,13 +133,14 @@ cannot double their budget by using the legacy surface.
 Defaults are env-tunable: `SEND_RATE_CAPACITY` (20),
 `SEND_RATE_REFILL_PER_SEC` (5) — `company-routes.js:98-99`.
 
-> **Guide note — why the maintenance limiters are so brutal.** `capacity: 1,
-> refillPerSec: 1/120` means *one call every two minutes, no burst*. These
-> routes fan out `fetchMessageHistory` calls to WhatsApp; click-spamming them
-> would look exactly like an abusive client. They are deliberately the
-> tightest limits in the codebase, and they are **auth-only with no role gate**
-> — any employee may repair their own view, which is precisely why the rate cap
-> has to carry the safety instead of RBAC.
+> **Guide note — why the maintenance limiters are so brutal.** `wa-maint` is
+> `capacity: 1, refillPerSec: 1/WA_MAINT_COOLDOWN_S` (default 900 s): *one call
+> every 15 minutes, no burst*, raised from 120 s on 2026-08-17 after a resync
+> caused a multi-hour outage. These routes fan out `fetchMessageHistory` calls
+> to WhatsApp; click-spamming them would look exactly like an abusive client.
+> They are also **admin-only** (`requireRole("admin")` + CSRF), and the Sync &
+> Recovery menu item and page are hidden from everyone else. `wa-name-repair`
+> stays at 1 per 120 s.
 
 ### 2.3 The client cooperates with the limiter
 
@@ -328,6 +330,6 @@ Login lockout · CSRF · notification throttle.
 | Client-side 429 handling | `frontend/components/ChatPanel.tsx` (`uploadOneFile`) |
 | News outbound throttle + `news-refresh` bucket | `backend/src/news/{service,routes,db}.js` |
 | `ai-improve` bucket and AI caps | `backend/src/ai/{routes,improve}.js` |
-| `cred-reveal`, `cred-audit`, `cred-export` | `backend/src/credentials/routes.js` |
+| `cred-reveal`, `cred-audit`, `cred-export`, `cred-project-delete` | `backend/src/credentials/routes.js` |
 | `cred-vault-login`, vault lockout | `backend/src/credentials/{vault-routes,vault}.js` |
 | Body and upload size | `backend/server.js`, `backend/src/whatsapp/company-routes.js` |

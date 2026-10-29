@@ -235,3 +235,40 @@ Document so a future operator doesn't waste time looking:
   Add `puppeteer` if PDF becomes a hard requirement.
 - **Native iOS / Android apps** — the PWA covers 95% of mobile use; native
   apps remain a roadmap item that adds 2-3 months and app-store overhead.
+
+---
+
+## 10. The live VPS (`/root/4xbo-chat`)
+
+The checkout on the VPS **is** production (`chat.4xbo.com`). `CLAUDE.md` → *Host context* holds the hard rules; this section holds the detail behind them.
+
+### Deploying (`scripts/deploy.sh`)
+
+Run `--dry-run` first; pass `--since <rev>` if the tree was already pulled by hand. The script:
+
+1. refuses to run over local edits to tracked files, then `git pull --ff-only`;
+2. runs `npm ci` for any package whose `package.json`/lockfile changed;
+3. builds the frontend into `frontend/.next-build` (`NEXT_DIST_DIR`) while `next start` keeps serving `.next`;
+4. restarts `whatsapp-backend` if `backend/` changed;
+5. stops `portal-frontend`, swaps the builds (the old one is kept as `.next-prev`; its `/_next/static` files younger than 7 days are copied over for open tabs) and starts it again;
+6. restarts `meet-scheduler` only if `Meet Scheduler/` changed.
+
+If a step fails after the pull, the starting commit stays in `.deploy-pending` (gitignored) and the next plain `scripts/deploy.sh` resumes from it. Afterwards: `pm2 logs whatsapp-backend --lines 100` (check the `boot_*` phases, then `wa_connected`). `ecosystem.config.cjs` changes need `pm2 startOrReload ecosystem.config.cjs` by hand.
+
+**Nobody is signed out by a deploy.** Portal sessions are rows in `auth_sessions` (400-day cookie), vault sessions rows in `credential_vault_sessions`, Meet Scheduler's in its SQLite; nothing revokes them on boot. `AuthGate` treats only a 401 from `/api/auth/me` as signed out: a 5xx/non-JSON answer or a dropped connection shows "Reconnecting to the server…" and retries with backoff (1 s doubling to 10 s), and Socket.IO reconnects on its own. Users still notice the restart: the WhatsApp connection drops while the backend boots, and pages wait a few seconds. Never build the frontend in place (`npm --prefix frontend run build` while `portal-frontend` runs): it rewrites `.next` under the live server.
+
+### Environment on the live host
+
+- **`backend/.env` says `NODE_ENV=development`, but the running backend is `production`.** PM2's `ecosystem.config.cjs` injects `NODE_ENV=production`, and `import "dotenv/config"` (first line of `server.js`) never overrides a variable that is already set, so every boot logs `boot_start {"env":"production"}` and the prod gates (`validateBootEnv`, `validatePushBootEnv`, the `SKIP_DB` refusal, the demo-auth bypass guard) are active. Cookies are `SameSite=None; Secure` via the explicit `COOKIE_SAMESITE=None` + `COOKIE_SECURE=true`. Running `node server.js` by hand from `backend/` without PM2 would pick up `development`; check `boot_start` rather than assuming.
+- **Overrides that contradict the documented defaults** (check the file before reasoning about timings): `LOG_LEVEL=debug` (the log is a `wa_watchdog_tick` + news-tick firehose), `WA_WATCHDOG_STALE_MS=1800000` (30 min, not 10), `PORT=4000`. `WA_RECONNECT_THROTTLED_MS=300000` only pins the 5-min default.
+- **Persistent dirs are repo-relative** (`backend/{auth,media,uploads,dlq}`), not the `/srv/4xbo` layout `docs/deploy.md` uses.
+- A third PM2 app, `4x-backoffice` (`/root/4XBO-WEBSITE`), is an unrelated project on the same host.
+
+### Logs, backups, media
+
+- **Logs:** `pm2-logrotate` is installed (`max_size 50M`, `retain 10`, `compress true`, daily). Before that, `logs/whatsapp-backend.out-0.log` reached ~430 MB. Check `df -h /` before anything disk-heavy.
+- **Backups:** per the `scripts/backup.sh` header, cron (`/etc/cron.d/4xbo-backup` → `/var/backups/4xbo`) runs a nightly no-media snapshot (`BACKUP_INCLUDE_MEDIA=0`: DB + auth + DLQ + git bundle) at 02:00 and a full snapshot with media at 03:00 on the 1st of each month (host cron time; bundle names and log timestamps are UTC). `docs/backup-restore.md` → *Cron* still shows the older single nightly line; check the cron file on the host. Retention: 14 days no-media (newest 3 always kept, hard-coded) / 90 days full (newest `BACKUP_MEDIA_KEEP_MIN`, default 2, always kept). Log at `/var/log/4xbo-backup.log` and `/var/backups/4xbo/backup.log`. **Nothing alerts when a run fails**: check the log tail before assuming you have a restore point (2026-08-25 it had failed silently for a day; see `docs/backup-restore.md` → *Incident*). `4xbo-…-preprune-keep.tar.gz` is pinned out of the sweep on purpose: it holds the only copy of the media purged on 2026-08-25.
+- **`backup.sh` exit codes:** 2 = the auth or media tar failed (partial snapshot; a DLQ tar or git-bundle failure only warns); 1 = `pg_dump`, bundling or the disk preflight failed. Dirs not set in `ENV_FILE` fall back to `/srv/4xbo/*`, not `backend/*`, and a missing `AUTH_DIR`/`MEDIA_DIR` is only a WARN (exit 0, that dir is absent from the snapshot). It does not cover `Meet Scheduler/data/` (useless without `MEET_TOKEN_KEY`).
+- **`backend/.env.bak-*` and `backend/auth-backup-*.tar.gz`** are hand-made rollback points from the Neon/local-Postgres migrations (the tarball is a spare copy of the Baileys creds). Untracked and unswept on purpose; leave them.
+- **`backend/media/` holds only what the live DB references** (~100 MB / 176 files after the 2026-08-25 orphan purge). If it balloons, the cause is usually large document attachments (`.zip`/`.apk`); clean up with the **orphan diff** in `docs/backup-restore.md`, never `find -mtime +N -delete` (an age cutoff deletes referenced files whose media is past WhatsApp's ~14 d CDN TTL and gone for good).
+- **`npm run media:cleanup` is effectively a no-op:** nothing writes `$UPLOAD_DIR/{images,videos,audio,documents}` and stored media URLs are `/media/…`, so it only creates empty subdirs. The real retention tool is the weekend `media-sweep.js` (`node --env-file=.env scripts/media-sweep.js [--dry]` from `backend/`).
