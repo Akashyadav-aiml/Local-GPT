@@ -139,13 +139,13 @@ function SignIn({
   const ready = code.length === 6 && !busy;
 
   return (
-    <div className="w-full max-w-md rounded-3xl border border-border-subtle bg-bg-surface px-6 py-8 sm:px-9 sm:py-10">
+    <div className="w-full max-w-md rounded-2xl border border-border-subtle bg-bg-surface px-6 py-8 sm:px-9 sm:py-10">
       <div className="flex flex-col items-center text-center">
-        <span className="inline-flex h-14 w-14 items-center justify-center rounded-2xl border border-[color-mix(in_srgb,var(--text-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--text-accent)_12%,transparent)] text-text-accent">
-          {setup ? <Smartphone size={24} aria-hidden /> : <ShieldCheck size={24} aria-hidden />}
+        <span className="inline-flex h-12 w-12 items-center justify-center rounded-xl border border-border-subtle bg-bg-elevated text-text-accent">
+          {setup ? <Smartphone size={22} aria-hidden /> : <ShieldCheck size={22} aria-hidden />}
         </span>
-        <p className="mt-5 text-[11px] font-semibold uppercase tracking-[0.2em] text-text-accent">Credentials vault</p>
-        <h1 className="mt-2 text-[1.75rem] font-semibold leading-tight tracking-tight text-text-primary">
+        <p className="mt-4 text-[13px] font-medium text-text-tertiary">Credentials vault</p>
+        <h1 className="mt-1 text-2xl font-semibold leading-tight tracking-tight text-text-primary">
           {setup ? "Set up authenticator" : "Enter your code"}
         </h1>
         <p className="mt-2 max-w-xs text-sm text-text-tertiary">
@@ -270,10 +270,10 @@ function SignIn({
             type="submit"
             disabled={!ready}
             className={clsx(
-              "inline-flex w-full h-12 items-center justify-center gap-2 rounded-xl text-[15px] font-semibold transition-colors",
+              "inline-flex w-full h-11 items-center justify-center gap-2 rounded-lg text-[15px] font-semibold transition-colors",
               ready || busy
                 ? "bg-text-accent text-bg-base hover:opacity-90"
-                : "cursor-not-allowed bg-[color-mix(in_srgb,var(--text-accent)_14%,transparent)] text-text-accent",
+                : "cursor-not-allowed border border-border-subtle bg-bg-elevated text-text-disabled",
             )}
           >
             {busy && <Loader2 size={15} className="animate-spin" aria-hidden />}

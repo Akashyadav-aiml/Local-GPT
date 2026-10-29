@@ -36,15 +36,13 @@ export const CodeInput = forwardRef<
             <div
               key={i}
               className={clsx(
-                "flex items-center justify-center rounded-xl border bg-bg-elevated font-mono font-semibold text-text-primary transition-colors",
+                "flex items-center justify-center rounded-lg border bg-bg-base font-mono font-semibold text-text-primary transition-colors",
                 size === "lg" ? "h-14 text-2xl" : "h-11 text-lg",
                 invalid
                   ? "border-status-offline"
                   : current
-                    ? "border-text-accent ring-2 ring-[color-mix(in_srgb,var(--text-accent)_25%,transparent)]"
-                    : digit
-                      ? "border-[color-mix(in_srgb,var(--text-primary)_28%,transparent)]"
-                      : "border-[color-mix(in_srgb,var(--text-primary)_14%,transparent)]",
+                    ? "border-[color-mix(in_srgb,var(--text-accent)_70%,transparent)] shadow-[var(--focus-ring)]"
+                    : "border-border-subtle",
               )}
             >
               {digit ?? ""}
