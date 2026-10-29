@@ -15,6 +15,8 @@
 // this so a user actively viewing chat X gets the in-app sound but no push
 // (which would be redundant and noisy).
 
+import { isUserIdle } from "../presence/idle.js";
+
 let _io = null;
 let _userSockets = null;
 
@@ -68,5 +70,8 @@ export function getActiveChatsForUser(userId) {
 
 export function isUserActivelyViewing(userId, chatId) {
   if (!userId || !chatId) return false;
+  // A chat left open on an untouched screen isn't being read: an idle user
+  // (no input for PRESENCE_IDLE_MS) gets the OS push for it like any other.
+  if (isUserIdle(userId)) return false;
   return getActiveChatsForUser(userId).includes(chatId);
 }

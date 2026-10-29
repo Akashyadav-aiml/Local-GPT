@@ -10,6 +10,7 @@ import {
   getAllPresence,
   getPresenceLog,
 } from "./db.js";
+import { idleTracker } from "./idle.js";
 
 const router = express.Router();
 
@@ -46,6 +47,9 @@ router.post("/me", requireAuth(), requireCsrf(), async (req, res) => {
   }
   try {
     const row = await setStatus(req.user.id, status, "manual");
+    // Toggle off keeps the user offline through reconnects and input; toggle
+    // on counts as input (the idle timer restarts from now).
+    idleTracker()?.toggled(req.user.id, status);
     // The Online/Offline button now gates notification delivery (FCM, Web
     // Push, in-app). Log the toggle so the gate is auditable in ops dashboards.
     logger.info(

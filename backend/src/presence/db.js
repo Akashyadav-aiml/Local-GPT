@@ -112,11 +112,11 @@ export async function setStatus(userId, status, source = null) {
   return getMyPresence(userId);
 }
 
-export async function touchLastSeen(userId) {
-  const now = Date.now();
+/** Set last_seen to `at` (default now), e.g. an idle user's last input. */
+export async function touchLastSeen(userId, at = Date.now()) {
   await getPool().query(
-    `UPDATE user_presence SET last_seen = $1, updated_at = $1 WHERE user_id = $2`,
-    [now, userId]
+    `UPDATE user_presence SET last_seen = $1, updated_at = $3 WHERE user_id = $2`,
+    [at, userId, Date.now()]
   );
 }
 

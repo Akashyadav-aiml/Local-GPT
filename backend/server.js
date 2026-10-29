@@ -23,7 +23,10 @@ import {
   setStatus as setPresenceStatus,
   pruneOlderThan as prunePresenceLog,
   touchLastSeen,
+  getManualStatus,
+  getMyPresence,
 } from "./src/presence/db.js";
+import { createIdleTracker, bindIdleTracker, idleMsFromEnv } from "./src/presence/idle.js";
 import { recordActivity } from "./src/hr/activity.js";
 
 import {
@@ -267,6 +270,23 @@ function emitPresenceUpdate(row) {
     last_seen: row.last_seen,
   });
 }
+
+// What coworkers see while the Online/Offline toggle stays put: online while
+// the person uses the portal, offline after PRESENCE_IDLE_MS (default 30 min)
+// without input, online again on the next input. See src/presence/idle.js.
+const idlePresence = createIdleTracker({
+  idleMs: idleMsFromEnv(),
+  setStatus: setPresenceStatus,
+  getManualStatus,
+  touchLastSeen,
+  getPresence: getMyPresence,
+  emit: emitPresenceUpdate,
+  isConnected: (userId) => userSockets.has(userId),
+});
+bindIdleTracker(idlePresence);
+setInterval(() => {
+  idlePresence.sweep().catch((e) => logger.error({ err: e?.message }, "presence_idle_sweep_failed"));
+}, Math.min(60_000, Math.floor(idlePresence.idleMs / 2))).unref();
 
 // ---------- helpers ----------
 
@@ -757,16 +777,27 @@ io.on("connection", async (socket) => {
   }
   const wasEmpty = set.size === 0;
   set.add(socket.id);
+  // Ms since this tab's last real input (sent by the client on every
+  // (re)connect), so an automatic reconnect of an idle tab isn't activity.
+  const handshakeIdleMs = socket.handshake.auth?.idleMs;
   if (wasEmpty) {
     try {
-      const row = await setPresenceStatus(userId, "online", "socket-connect");
-      emitPresenceUpdate(row);
+      await idlePresence.connected(userId, handshakeIdleMs);
     } catch (e) {
       logger.error({ err: e?.message, userId }, "presence_online_failed");
     }
   } else {
     touchLastSeen(userId).catch(() => {});
+    idlePresence.activity(userId, handshakeIdleMs).catch(() => {});
   }
+
+  // Real input in this tab (pointer, keys, touch, scroll, focus), throttled
+  // client-side to about once a minute plus the first input after a pause.
+  socket.on("presence:activity", (payload) => {
+    idlePresence
+      .activity(userId, payload?.idleMs)
+      .catch((e) => logger.error({ err: e?.message, userId }, "presence_activity_failed"));
+  });
 
   // ---- WhatsApp session subscription ----
   // Client emits {sessionId} → server validates ownership → joins the room.
@@ -980,8 +1011,12 @@ io.on("connection", async (socket) => {
       pendingOffline.delete(userId);
       if (userSockets.has(userId)) return;
       try {
-        const row = await setPresenceStatus(userId, "offline", "socket-disconnect");
-        emitPresenceUpdate(row);
+        // An idle or toggled-off user is already shown offline; rewriting it
+        // would replace their real "last seen" with the tab-close time.
+        if (idlePresence.disconnected(userId)) {
+          const row = await setPresenceStatus(userId, "offline", "socket-disconnect");
+          emitPresenceUpdate(row);
+        }
       } catch (e) {
         logger.error({ err: e?.message, userId }, "presence_offline_failed");
       }

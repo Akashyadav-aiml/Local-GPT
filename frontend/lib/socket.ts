@@ -1,5 +1,6 @@
 import { io, Socket } from "socket.io-client";
 import { API } from "./api";
+import { msSinceInput } from "./user-activity";
 
 // Dedicated socket URL lets us point to a different origin in production
 // (Vercel frontend → Render backend) while keeping REST calls on a relative
@@ -32,6 +33,10 @@ export function getSocket(): Socket {
       // Cross-site cookies for socket auth handshake.
       autoConnect: true,
       path: "/socket.io",
+      // Evaluated on every (re)connect: ms since the last real input, so the
+      // server doesn't treat an automatic reconnect of an idle tab as the user
+      // coming back (backend/src/presence/idle.js).
+      auth: (cb) => cb({ idleMs: msSinceInput() }),
     });
   }
   return socket;

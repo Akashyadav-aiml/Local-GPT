@@ -2,7 +2,8 @@
 import { useEffect, useRef, useState, createContext, useContext } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { me, SessionUser } from "@/lib/auth";
-import { disconnectSocket } from "@/lib/socket";
+import { disconnectSocket, getSocket } from "@/lib/socket";
+import { startActivityReporting } from "@/lib/user-activity";
 import { RealtimeProvider } from "@/lib/realtime";
 import { CompanySessionProvider } from "@/lib/company-session";
 import { NotificationProvider } from "@/lib/notification-context";
@@ -136,6 +137,16 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
       initNativePushListeners().catch(() => {});
       registerNativePushQuietly().catch(() => {});
     }
+  }, [user?.id]);
+
+  // Report real input so coworkers see this person as offline after
+  // PRESENCE_IDLE_MS without it, and online again on the next input. The
+  // Online/Offline toggle and notifications are untouched.
+  useEffect(() => {
+    if (!user) return;
+    return startActivityReporting(() => {
+      getSocket().emit("presence:activity", { idleMs: 0 });
+    });
   }, [user?.id]);
 
   // Service worker → page bridge. When the user taps a push notification,
