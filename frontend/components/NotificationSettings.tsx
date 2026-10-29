@@ -46,6 +46,7 @@ import {
   type PushPermission,
 } from "@/lib/push";
 import { isNativeApp } from "@/lib/native/capacitor";
+import { isDesktopApp } from "@/lib/native/tauri";
 import { useConfirm } from "@/components/ConfirmDialog";
 import {
   getNativePushStatus,
@@ -659,10 +660,30 @@ function MicPermissionPill({ perm }: { perm: MicPermission }) {
 }
 
 // Dispatcher: inside the Capacitor app we deliver via native FCM (the Web Push
-// API is unavailable in the Android WebView); everywhere else we use Web Push.
-// Branching here — before any hooks — keeps the two panels' state independent.
+// API is unavailable in the Android WebView); inside the Windows desktop app
+// there is no Web Push either (WebView2), and popups come from the app itself;
+// everywhere else we use Web Push. Branching here — before any hooks — keeps
+// the panels' state independent.
 function MobilePushSection() {
-  return isNativeApp() ? <NativeMobilePush /> : <WebMobilePush />;
+  if (isNativeApp()) return <NativeMobilePush />;
+  if (isDesktopApp()) return <DesktopAppPush />;
+  return <WebMobilePush />;
+}
+
+// Windows desktop app: nothing to enable. Its popups are native Windows
+// notifications raised by the app while it runs (also minimized to the tray).
+function DesktopAppPush() {
+  return (
+    <Row
+      icon={<Smartphone size={18} />}
+      title="Mobile push"
+      desc="Not needed in the desktop app: notifications come from the app while it is running, even when minimized to the tray. Install the Android app for lock-screen alerts on your phone."
+    >
+      <span className="inline-flex items-center text-[10.5px] px-2 py-0.5 rounded-full border border-border-subtle bg-bg-elevated text-text-tertiary font-medium">
+        Desktop app
+      </span>
+    </Row>
+  );
 }
 
 // Native (Capacitor Android) push panel — FCM. Shows server config status,

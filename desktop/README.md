@@ -106,7 +106,7 @@ $env:FOURXBO_URL = "https://staging.4xbo.com"; & ".\4XBO Support.exe"
 | Single instance | A second launch focuses the running window (no duplicate). |
 | System tray | **Open** · **Reload** · **Start with Windows** (toggle) · **Quit**. Left-click the tray = Open. |
 | Minimize to tray | Closing the window **hides** it (keeps running); quit only from the tray (or `app.exit`). |
-| Native notifications | The web app’s `Notification(...)` calls are forwarded to OS toasts (see note). |
+| Native notifications | The website raises Windows toasts through the notification plugin (see note). |
 | Launch on startup | Optional, toggled from the tray (`tauri-plugin-autostart`). |
 | Offline fallback | If the site is unreachable **at launch**, the bundled offline page is shown; it auto-recovers when connectivity returns, and **Reload** retries the live site. |
 
@@ -116,10 +116,13 @@ $env:FOURXBO_URL = "https://staging.4xbo.com"; & ".\4XBO Support.exe"
   they show under the “PowerShell” name/icon — that’s expected. Install the MSI/NSIS
   build to see them branded as **4XBO Support**.
 - The in-app sound + popup that the website already shows work **in-window** as-is.
-- For lock-screen/Action-Center toasts, `lib.rs` injects a small, **non-destructive**
-  bridge that forwards `new Notification(...)` (which the web app already uses) to the
-  native plugin. It never alters the page’s own behaviour and silently no-ops if the
-  bridge is unavailable. No website code is changed.
+- WebView2 reports the web `Notification` permission as **denied** and has no Web
+  Push, so the website (`frontend/lib/native/tauri.ts`) detects the app and calls the
+  plugin's `notify` command directly; `capabilities/remote.json` allows that for the
+  live site only. Toasts carry the title and text; clicking one does not open the chat.
+- Up to 1.0.0 `lib.rs` also injected a bridge that wrapped `window.Notification`.
+  Together with the plugin's own `Notification` it recursed forever (stack overflow,
+  no toast), so it was removed; the website no longer calls `new Notification` here.
 
 ---
 

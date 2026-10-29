@@ -20,7 +20,12 @@
  *    into the chat). The popup is then closed.
  *  - Popups auto-dismiss after AUTO_CLOSE_MS so a quiet shift doesn't leave a
  *    wall of stale cards.
+ *  - Inside the Windows desktop app (lib/native/tauri.ts) the web API is
+ *    always "denied" by WebView2, so permission reads "granted" and popups
+ *    are the app's native toasts. Those have no click action, tag or auto-close.
  */
+
+import { isDesktopApp, showDesktopAppToast } from "@/lib/native/tauri";
 
 export type DesktopPermission = "granted" | "denied" | "default" | "unsupported";
 
@@ -41,6 +46,7 @@ function supported(): boolean {
 
 class NotificationDesktop {
   get permission(): DesktopPermission {
+    if (isDesktopApp()) return "granted";
     if (!supported()) return "unsupported";
     return Notification.permission as DesktopPermission;
   }
@@ -51,6 +57,7 @@ class NotificationDesktop {
    * Call from a click handler so the gesture requirement is satisfied.
    */
   async requestPermission(): Promise<DesktopPermission> {
+    if (isDesktopApp()) return "granted";
     if (!supported()) return "unsupported";
     if (Notification.permission !== "default") {
       return Notification.permission as DesktopPermission;
@@ -70,6 +77,14 @@ class NotificationDesktop {
    * on success for ops correlation with the backend `[NOTIFICATION_SENT]`.
    */
   show(opts: ShowOpts): boolean {
+    if (isDesktopApp()) {
+      // Fire-and-forget like the web popup; a refusal is logged by the helper.
+      void showDesktopAppToast(opts.title, opts.body).then((ok) => {
+        // eslint-disable-next-line no-console
+        if (ok) console.info("[POPUP_SHOWN]", { tag: opts.tag, title: opts.title, via: "desktop_app" });
+      });
+      return true;
+    }
     if (!supported()) {
       // eslint-disable-next-line no-console
       console.warn("[POPUP_SKIPPED]", { reason: "unsupported" });

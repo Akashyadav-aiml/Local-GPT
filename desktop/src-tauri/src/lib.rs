@@ -61,43 +61,6 @@ fn initial_target() -> WebviewUrl {
     }
 }
 
-/// Injected into every page load. Forwards the web Notification API to native
-/// OS toasts WITHOUT changing existing behaviour: the original Notification is
-/// still constructed and returned (the web app's logic is untouched) — we only
-/// ALSO raise a native toast. Fully guarded: if the Tauri bridge or the web
-/// Notification API is unavailable, it silently no-ops.
-const NOTIFICATION_BRIDGE: &str = r#"
-(function () {
-  try {
-    var bridge = window.__TAURI__ && window.__TAURI__.notification;
-    if (!bridge || typeof bridge.sendNotification !== 'function') return;
-    function fire(title, options) {
-      try {
-        bridge.sendNotification({
-          title: String(title == null ? '4XBO Support' : title),
-          body: options && options.body != null ? String(options.body) : undefined
-        });
-      } catch (e) {}
-    }
-    var Original = window.Notification;
-    if (!Original) {
-      var Shim = function (title, options) { fire(title, options); };
-      Shim.permission = 'granted';
-      Shim.requestPermission = function (cb) { if (cb) cb('granted'); return Promise.resolve('granted'); };
-      window.Notification = Shim;
-      return;
-    }
-    var Patched = function (title, options) { fire(title, options); return new Original(title, options); };
-    Patched.prototype = Original.prototype;
-    try {
-      Object.defineProperty(Patched, 'permission', { get: function () { return Original.permission; } });
-    } catch (e) { Patched.permission = Original.permission; }
-    Patched.requestPermission = function () { return Original.requestPermission.apply(Original, arguments); };
-    window.Notification = Patched;
-  } catch (e) {}
-})();
-"#;
-
 /// Reveal + focus the main window (used by the tray and single-instance).
 fn show_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -130,7 +93,6 @@ pub fn run() {
                 .inner_size(1200.0, 800.0)
                 .min_inner_size(360.0, 600.0)
                 .background_color((10, 10, 10, 255).into()) // #0A0A0A
-                .initialization_script(NOTIFICATION_BRIDGE)
                 .build()?;
 
             // ---- system tray: Open / Reload / Start with Windows / Quit -----
