@@ -8,34 +8,32 @@ import { useAuth } from "@/components/AuthGate";
 import { useConfirm } from "@/components/ConfirmDialog";
 import { RolePill } from "@/components/employees/RolePill";
 import { API, getJSON, patchJSON, postJSON } from "@/lib/api";
-import { apiFailure, createRole, listRoles, passwordPolicyError } from "@/lib/employees";
+import { apiFailure, createRole, listRoles, passwordPolicyError, updateRole } from "@/lib/employees";
 import { SelectWithCreate } from "@/components/employees/SelectWithCreate";
 import type { Department, Employee, EmployeePage, EmployeeRole } from "@/lib/types";
 import { Skeleton } from "@/components/ui/Skeleton";
 
 // Fields the server can blame in a `{ error, field }` answer, shown inline.
+// Job title and bio are not on this form: Role covers what a title said, and
+// each employee writes their own bio on My profile (/me).
 type FormField =
   | "name"
   | "email"
   | "phone"
-  | "job_title"
   | "department_id"
   | "manager_id"
   | "role_id"
   | "employment_status"
-  | "bio"
   | "password"
   | "confirm";
 const FORM_FIELDS: readonly string[] = [
   "name",
   "email",
   "phone",
-  "job_title",
   "department_id",
   "manager_id",
   "role_id",
   "employment_status",
-  "bio",
   "password",
   "confirm",
 ];
@@ -50,7 +48,7 @@ function isFormField(f: string | null): f is FormField {
  * design language (Full Name, Email, Password [masked], Phone, Role) with an
  * avatar / name / status header. Admins get an "Edit" button (also reachable
  * from the Employees list's Edit action as `?edit=1`) that reveals the full
- * editable form (name/email/phone/job/department/manager/role/status/bio), a
+ * editable form (name/email/phone/department/manager/role/status), a
  * separate Reset password section, and Archive.
  *
  * Password: employee passwords are bcrypt-hashed and never returned by the API,
@@ -89,12 +87,10 @@ export default function EmployeeDetailPage() {
         name: r.name,
         email: r.email,
         phone: r.phone,
-        job_title: r.job_title,
         department_id: r.department_id,
         manager_id: r.manager_id,
         role_id: r.role_id,
         employment_status: r.employment_status === "terminated" ? "active" : r.employment_status,
-        bio: r.bio,
       });
       setPw({ next: "", confirm: "" });
       setFieldErr({});
@@ -175,16 +171,16 @@ export default function EmployeeDetailPage() {
 
     setBusy(true);
     try {
+      // Only the fields on this form; anything else (job title, bio) is left
+      // as it is on the server.
       const payload: Record<string, string | number | null> = {
         name: (draft.name || "").trim(),
         email: (draft.email || "").trim(),
         phone: draft.phone ?? null,
-        job_title: draft.job_title ?? null,
         department_id: draft.department_id ?? null,
         manager_id: draft.manager_id ?? null,
         role_id: draft.role_id ?? null,
         employment_status: draft.employment_status || "active",
-        bio: draft.bio ?? null,
       };
       // Blank = unchanged: the password key is only sent when one was typed.
       if (resetting) payload.password = pw.next;
@@ -352,9 +348,6 @@ export default function EmployeeDetailPage() {
           <Field label="Phone" error={fieldErr.phone}>
             <input value={draft.phone || ""} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} className="input" />
           </Field>
-          <Field label="Job title" error={fieldErr.job_title}>
-            <input value={draft.job_title || ""} onChange={(e) => setDraft({ ...draft, job_title: e.target.value })} className="input" />
-          </Field>
           <Field label="Department" error={fieldErr.department_id}>
             <SelectWithCreate
               value={draft.department_id ?? null}
@@ -365,6 +358,11 @@ export default function EmployeeDetailPage() {
               onCreate={async (name) => {
                 const d = await postJSON<Department>("/api/departments", { name });
                 setDepts((cur) => [...cur, d].sort((a, b) => a.name.localeCompare(b.name)));
+                return d;
+              }}
+              onRename={async (id, name) => {
+                const d = await patchJSON<Department>(`/api/departments/${id}`, { name });
+                setDepts((cur) => cur.map((x) => (x.id === id ? d : x)).sort((a, b) => a.name.localeCompare(b.name)));
                 return d;
               }}
               invalid={!!fieldErr.department_id}
@@ -401,6 +399,11 @@ export default function EmployeeDetailPage() {
                 setRoles((cur) => [...cur, r].sort((a, b) => a.name.localeCompare(b.name)));
                 return r;
               }}
+              onRename={async (id, name) => {
+                const r = await updateRole(id, { name });
+                setRoles((cur) => cur.map((x) => (x.id === id ? r : x)).sort((a, b) => a.name.localeCompare(b.name)));
+                return r;
+              }}
               invalid={!!fieldErr.role_id}
             />
           </Field>
@@ -412,20 +415,10 @@ export default function EmployeeDetailPage() {
               }
               className="input"
             >
-              <option value="active">active</option>
-              <option value="on_leave">on_leave</option>
+              <option value="active">Active</option>
+              <option value="on_leave">On leave</option>
             </select>
           </Field>
-          <div className="md:col-span-2">
-            <div className="text-xs font-semibold uppercase tracking-wider text-text-secondary mb-1.5">Bio</div>
-            <textarea
-              value={draft.bio || ""}
-              onChange={(e) => setDraft({ ...draft, bio: e.target.value })}
-              rows={4}
-              className="input"
-            />
-            {fieldErr.bio && <div className="mt-1 text-xs text-status-offline">{fieldErr.bio}</div>}
-          </div>
 
           {/* ---- Reset password: separate from the profile fields ---- */}
           <div className="md:col-span-2 border-t border-border-subtle pt-5">

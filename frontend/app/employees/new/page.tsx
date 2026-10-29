@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { Eye, EyeOff } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
 import { postJSON } from "@/lib/api";
-import { createRole, listRoles } from "@/lib/employees";
+import { createRole, listRoles, updateRole } from "@/lib/employees";
 import { SelectWithCreate } from "@/components/employees/SelectWithCreate";
 import type { Employee, EmployeeRole } from "@/lib/types";
 
@@ -150,6 +150,11 @@ export default function NewEmployeePage() {
             onCreate={async (name) => {
               const r = await createRole({ name });
               setRoles((cur) => [...cur, r].sort((a, b) => a.name.localeCompare(b.name)));
+              return r;
+            }}
+            onRename={async (id, name) => {
+              const r = await updateRole(id, { name });
+              setRoles((cur) => cur.map((x) => (x.id === id ? r : x)).sort((a, b) => a.name.localeCompare(b.name)));
               return r;
             }}
           />

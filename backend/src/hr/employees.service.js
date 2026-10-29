@@ -126,9 +126,10 @@ export async function listEmployees({ canSeeTerminated, departmentId, roleId, ma
   if (q) {
     params.push(`%${q.toLowerCase()}%`);
     const n = params.length;
+    // Only what the list shows: name, email, role. Job title is no longer
+    // edited or shown, so an old title must not make someone match.
     where.push(
-      `(LOWER(e.name) LIKE $${n} OR LOWER(e.email) LIKE $${n} OR LOWER(COALESCE(e.job_title,'')) LIKE $${n}` +
-        ` OR LOWER(COALESCE(r.name,'')) LIKE $${n})`
+      `(LOWER(e.name) LIKE $${n} OR LOWER(e.email) LIKE $${n} OR LOWER(COALESCE(r.name,'')) LIKE $${n})`
     );
   }
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";

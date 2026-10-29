@@ -249,7 +249,7 @@ export default function EmployeesPage() {
               setPage(1);
               setFilter(e.target.value);
             }}
-            placeholder="Search name, email, title, role"
+            placeholder="Search name, email, role"
             className="bg-transparent flex-1 px-2 py-1.5 text-sm text-text-primary outline-none placeholder:text-text-disabled"
           />
         </div>
@@ -306,20 +306,16 @@ export default function EmployeesPage() {
 
       {/* Desktop / tablet: table view. Hidden below md so it never forces
           horizontal scrolling on phones (the card list below takes over).
-          Admins see all columns; employees see the simplified set. */}
+          Everyone sees the same columns (what the admin set: role,
+          department, manager); only admins get the Actions column. */}
       <div className="hidden md:block bg-bg-surface rounded-lg border border-border-subtle overflow-x-auto">
-        <table className={`w-full text-sm ${isAdmin ? "min-w-[880px]" : "min-w-[640px]"}`}>
+        <table className={`w-full text-sm ${isAdmin ? "min-w-[800px]" : "min-w-[680px]"}`}>
           <thead className="bg-bg-elevated">
             <tr>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Name</th>
-              {isAdmin && (
-                <>
-                  <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Title</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Role</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Department</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Manager</th>
-                </>
-              )}
+              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Role</th>
+              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Department</th>
+              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Manager</th>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Status</th>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Presence</th>
               {isAdmin && (
@@ -332,8 +328,8 @@ export default function EmployeesPage() {
               <>
                 {[0, 1, 2, 3, 4].map((i) => (
                   <tr key={i}>
-                    <td colSpan={isAdmin ? 8 : 3}>
-                      <SkeletonRow cols={isAdmin ? 8 : 3} />
+                    <td colSpan={isAdmin ? 7 : 6}>
+                      <SkeletonRow cols={isAdmin ? 7 : 6} />
                     </td>
                   </tr>
                 ))}
@@ -535,16 +531,11 @@ function EmployeeRow({
         )}
         <div className="text-xs text-text-tertiary mt-0.5">{e.email}</div>
       </td>
-      {isAdmin && (
-        <>
-          <td className="px-4 py-2.5 text-text-secondary font-medium">{e.job_title || <span className="text-text-disabled">—</span>}</td>
-          <td className="px-4 py-2.5">
-            <RolePill name={e.role_name} color={e.role_color} />
-          </td>
-          <td className="px-4 py-2.5 text-text-secondary font-medium">{e.department_name || <span className="text-text-disabled">—</span>}</td>
-          <td className="px-4 py-2.5 text-text-secondary font-medium">{e.manager_name || <span className="text-text-disabled">—</span>}</td>
-        </>
-      )}
+      <td className="px-4 py-2.5">
+        <RolePill name={e.role_name} color={e.role_color} />
+      </td>
+      <td className="px-4 py-2.5 text-text-secondary font-medium">{e.department_name || <span className="text-text-disabled">—</span>}</td>
+      <td className="px-4 py-2.5 text-text-secondary font-medium">{e.manager_name || <span className="text-text-disabled">—</span>}</td>
       <td className="px-4 py-2.5">
         <StatusPill status={e.employment_status} />
       </td>
@@ -591,10 +582,9 @@ function EmployeeRow({
 
 // Mobile counterpart to EmployeeRow. Same data, presence and handlers — only
 // the presentation differs (card instead of a table row) so phones never need
-// horizontal scrolling. Admins get the tap-to-detail link, the admin-only
-// Title/Department line, and the delete action; employees get the simplified
-// directory card (name, email, status, presence) with no detail link or
-// controls — mirroring the role gating used in the desktop table.
+// horizontal scrolling. Everyone sees the role / title / department line;
+// admins also get the tap-to-detail link and the Edit / Delete actions,
+// mirroring the desktop table.
 function EmployeeCard({
   e,
   presence,
@@ -646,11 +636,9 @@ function EmployeeCard({
         </div>
       </div>
 
-      {isAdmin && (e.job_title || e.department_name || e.role_name) && (
+      {(e.department_name || e.role_name) && (
         <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-secondary">
           {e.role_name && <RolePill name={e.role_name} color={e.role_color} />}
-          {e.job_title && <span className="break-words">{e.job_title}</span>}
-          {e.job_title && e.department_name && <span className="text-text-disabled">·</span>}
           {e.department_name && <span className="break-words">{e.department_name}</span>}
         </div>
       )}
