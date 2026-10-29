@@ -9,7 +9,6 @@ import {
   Search as SearchIcon,
   Lock,
   Phone,
-  Wifi,
 } from "lucide-react";
 import { getJSON, postJSON } from "@/lib/api";
 import type { Chat } from "@/lib/types";
@@ -36,6 +35,7 @@ import { useBackInterceptor } from "@/lib/native/back-button";
 import { chatInitials } from "@/lib/sender";
 import Avatar from "./Avatar";
 import ContactInfoPanel from "./ContactInfoPanel";
+import { useResizablePane } from "@/lib/hooks/useResizablePane";
 
 function prettyName(name: string) {
   if (!name) return "";
@@ -65,6 +65,14 @@ export default function WhatsAppWidget() {
   const isAdmin = user?.role === "admin";
 
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  // Chat list width (desktop): WhatsApp's 30% by default, draggable, kept per
+  // device. The list never goes under 320px and the chat keeps at least 400px.
+  const listPane = useResizablePane({
+    storageKey: "wa-chat-list-width",
+    defaultPct: 30,
+    minPx: 320,
+    minRestPx: 400,
+  });
   const [filter, setFilter] = useState("");
   // WhatsApp-style chips under the search (All / Unread / Groups / my lists).
   const [chipFilter, setChipFilter] = useState<ChipFilter>({ kind: "all" });
@@ -454,9 +462,9 @@ export default function WhatsAppWidget() {
 
   if (!user) return null;
 
-  // Disconnect company WhatsApp now lives in the global Topbar's user
-  // dropdown (admin-only). InboxHeader no longer needs an onDisconnect
-  // handler.
+  // Disconnect company WhatsApp lives in the global Topbar's user dropdown
+  // (admin-only); the Topbar also shows the Connected / Disconnected status
+  // next to the "Chat" title.
 
   // Pairing view = "this account needs linking", NOT "the socket is
   // momentarily down". A transient disconnect never shows it: a session with
@@ -468,7 +476,7 @@ export default function WhatsAppWidget() {
   const pairing = !company.paired || (!company.connected && company.hasQR);
 
   return (
-    <div className="h-full w-full flex bg-wa-panel text-wa-text">
+    <div ref={listPane.containerRef} className="h-full w-full flex bg-wa-panel text-wa-text">
       {!companyInitialized ? (
           // Until the first GET /api/wa/company resolves we don't yet know
           // whether the inbox is paired/connected. Show the branded loader so
@@ -487,23 +495,37 @@ export default function WhatsAppWidget() {
               hidden while a chat is open (panel takes full width) and the panel
               is hidden when no chat is selected (list takes full width). The
               ArrowLeft back button below clears activeChatId, restoring the
-              list view. Desktop layout is identical to before.
+              list view.
             */}
             {/* Chat list panel.
-                Desktop: fixed 320px column (spec). shrink-0 keeps it from
-                being compressed when the chat thread's content tries to
-                expand its own width. Mobile: takes the full remaining
-                width when no chat is open, collapses entirely when one is
-                so the thread fills the viewport. */}
+                Desktop: the same column whether or not a chat is open, as on
+                WhatsApp Web: 30% of the inbox by default, and the user can
+                drag its right edge (the separator below) to resize it. It
+                used to be flex-1 with no chat open, so closing a chat (Esc,
+                back) split the inbox 50/50 and the list jumped wider.
+                shrink-0 keeps it from being compressed by the thread's
+                content. Mobile: full width when no chat is open, hidden when
+                one is so the thread fills the viewport. */}
             <div
+              style={{ "--wa-list-w": `${listPane.pct}%` } as React.CSSProperties}
               className={clsx(
-                "flex-col min-h-0 min-w-0 border-r border-wa-divider",
-                activeChat
-                  ? "hidden md:flex md:w-[320px] md:shrink-0"
-                  : "flex flex-1"
+                "relative flex-col min-h-0 min-w-0 border-r border-wa-divider",
+                "md:w-[var(--wa-list-w)] md:min-w-[320px] md:max-w-[calc(100%_-_400px)] md:shrink-0",
+                activeChat ? "hidden md:flex" : "flex flex-1 md:flex-none"
               )}
             >
-              <InboxHeader company={company} />
+              {/* Drag to resize the list; double-click or Home resets it. */}
+              <div
+                {...listPane.separatorProps}
+                className="group hidden md:block absolute top-0 -right-[4px] z-20 h-full w-[7px] cursor-col-resize touch-none outline-none"
+              >
+                <span
+                  className={clsx(
+                    "absolute inset-y-0 left-[2px] w-[3px] rounded-full bg-text-accent transition-opacity",
+                    listPane.dragging ? "opacity-100" : "opacity-0 group-hover:opacity-60 group-focus-visible:opacity-100"
+                  )}
+                />
+              </div>
               <div className="flex-1 flex flex-col min-h-0 bg-wa-panel">
                 <div className="px-3 pt-2 pb-2 bg-wa-panel">
                   {/*
@@ -770,59 +792,6 @@ function PairingView({
           <span>You'll never need to pair your own WhatsApp.</span>
         </div>
       </div>
-    </div>
-  );
-}
-
-function InboxHeader({
-  company,
-}: {
-  company: ReturnType<typeof useCompanySession>["state"];
-}) {
-  // Re-sync + Recover live in the global Topbar center cluster.
-  // Disconnect WhatsApp lives in the Topbar user dropdown (admin only).
-  // InboxHeader is now a pure identity strip: Wifi icon + label +
-  // phone + send-permission flag.
-
-  return (
-    <div className="bg-wa-header border-b border-wa-divider px-3 py-2.5 flex items-center gap-2.5">
-      <div className="w-8 h-8 rounded-full bg-wa-out text-wa-text flex items-center justify-center shrink-0">
-        <Wifi size={14} />
-      </div>
-      <div className="flex-1 min-w-0 leading-tight">
-        {/* Static brand name. Connection state + number are bound to the live
-            company-session state (useCompanySession) and update automatically
-            whenever the connected account changes — no hardcoded values. */}
-        <div className="text-[13px] font-semibold text-wa-text truncate">4XBO Support</div>
-        <div className="flex items-center gap-1.5 text-[11px] mt-0.5">
-          <span
-            className={`inline-block w-1.5 h-1.5 rounded-full shrink-0 ${
-              company.connected ? "bg-status-online" : "bg-status-offline"
-            }`}
-            aria-hidden
-          />
-          <span className={company.connected ? "text-status-online" : "text-status-offline"}>
-            {company.connected ? "Connected" : "Disconnected"}
-          </span>
-        </div>
-        <div className="text-[11px] text-wa-text-muted truncate mt-0.5">
-          {company.phoneNumber ? (
-            <>
-              Connected number:{" "}
-              <span className="text-wa-text font-medium">
-                +{String(company.phoneNumber).split(":")[0]}
-              </span>
-            </>
-          ) : (
-            "No number connected"
-          )}
-        </div>
-      </div>
-      {/*
-        Re-sync + Recover live in the global Topbar.
-        Disconnect WhatsApp lives in the Topbar user-dropdown (admin
-        only). The inbox-header strip is now purely identity-focused.
-      */}
     </div>
   );
 }

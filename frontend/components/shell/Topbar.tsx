@@ -64,7 +64,14 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
   // identity block. Reuses the same `disconnect()` from CompanySession
   // that the legacy in-widget icon used, so there's exactly one place
   // where the disconnect side-effect lives.
-  const { disconnect: disconnectCompanyWhatsApp } = useCompanySession();
+  const {
+    state: company,
+    initialized: companyInitialized,
+    disconnect: disconnectCompanyWhatsApp,
+  } = useCompanySession();
+  // The Chat page shows the company WhatsApp's live state next to its title
+  // (it used to be a "4XBO Support · Connected · number" strip atop the chat list).
+  const onChatPage = path === "/whatsapp" || path.startsWith("/whatsapp/");
   const [disconnecting, setDisconnecting] = useState(false);
   const [confirm, confirmDialog] = useConfirm();
 
@@ -158,6 +165,27 @@ export function Topbar({ onMobileMenu }: { onMobileMenu: () => void }) {
         <h1 className="text-base font-semibold text-text-primary tracking-tight truncate">
           {pageTitle(path)}
         </h1>
+        {onChatPage && companyInitialized && (
+          <span
+            className="ml-4 inline-flex items-center gap-1.5 text-xs font-medium shrink-0"
+            title={
+              company.phoneNumber
+                ? `4XBO Support · +${String(company.phoneNumber).split(/[:@]/)[0]}`
+                : "4XBO Support"
+            }
+          >
+            <span
+              className={clsx(
+                "w-2 h-2 rounded-full",
+                company.connected ? "bg-status-online" : "bg-status-offline"
+              )}
+              aria-hidden
+            />
+            <span className={company.connected ? "text-status-online" : "text-status-offline"}>
+              {company.connected ? "Connected" : "Disconnected"}
+            </span>
+          </span>
+        )}
       </div>
 
 
