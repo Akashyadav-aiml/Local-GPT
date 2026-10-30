@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/AuthGate";
 import { deleteJSON, getJSON, postJSON } from "@/lib/api";
 import type { Employee, EmployeePage, Department, EmployeeRole } from "@/lib/types";
-import { Search, Plus, MessageSquare, UserX, Trash2, Pencil, Tags } from "lucide-react";
+import { Search, Plus, MessageSquare, UserX, Trash2, Pencil, Tags, Ticket } from "lucide-react";
 import { listRoles } from "@/lib/employees";
 import { RolePill } from "@/components/employees/RolePill";
 import { ManageRolesDialog } from "@/components/employees/ManageRolesDialog";
@@ -222,6 +222,12 @@ export default function EmployeesPage() {
             className="inline-flex items-center gap-1.5 bg-bg-surface border border-border-subtle hover:bg-bg-elevated text-text-secondary hover:text-text-primary font-medium px-3 py-2 rounded-lg text-sm transition-colors"
           >
             <MessageSquare size={14} /> Open WhatsApp
+          </Link>
+          <Link
+            href="/tickets"
+            className="inline-flex items-center gap-1.5 bg-bg-surface border border-border-subtle hover:bg-bg-elevated text-text-secondary hover:text-text-primary font-medium px-3 py-2 rounded-lg text-sm transition-colors"
+          >
+            <Ticket size={14} /> Tickets
           </Link>
           {user?.role === "admin" && (
             <button

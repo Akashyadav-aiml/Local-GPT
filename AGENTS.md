@@ -27,13 +27,13 @@ npm run dev           # concurrently: backend :4000 (node --watch) + frontend :3
 Use `npm run dev` locally rather than `start.bat`/PM2. Those run the prod profile (`NODE_ENV=production`: VAPID keys required, prod cookies unless `backend/.env` overrides them, `next start` needs a build).
 
 ## Verify Changes
-There is no backend lint, and backend tests cover only the Credentials module. Confirm behaviour by driving the actual flow.
+There is no backend lint; backend tests cover Credentials, Employees, Ticketing, notification sound and idle presence. Confirm behaviour by driving the actual flow.
 
 | Task | Command |
 |------|---------|
 | Frontend typecheck | `npm --prefix frontend exec -- tsc -p frontend --noEmit` (`-p frontend` is required) |
 | Backend file syntax | `node --check backend/path/to/file.js` |
-| Backend tests (Credentials) | `npm --prefix backend test` (creates and drops a throwaway Postgres DB) |
+| Backend tests | `npm --prefix backend test` (DB suites create and drop a throwaway Postgres DB) |
 | Meet Scheduler tests | `npm --prefix "Meet Scheduler" test` |
 
 `next lint` prompts or hangs; use the tsc line instead. The 24×7/DLQ/push harnesses are `scripts/verify-*.ps1` + `scripts/dlq-recovery-test.mjs`.
@@ -61,6 +61,7 @@ Lead non-trivial changes with PLAN / ROOT CAUSE / RISKS / EDGE CASES / ROLLBACK.
 - **Schema:** there is no migration tool. Tables are created via `CREATE TABLE IF NOT EXISTS` + `ALTER … ADD COLUMN IF NOT EXISTS` in the matching `init*Schema`. The DB must be UTF8; `safeText` now strips only NUL bytes and lone surrogates.
 - **News module:** never imports Baileys. Its only outbound path is `sessionManager.sendText`, and its routes are admin-only.
 - **AI "Improve" (`backend/src/ai/`):** suggestion-only, never sends, imports no WhatsApp/notification/presence code, never logs the draft. Off while `ANTHROPIC_API_KEY` is empty. Keep the `[[n]]` placeholder and number guards (422 on mismatch).
+- **Ticketing (`backend/src/ticketing/`):** sends nothing and only reads chat tables (a test checks its imports). Its engine polls `messages` for employees' portal replies in tagged groups; it never hooks `_persistIncomingMessage`. One open ticket per client message (partial unique index); every ticket change writes one `ticket_events` row in the same transaction. Off unless `TICKETING_ENABLED=1`.
 - **Credentials (`backend/src/credentials/`):** values are AES-256-GCM encrypted and decrypted only in `getCredential()`, `getCredentialVersion()` (earlier versions kept by `updateCredential()`) and the PDF export's `loadCredentialsForExport()` (all audited, fail closed; export also needs the admin-granted `can_export` + a fresh authenticator code). List endpoints never return values; never log bodies or put values in errors. `CREDENTIALS_ENC_KEY` must never change once data exists. Every portal admin/operator has a vault login automatically (`provisionVaultAccounts()`; no create/remove endpoints). Every data route needs a vault session (`requireVault()`: authenticator only, with QR setup on first visit or after a reset, then the code; 1 h). In-vault admin rights come from the login's Credentials role (`requireVaultAdmin()`), not the portal role; only `/vault/*` and, for portal admins, Access are outside the gate.
 
 ## Gotchas (see `CLAUDE.md` → Gotchas)

@@ -1,6 +1,6 @@
 # Ticketing — design and rollout plan
 
-Status: **proposal**, nothing built yet. Written 2026-10-27 against `feat/notifications-hardening`.
+Status: written 2026-10-27 as a proposal; **superseded in part by what was built on 2026-10-30** (ARCHITECTURE.md §14.1, the source of truth). Built: Group tags (§3.1 steps 1–2, delete instead of archive) and tickets driven by **employees' portal replies**, not by client messages: a reply to a client message with an open phrase ("checking") opens a ticket owned by that employee, a close phrase ("done") closes it, an ask phrase or a trailing "?" does nothing; one open ticket per client message (not per group); statuses open / closed with close reasons done / not a ticket; tickets live at `/tickets` (tabs Open · Mine / Open · All / Done), admin pages at `/ticketing/tags` and `/ticketing/settings`; `GET /api/ticketing/...` routes as documented there. Not built: priorities, SLA, assignment rules, tag members, activity reports. The data model and API below are the original proposal; where they differ, ARCHITECTURE.md wins.
 
 ## 1. What we are building
 

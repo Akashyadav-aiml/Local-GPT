@@ -79,6 +79,9 @@ import { initCredentialsSchema } from "./src/credentials/db.js";
 import { initVaultSchema } from "./src/credentials/vault.js";
 import { credentialsKeyConfigured } from "./src/credentials/crypto.js";
 import credentialsRouter from "./src/credentials/routes.js";
+import { initTicketingSchema } from "./src/ticketing/db.js";
+import ticketingRouter from "./src/ticketing/routes.js";
+import { startTicketEngine } from "./src/ticketing/engine.js";
 import pushRouter from "./src/notifications/push-routes.js";
 import { initPushSchema, validatePushBootEnv } from "./src/notifications/push.js";
 import { initFcmSchema, initFcm, validateFcmBootEnv } from "./src/notifications/fcm.js";
@@ -381,6 +384,14 @@ app.use("/api/ai", aiRouter);
 // rest (CREDENTIALS_ENC_KEY). Own tables only; admin + operator; every reveal
 // is audited and rate-limited. Answers 503 while the key is unset.
 app.use("/api/credentials", credentialsRouter);
+
+// Ticketing (docs/ticketing-plan.md): admin-only Group tags (each client's
+// WhatsApp groups under one tag) and the tickets that employees' portal replies
+// in those groups open and close (src/ticketing/engine.js). Sends nothing, only
+// reads chats/messages/group_metadata. Not mounted unless TICKETING_ENABLED=1;
+// while off, only /config answers ({ enabled: false }) and the sidebar hides it.
+if (process.env.TICKETING_ENABLED === "1") app.use("/api/ticketing", ticketingRouter);
+else app.get("/api/ticketing/config", (_req, res) => res.json({ enabled: false, canAdmin: false }));
 
 // Convenience: the user's "active" session is whichever one they choose in
 // the UI — the server doesn't pick one for them. The client sends sessionId
@@ -1150,6 +1161,8 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     logger.info("boot_credentials_schema_ready");
     if (credentialsKeyConfigured()) logger.info("credentials_configured");
     else logger.warn("credentials_not_configured");
+    await initTicketingSchema();
+    logger.info("boot_ticketing_schema_ready");
     // Validate the Forex-News scheduler clock now that the schema is ready. Logs
     // news_timezone_ok, or news_timezone_unresolved (loud) and switches the
     // auto-broadcast gate to a fixed UTC+4 fallback so a degraded Node/ICU on the
@@ -1476,4 +1489,9 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
       logger.error({ err: e?.message }, "news_session_failed")
     );
   }, NEWS_SESSION_TICK_MS).unref?.();
+
+  // Ticketing engine: every TICKET_ENGINE_TICK_MS (10s) it reads new portal
+  // replies in tagged groups and opens / closes tickets. Read-only on chat
+  // tables, never sends; idempotent per message. Off with the feature flag.
+  if (process.env.TICKETING_ENABLED === "1") startTicketEngine({ io });
 })();

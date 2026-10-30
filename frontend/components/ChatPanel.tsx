@@ -3,6 +3,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { createPortal } from "react-dom";
 import clsx from "clsx";
 import {
+  Ticket,
   Paperclip,
   Send,
   FileText,
@@ -47,6 +48,8 @@ import { getJSON, postJSON, postForm, postFormWithProgress, mediaUrl, lazyMediaU
 import { notify } from "@/lib/notify";
 import { aiConfig, improveDraft, type AiStyle, type ImproveMode } from "@/lib/ai";
 import { useMessages } from "@/lib/hooks/useMessages";
+import { announceTicketsChanged, openTicket, ticketableChats } from "@/lib/ticketing";
+import { apiFailure } from "@/lib/employees";
 import {
   formatTypingLabel,
   useTypingIndicator,
@@ -302,6 +305,34 @@ export default function ChatPanel({
   // itself if the message leaves the thread.
   const [infoTargetId, setInfoTargetId] = useState<string | null>(null);
   const infoTarget = infoTargetId ? messages.find((x) => x.id === infoTargetId) : undefined;
+  // "Open ticket" on a client message: only in groups that are in a Group tag,
+  // for admins / operators, while Ticketing is on. Opens a ticket owned by the
+  // person who clicked; nothing is sent to WhatsApp.
+  const [canTicket, setCanTicket] = useState(false);
+  useEffect(() => {
+    let live = true;
+    setCanTicket(false);
+    void ticketableChats().then((s) => {
+      if (live) setCanTicket(s.has(chat.id));
+    });
+    return () => {
+      live = false;
+    };
+  }, [chat.id]);
+  const openTicketFor = useCallback(
+    async (m: Message) => {
+      try {
+        const out = await openTicket({ chatId: chat.id, messageId: m.id });
+        announceTicketsChanged();
+        toast.success(`${out.ticket.key} opened. It's yours; close it from Tickets.`, {
+          action: { label: "View", onClick: () => window.location.assign("/tickets") },
+        });
+      } catch (e) {
+        toast.error(apiFailure(e, "Couldn't open the ticket.").message);
+      }
+    },
+    [chat.id]
+  );
   // Voice recording state (Phase 3A). MediaRecorder owns the actual
   // capture; we just track UI flags here. Recorder is started on
   // mic-click and stopped on click again (or auto-stop on tab hide).
@@ -1859,6 +1890,11 @@ export default function ChatPanel({
                       ? () => setInfoTargetId(m.id)
                       : undefined
                   }
+                  onOpenTicket={
+                    canTicket && !m.fromMe && !m.id.startsWith("local-") && !m.deletedForEveryoneAt
+                      ? () => void openTicketFor(m)
+                      : undefined
+                  }
                 />
                 )}
                 </div>
@@ -3214,6 +3250,7 @@ function Bubble({
   onForward,
   onEdit,
   onInfo,
+  onOpenTicket,
   onRetry,
   onJumpToMessage,
   upload,
@@ -3236,6 +3273,8 @@ function Bubble({
   onEdit?: () => void;
   /** Own outbound message: open "Message info" (Read by / Delivered to). */
   onInfo?: () => void;
+  /** Client message in a tagged group: open a ticket owned by whoever clicks. */
+  onOpenTicket?: () => void;
   onRetry?: () => void;
   /** Jump to a quoted message's original (tap-to-jump on the reply preview). */
   onJumpToMessage?: (messageId: string) => void;
@@ -3408,7 +3447,7 @@ function Bubble({
             handlers verbatim — only the access pattern changed, no business
             logic. Stays visible while the dropdown or the reaction picker is
             open so neither vanishes mid-interaction. */}
-        {(onReply || onReact || onForward || onInfo || onDelete) && (
+        {(onReply || onReact || onForward || onInfo || onOpenTicket || onDelete) && (
           <div
             className={clsx(
               "absolute top-0.5 right-0.5 z-30 transition-opacity duration-150",
@@ -3504,6 +3543,20 @@ function Bubble({
                 >
                   <Forward size={16} className="opacity-80" />
                   Forward
+                </button>
+              )}
+              {onOpenTicket && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenTicket();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                >
+                  <Ticket size={16} className="opacity-80" />
+                  Open ticket
                 </button>
               )}
               {onInfo && (

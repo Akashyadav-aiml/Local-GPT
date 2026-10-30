@@ -1,10 +1,12 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import clsx from "clsx";
 import { motion, AnimatePresence } from "framer-motion";
 import { useNotifications } from "@/lib/hooks/useNotifications";
+import { useSocketEvent } from "@/lib/realtime";
+import { TICKETS_CHANGED_EVENT, getTicketCounts, getTicketingConfig } from "@/lib/ticketing";
 import type { Role } from "@/lib/auth";
 import { canAccessCredentials } from "@/lib/credentials";
 import { BrandLogo } from "@/components/ui/BrandLogo";
@@ -28,6 +30,8 @@ import {
   Download,
   Lock,
   ChevronDown,
+  Ticket,
+  Tags,
 } from "lucide-react";
 
 type NavItem = {
@@ -38,6 +42,8 @@ type NavItem = {
   adminOnly?: boolean;
   // Shown only when it returns true for the signed-in role.
   visible?: (role: Role) => boolean;
+  // Shown only while the backend has TICKETING_ENABLED=1.
+  requiresTicketing?: boolean;
 };
 
 // Top of the sidebar, under Chat. Meetings is the Google Meet scheduler
@@ -48,7 +54,45 @@ const TOP_NAV: NavItem[] = [
   { href: "/credentials", label: "Credentials", icon: Lock, visible: canAccessCredentials },
   { href: "/meetings", label: "Meetings", icon: CalendarClock },
   { href: "/employees", label: "Employees", icon: Users },
+  // WhatsApp tickets (docs/ticketing-plan.md). Badge: my open tickets.
+  { href: "/tickets", label: "Tickets", icon: Ticket, requiresTicketing: true },
 ];
+
+const TICKET_POLL_MS = 60_000;
+
+// My open tickets, for the Tickets badge. Refreshed on a timer, when the tab
+// is shown again, on navigation, after a change in this tab
+// (TICKETS_CHANGED_EVENT) and on the server's `ticketing:changed`.
+function useTicketBadge(path: string, on: boolean) {
+  const [mine, setMine] = useState(0);
+  const load = useCallback(() => {
+    if (!on || document.hidden) return;
+    getTicketCounts()
+      .then((c) => setMine(c.mine))
+      .catch(() => {});
+  }, [on]);
+  useEffect(() => {
+    load();
+    const id = window.setInterval(load, TICKET_POLL_MS);
+    document.addEventListener("visibilitychange", load);
+    window.addEventListener(TICKETS_CHANGED_EVENT, load);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", load);
+      window.removeEventListener(TICKETS_CHANGED_EVENT, load);
+    };
+  }, [path, load]);
+  const timer = useRef<number | null>(null);
+  useSocketEvent(
+    "ticketing:changed",
+    () => {
+      if (timer.current) window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(load, 300);
+    },
+    [load]
+  );
+  return mine;
+}
 // Everything else is pinned to the bottom of the sidebar.
 // Chat Tags (/admin/tags) and Canned Replies (/settings/canned-replies) are
 // intentionally NOT listed here — they were removed from navigation per request.
@@ -60,8 +104,28 @@ const BOTTOM_NAV: NavItem[] = [
   // Admin-only, like /api/whatsapp/{resync,recover} (requireRole admin + CSRF).
   { href: "/sync", label: "Sync & Recovery", icon: RefreshCw, adminOnly: true },
   { href: "/news-bot", label: "Forex News", icon: Newspaper, adminOnly: true },
+  // Admin side of Ticketing: Group tags (each client's groups under one tag) and Settings.
+  {
+    href: "/ticketing/tags",
+    label: "Ticketing",
+    icon: Tags,
+    adminOnly: true,
+    requiresTicketing: true,
+    match: (p) => p === "/ticketing" || p.startsWith("/ticketing/"),
+  },
   { href: "/apps", label: "Download Apps", icon: Download },
 ];
+
+// Whether the backend has Ticketing on (asked once).
+function useTicketingEnabled() {
+  const [on, setOn] = useState(false);
+  useEffect(() => {
+    getTicketingConfig()
+      .then((c) => setOn(c.enabled))
+      .catch(() => setOn(false));
+  }, []);
+  return on;
+}
 // Last item of the sidebar: a Settings group that opens to show these.
 const SETTINGS_NAV: NavItem[] = [
   { href: "/settings/notifications", label: "Notifications", icon: Bell },
@@ -84,6 +148,8 @@ export function Sidebar({
   const [collapsed, setCollapsed] = useState(false);
   const { unreadTotal } = useNotifications();
   const unreadLabel = unreadTotal > 99 ? "99+" : String(unreadTotal);
+  const ticketingOn = useTicketingEnabled();
+  const myTickets = useTicketBadge(path, ticketingOn);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -98,7 +164,8 @@ export function Sidebar({
     }
   }
 
-  const shown = (it: NavItem) => (!it.adminOnly || isAdmin) && (!it.visible || it.visible(role));
+  const shown = (it: NavItem) =>
+    (!it.adminOnly || isAdmin) && (!it.visible || it.visible(role)) && (!it.requiresTicketing || ticketingOn);
 
   function isActive(it: NavItem): boolean {
     if (it.match) return it.match(path);
@@ -164,13 +231,17 @@ export function Sidebar({
   function navLink(it: NavItem) {
     const Icon = it.icon;
     const active = isActive(it);
+    const count = it.href === "/tickets" ? myTickets : 0;
+    const countLabel = count > 99 ? "99+" : String(count);
+    const countCls = "bg-text-accent text-bg-base";
+    const countTitle = count > 0 ? `${count} open ticket${count === 1 ? "" : "s"} of yours` : undefined;
     return (
       <Link
         key={it.href}
         href={it.href}
         onClick={onMobileClose}
-        title={collapsed ? it.label : undefined}
-        aria-label={it.label}
+        title={collapsed ? (countTitle ? `${it.label}: ${countTitle}` : it.label) : countTitle}
+        aria-label={countTitle ? `${it.label}, ${countTitle}` : it.label}
         className={clsx(
           "group flex items-center gap-3 px-3 py-2 rounded-lg transition-colors text-sm font-medium",
           active
@@ -178,9 +249,33 @@ export function Sidebar({
             : "text-text-secondary hover:bg-bg-elevated hover:text-text-primary",
         )}
       >
-        <Icon size={18} strokeWidth={active ? 2.2 : 1.8} className="shrink-0" />
+        <span className="relative shrink-0">
+          <Icon size={18} strokeWidth={active ? 2.2 : 1.8} />
+          {collapsed && count > 0 && (
+            <span
+              className={clsx(
+                "absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold inline-flex items-center justify-center",
+                countCls,
+              )}
+              aria-hidden
+            >
+              {countLabel}
+            </span>
+          )}
+        </span>
         {!collapsed && <span className="truncate">{it.label}</span>}
-        {active && !collapsed && (
+        {!collapsed && count > 0 && (
+          <span
+            className={clsx(
+              "ml-auto min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold inline-flex items-center justify-center shrink-0",
+              countCls,
+            )}
+            aria-hidden
+          >
+            {countLabel}
+          </span>
+        )}
+        {active && !collapsed && count === 0 && (
           <motion.span
             layoutId="active-pill"
             className="ml-auto w-1.5 h-1.5 rounded-full bg-text-accent"
