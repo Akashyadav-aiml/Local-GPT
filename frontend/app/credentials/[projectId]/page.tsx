@@ -282,7 +282,7 @@ export default function CredentialProjectPage() {
               key={`${c.id}:${c.updatedAt}`}
               item={c}
               onEdit={(item) => void openEdit(item)}
-              onDelete={(item) => void remove(item)}
+              onDelete={isAdmin ? (item) => void remove(item) : undefined}
             />
           ))}
         </ul>

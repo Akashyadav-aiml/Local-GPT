@@ -29,7 +29,8 @@ export function CredentialAccordionItem({
 }: {
   item: CredentialSummary;
   onEdit: (item: CredentialSummary) => void;
-  onDelete: (item: CredentialSummary) => void;
+  /** Credentials admins only (the server refuses others); leave unset to hide Delete. */
+  onDelete?: (item: CredentialSummary) => void;
 }) {
   const panelId = useId();
   const [open, setOpen] = useState(false);
@@ -145,15 +146,17 @@ export function CredentialAccordionItem({
         >
           <Pencil size={18} />
         </button>
-        <button
-          type="button"
-          onClick={() => onDelete(item)}
-          aria-label={`Delete ${item.summary}`}
-          title="Delete"
-          className="p-1.5 sm:p-2 rounded-md text-status-offline hover:bg-bg-elevated transition-colors"
-        >
-          <Trash2 size={18} />
-        </button>
+        {onDelete && (
+          <button
+            type="button"
+            onClick={() => onDelete(item)}
+            aria-label={`Delete ${item.summary}`}
+            title="Delete"
+            className="p-1.5 sm:p-2 rounded-md text-status-offline hover:bg-bg-elevated transition-colors"
+          >
+            <Trash2 size={18} />
+          </button>
+        )}
       </div>
       {open && (
         <div id={panelId} className="px-4 pb-4 sm:px-6 sm:pb-5">

@@ -336,23 +336,26 @@ describe("credentials API", () => {
       assert.equal(list.json.length, MAX_VERSIONS);
       const newest = await call("operator", "GET", `/${id}/versions/${list.json[0].id}`);
       assert.equal(newest.json.fields[0].value, "21", "the value replaced by the last update");
-      assert.equal((await call("operator", "DELETE", `/${id}`)).status, 204);
+      assert.equal((await call("admin", "DELETE", `/${id}`)).status, 204);
       assert.equal((await call("operator", "GET", `/${id}/versions`)).status, 404, "a deleted credential hides its history");
     } finally {
       await pool.query(`DELETE FROM credential_projects WHERE id = $1`, [pid]);
     }
   });
 
-  test("users delete too; delete is soft and only admins restore", async () => {
+  test("only admins delete; delete is soft and only admins restore", async () => {
     assert.equal((await call("operator", "GET", "/vault/status")).json.role, "user");
-    assert.equal((await call("operator", "DELETE", `/${credentialId}`)).status, 204);
-    assert.equal((await call("operator", "DELETE", `/${credentialId}`)).status, 404, "already deleted");
+    const refused = await call("operator", "DELETE", `/${credentialId}`);
+    assert.equal(refused.status, 403, "a vault user cannot delete a credential");
+    assert.equal((await call("operator", "GET", `/${credentialId}`)).status, 200, "still there");
+    assert.equal((await call("admin", "DELETE", `/${credentialId}`)).status, 204);
+    assert.equal((await call("admin", "DELETE", `/${credentialId}`)).status, 404, "already deleted");
     assert.equal((await call("operator", "GET", `/${credentialId}`)).status, 404);
     assert.equal((await call("operator", "GET", "/projects")).json[0].credentialCount, 0);
 
     assert.equal((await call("operator", "GET", `/projects/${projectId}/deleted`)).status, 403);
     const deleted = await call("admin", "GET", `/projects/${projectId}/deleted`);
-    assert.deepEqual(deleted.json.map((d) => [d.id, d.deletedBy]), [[credentialId, "operator"]]);
+    assert.deepEqual(deleted.json.map((d) => [d.id, d.deletedBy]), [[credentialId, "admin"]]);
 
     const { rows } = await pool.query(`SELECT COUNT(*)::int AS n FROM credential_fields WHERE credential_id = $1`, [credentialId]);
     assert.equal(rows[0].n, 1, "fields survive a soft delete");
@@ -434,11 +437,11 @@ describe("credentials API", () => {
       ["POST", `/projects/${id}`, { summary: "x", fields: [{ name: "a", value: "b" }] }],
       ["GET", `/${credId}`],
       ["PUT", `/${credId}`, { summary: "x", fields: [{ name: "a", value: "b" }] }],
-      ["DELETE", `/${credId}`],
       ["POST", `/${credId}/audit`, { action: "copy" }],
     ]) {
       assert.equal((await call("operator", method, path, body)).status, 404, `${method} ${path}`);
     }
+    assert.equal((await call("admin", "DELETE", `/${credId}`)).status, 404, "DELETE on a deleted project's credential");
 
     assert.equal((await call("operator", "GET", "/projects/deleted")).status, 403);
     assert.equal((await call("operator", "POST", `/projects/${id}/restore`)).status, 403);

@@ -13,7 +13,7 @@
 //   PUT    /:id                            replace summary + fields (the old ones are kept as a version)
 //   GET    /:id/versions                   previous versions, newest first (no values)
 //   GET    /:id/versions/:versionId        one previous version WITH decrypted values (audited `view_version`, rate-limited)
-//   DELETE /:id                            soft delete (any role; only admins restore)
+//   DELETE /:id                            admin: soft delete (only admins restore)
 //   POST   /:id/restore                    admin: undo a soft delete
 //   POST   /:id/audit                      browser-reported reveal / copy
 //   GET    /activity                       admin: audit feed (?before, limit, action, userId, projectId)
@@ -290,6 +290,7 @@ router.put(
 router.delete(
   "/:id",
   requireCsrf(),
+  adminOnly,
   asyncRoute(async (req, res) => {
     const id = parseId(req.params.id, "credential id");
     const { actor, ip } = ctx(req);
