@@ -1,6 +1,6 @@
 // Real input on the portal (pointer, keys, touch, scroll, focus, coming back to
 // the tab), reported to the server so coworkers see someone who walked away as
-// offline after PRESENCE_IDLE_MS while their Online/Offline toggle stays on
+// Inactive after PRESENCE_IDLE_MS while their Online/Offline toggle stays on
 // (backend/src/presence/idle.js). Never touches the toggle or notifications.
 
 // A page load is the user opening the portal: count it as input.

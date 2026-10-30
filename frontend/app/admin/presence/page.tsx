@@ -22,7 +22,7 @@ import {
 
 const STATUS_LABEL: Record<PresenceStatus, string> = {
   online: "Online",
-  away: "Away",
+  away: "Inactive",
   offline: "Offline",
 };
 
@@ -207,7 +207,7 @@ export default function AdminPresencePage() {
 
       <div className="grid grid-cols-3 gap-3 mb-6">
         <SummaryCard label="Online" value={counts.online} status="online" />
-        <SummaryCard label="Away" value={counts.away} status="away" />
+        <SummaryCard label="Inactive" value={counts.away} status="away" />
         <SummaryCard label="Offline" value={counts.offline} status="offline" />
       </div>
 
@@ -238,7 +238,7 @@ export default function AdminPresencePage() {
         >
           <option value="">Any status</option>
           <option value="online">Online</option>
-          <option value="away">Away</option>
+          <option value="away">Inactive</option>
           <option value="offline">Offline</option>
         </select>
       </div>

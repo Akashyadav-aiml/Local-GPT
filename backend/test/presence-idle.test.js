@@ -1,5 +1,6 @@
 // Unit tests for the idle presence tracker (src/presence/idle.js): what the
-// Employees list shows while the Online/Offline toggle stays untouched.
+// Employees list shows while the Online/Offline toggle stays untouched
+// (online, away = "Inactive", offline).
 
 import { beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
@@ -51,7 +52,7 @@ async function connect(userId, idleMs = 0) {
 }
 
 describe("idle presence", () => {
-  test("a connected user with no input for the idle time shows offline; the toggle is not written", async () => {
+  test("a connected user with no input for the idle time shows away (Inactive); the toggle is not written", async () => {
     await connect(7);
     assert.equal(status.get(7), "online");
 
@@ -61,12 +62,12 @@ describe("idle presence", () => {
 
     clock += MIN;
     assert.deepEqual(await tracker.sweep(), [7]);
-    assert.equal(status.get(7), "offline");
+    assert.equal(status.get(7), "away");
     assert.equal(tracker.isIdle(7), true);
-    assert.deepEqual(writes.at(-1), [7, "offline", "idle"]);
+    assert.deepEqual(writes.at(-1), [7, "away", "idle"]);
     assert.ok(writes.every(([, , source]) => !source.includes("manual")), "never touches the toggle");
     assert.equal(lastSeen.get(7), clock - IDLE, "last seen is the last input, not the sweep time");
-    assert.equal(emitted.at(-1).status, "offline");
+    assert.equal(emitted.at(-1).status, "away");
   });
 
   test("input keeps a user online, and any input after going idle shows them online again", async () => {
@@ -79,7 +80,7 @@ describe("idle presence", () => {
 
     clock += 2 * MIN;
     await tracker.sweep();
-    assert.equal(status.get(7), "offline");
+    assert.equal(status.get(7), "away");
 
     const row = await tracker.activity(7, 0);
     assert.equal(row.status, "online");
@@ -89,10 +90,12 @@ describe("idle presence", () => {
 
   test("a reconnect that reports old input doesn't count as activity", async () => {
     await connect(7, IDLE + MIN);
-    assert.equal(status.get(7), "offline");
+    assert.equal(status.get(7), "away");
     assert.equal(tracker.isIdle(7), true);
+    assert.equal(lastSeen.get(7), clock - IDLE - MIN, "last seen is the reported last input");
+    assert.equal(emitted.at(-1).status, "away");
     assert.equal(await tracker.activity(7, IDLE + 5 * MIN), null, "a second idle tab stays idle");
-    assert.equal(status.get(7), "offline");
+    assert.equal(status.get(7), "away");
   });
 
   test("toggle off stays offline through reconnects and input; toggle on brings the user back", async () => {
@@ -127,18 +130,30 @@ describe("idle presence", () => {
     assert.equal(status.get(7), "offline");
   });
 
-  test("on disconnect only an online user still needs the offline write", async () => {
+  test("closing the last tab shows offline, keeps an inactive user's last input, and leaves a toggled-off user alone", async () => {
     await connect(1);
     await connect(2);
     clock += IDLE;
     await tracker.activity(1, 0);
-    await tracker.sweep(); // 2 goes idle
+    await tracker.sweep(); // 2 goes inactive
     toggle.set(3, "offline");
     await connect(3);
-    assert.equal(tracker.disconnected(1), true);
-    assert.equal(tracker.disconnected(2), false, "idle: keep the real last-seen time");
-    assert.equal(tracker.disconnected(3), false, "toggled off: already offline");
-    assert.equal(tracker.disconnected(99), true, "unknown user: write offline to be safe");
+    const idleSince = lastSeen.get(2);
+    clock += 10 * MIN;
+
+    assert.equal((await tracker.disconnected(1)).status, "offline");
+    assert.equal(lastSeen.get(1), clock, "an active user was last seen now");
+
+    const row = await tracker.disconnected(2);
+    assert.equal(row.status, "offline");
+    assert.equal(row.last_seen, idleSince, "inactive: keep the real last-input time");
+
+    const writesBefore = writes.length;
+    assert.equal(await tracker.disconnected(3), null, "toggled off: already offline");
+    assert.equal(writes.length, writesBefore);
+
+    assert.equal((await tracker.disconnected(99)).status, "offline", "unknown user: write offline to be safe");
+    assert.equal(tracker.isIdle(2), false);
   });
 
   test("the idle time comes from PRESENCE_IDLE_MS, at least one minute, default 30", () => {

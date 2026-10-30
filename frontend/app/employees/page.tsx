@@ -25,9 +25,12 @@ const STATUS_LABEL: Record<string, string> = {
   terminated: "Terminated",
 };
 
+// "away" is written by the idle tracker (backend/src/presence/idle.js): the
+// toggle is on but nobody touched the portal for PRESENCE_IDLE_MS (30 min).
+// Toggle off or no open tab is "offline".
 const PRESENCE_LABEL: Record<PresenceStatus, string> = {
   online: "Online",
-  away: "Away",
+  away: "Inactive",
   offline: "Offline",
 };
 

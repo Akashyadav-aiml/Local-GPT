@@ -272,8 +272,9 @@ function emitPresenceUpdate(row) {
 }
 
 // What coworkers see while the Online/Offline toggle stays put: online while
-// the person uses the portal, offline after PRESENCE_IDLE_MS (default 30 min)
-// without input, online again on the next input. See src/presence/idle.js.
+// the person uses the portal, away ("Inactive") after PRESENCE_IDLE_MS
+// (default 30 min) without input, online again on the next input, offline
+// when the toggle is off or the last tab closes. See src/presence/idle.js.
 const idlePresence = createIdleTracker({
   idleMs: idleMsFromEnv(),
   setStatus: setPresenceStatus,
@@ -1011,12 +1012,10 @@ io.on("connection", async (socket) => {
       pendingOffline.delete(userId);
       if (userSockets.has(userId)) return;
       try {
-        // An idle or toggled-off user is already shown offline; rewriting it
-        // would replace their real "last seen" with the tab-close time.
-        if (idlePresence.disconnected(userId)) {
-          const row = await setPresenceStatus(userId, "offline", "socket-disconnect");
-          emitPresenceUpdate(row);
-        }
+        // Toggled off: already offline, nothing to write. An inactive user
+        // keeps their last input as "last seen".
+        const row = await idlePresence.disconnected(userId);
+        if (row) emitPresenceUpdate(row);
       } catch (e) {
         logger.error({ err: e?.message, userId }, "presence_offline_failed");
       }

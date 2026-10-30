@@ -53,7 +53,7 @@ const KIND_META: Record<
   "message.text.sent":      { label: "Text message sent",   Icon: MessageSquare, tone: "accent" },
   "message.media.sent":     { label: "Media sent",          Icon: Paperclip,     tone: "accent" },
   "presence.online":        { label: "Came online",         Icon: ActivityIcon,  tone: "online" },
-  "presence.away":          { label: "Marked away",         Icon: Clock,         tone: "away" },
+  "presence.away":          { label: "Became inactive",     Icon: Clock,         tone: "away" },
   "presence.offline":       { label: "Went offline",        Icon: Clock,         tone: "offline" },
   "login.success":          { label: "Signed in",           Icon: LogIn,         tone: "accent" },
   "login.failure":          { label: "Failed sign-in",      Icon: CircleAlert,   tone: "danger" },

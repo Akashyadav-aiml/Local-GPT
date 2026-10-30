@@ -7,14 +7,18 @@
 //   toggle OFF                         → offline (a reconnect or input never
 //                                        brings it back; only the toggle does)
 //   toggle ON, input in the last N min → online
-//   toggle ON, no input for N min      → offline (source "idle"), while the
-//                                        tab/app stays connected and alerts
-//                                        and pushes keep arriving
+//   toggle ON, no input for N min      → away, shown as "Inactive" (source
+//                                        "idle"), while the tab/app stays
+//                                        connected and alerts and pushes keep
+//                                        arriving
 //   toggle ON, any input again         → online (source "activity")
+//   last tab/app closed                → offline
 //
 // "Input" is reported by the browser (pointer, keys, touch, scroll, focus):
 // the `presence:activity` socket event, and `idleMs` in the socket handshake
 // so an automatic reconnect of an idle tab doesn't count as activity.
+// For an inactive user "last seen" is their last input, not the moment the
+// timer or a disconnect noticed.
 //
 // Everything is in memory: a restart puts everyone offline (initPresenceSchema)
 // and connects rebuild the state.
@@ -78,8 +82,10 @@ export function createIdleTracker(deps) {
       }
       if (now() - at >= idleMs) {
         state.set(userId, "idle");
-        const row = await show(userId, "offline", "idle");
+        await deps.setStatus(userId, "away", "idle");
         await deps.touchLastSeen(userId, at);
+        const row = await deps.getPresence(userId);
+        deps.emit(row);
         return row;
       }
       state.set(userId, "online");
@@ -109,19 +115,23 @@ export function createIdleTracker(deps) {
     },
 
     /**
-     * The user's last socket is gone (after the offline debounce). Returns
-     * true when the caller still has to write "offline": an idle or toggled-off
-     * user is already shown offline, and rewriting it would replace their real
-     * "last seen" with the moment the tab closed.
+     * The user's last socket is gone (after the offline debounce): write
+     * offline and return the row to broadcast, or null when nothing changes
+     * (toggled off: already offline). An inactive user keeps their last
+     * input as "last seen" instead of the tab-close time.
      */
-    disconnected(userId) {
+    async disconnected(userId) {
       const s = state.get(userId);
+      const at = lastInput.get(userId);
       state.delete(userId);
       lastInput.delete(userId);
-      return s !== "idle" && s !== "toggle_off";
+      if (s === "toggle_off") return null;
+      await deps.setStatus(userId, "offline", "socket-disconnect");
+      if (s === "idle" && at) await deps.touchLastSeen(userId, at);
+      return deps.getPresence(userId);
     },
 
-    /** Mark everyone with no input for idleMs as offline. Run on an interval. */
+    /** Show everyone connected with no input for idleMs as away (Inactive). Run on an interval. */
     async sweep() {
       const t = now();
       const changed = [];
@@ -130,7 +140,7 @@ export function createIdleTracker(deps) {
         const at = lastInput.get(userId) || 0;
         if (t - at < idleMs) continue;
         state.set(userId, "idle");
-        await deps.setStatus(userId, "offline", "idle");
+        await deps.setStatus(userId, "away", "idle");
         // "Last seen" = their last input, not the moment the timer noticed.
         await deps.touchLastSeen(userId, at);
         const row = await deps.getPresence(userId);
@@ -140,7 +150,7 @@ export function createIdleTracker(deps) {
       return changed;
     },
 
-    /** Connected but shown offline because nobody touched the portal for idleMs. */
+    /** Connected but shown Inactive because nobody touched the portal for idleMs. */
     isIdle(userId) {
       return state.get(userId) === "idle";
     },
