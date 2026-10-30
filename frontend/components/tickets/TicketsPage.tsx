@@ -2,11 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import { CheckCircle2, Ban, MessageSquareQuote, Plus, Users } from "lucide-react";
+import { CheckCircle2, Ban, MessageSquareQuote, Plus, Ticket as TicketIcon, Users } from "lucide-react";
 
 import { TagPill } from "@/components/ticketing/TagPill";
 import { NewTicketDialog } from "@/components/tickets/NewTicketDialog";
-import { StatusPill, ago } from "@/components/tickets/TicketBits";
+import { ago } from "@/components/tickets/TicketBits";
 import {
   TicketDateRange,
   dayKey,
@@ -233,63 +233,130 @@ function initials(name: string | null | undefined): string {
   return (parts.slice(0, 2).map((p) => p[0]!.toUpperCase()).join("") || "?");
 }
 
-/** One ticket as a card: status + key, client tag and group, the client's message, who has it / who closed it. */
+// Bold colour per state: gold = open (needs work), green = done, grey = not a ticket.
+const TONE = {
+  open: {
+    label: "Open",
+    band: "bg-text-accent",
+    head: "bg-[color-mix(in_srgb,var(--text-accent)_14%,transparent)]",
+    key: "text-text-accent",
+    pill: "bg-text-accent text-bg-base",
+  },
+  done: {
+    label: "Done",
+    band: "bg-green-500",
+    head: "bg-green-500/15",
+    key: "text-green-500",
+    pill: "bg-green-500 text-white",
+  },
+  notTicket: {
+    label: "Not a ticket",
+    band: "bg-zinc-500",
+    head: "bg-zinc-500/15",
+    key: "text-text-secondary",
+    pill: "bg-zinc-500 text-white",
+  },
+} as const;
+
+/** A punched hole on each side of the tear line, cut out of the card in the page colour. */
+function Notches() {
+  const hole = "absolute top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-bg-base border border-border-subtle";
+  return (
+    <>
+      <span className={clsx(hole, "-left-2.5")} aria-hidden />
+      <span className={clsx(hole, "-right-2.5")} aria-hidden />
+    </>
+  );
+}
+
+/**
+ * One ticket, drawn as a ticket: a coloured header with the number and state,
+ * the client's message, then a dashed tear line with punched holes and a stub
+ * saying who opened it and who closed it.
+ */
 function TicketCard({ ticket: t, onOpen }: { ticket: Ticket; onOpen: () => void }) {
   const notTicket = t.closeReason === "not_a_ticket";
+  const tone = t.status === "open" ? TONE.open : notTicket ? TONE.notTicket : TONE.done;
   return (
     <button
       type="button"
       onClick={onOpen}
-      className="w-full h-full flex flex-col text-left rounded-xl bg-bg-surface border border-border-subtle hover:border-[color-mix(in_srgb,var(--text-primary)_22%,transparent)] hover:shadow-md transition-[border-color,box-shadow] p-4"
+      className="relative w-full h-full flex flex-col text-left rounded-2xl bg-bg-surface border border-border-subtle shadow-sm overflow-hidden hover:shadow-lg hover:-translate-y-0.5 transition-[box-shadow,transform]"
     >
-      <div className="flex items-center gap-2">
-        <StatusPill ticket={t} />
-        <span className="ml-auto text-xs font-semibold text-text-tertiary tabular-nums">{t.key}</span>
-      </div>
+      <span className={clsx("absolute inset-y-0 left-0 w-1.5", tone.band)} aria-hidden />
 
-      <div className="mt-3 flex items-center gap-2 min-w-0">
-        {t.tag && <TagPill tag={t.tag} className="max-w-[45%] shrink-0" />}
-        <span className="inline-flex items-center gap-1 min-w-0 text-xs text-text-tertiary">
-          <Users size={12} className="shrink-0" aria-hidden />
-          <span className="truncate">{t.groupName}</span>
+      <div className={clsx("flex items-center gap-2 pl-5 pr-4 py-3", tone.head)}>
+        <TicketIcon size={18} strokeWidth={2.25} className={clsx("shrink-0", tone.key)} aria-hidden />
+        <span className={clsx("text-lg font-extrabold tracking-tight tabular-nums", tone.key)}>{t.key}</span>
+        <span
+          className={clsx(
+            "ml-auto shrink-0 text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full",
+            tone.pill
+          )}
+        >
+          {tone.label}
         </span>
       </div>
 
-      <div className="mt-3 flex-1 rounded-lg bg-bg-base border border-border-subtle px-3 py-2.5 min-w-0">
-        <div className="flex items-center gap-1.5 text-xs text-text-tertiary mb-1 min-w-0">
-          <MessageSquareQuote size={13} className="shrink-0" aria-hidden />
-          <span className="truncate font-medium text-text-secondary">{t.sourceSenderName ?? "Client"}</span>
+      <div className="flex-1 flex flex-col pl-5 pr-4 pt-3">
+        <div className="flex items-center gap-2 min-w-0">
+          {t.tag && <TagPill tag={t.tag} className="max-w-[45%] shrink-0 font-semibold" />}
+          <span className="inline-flex items-center gap-1 min-w-0 text-xs text-text-tertiary">
+            <Users size={12} className="shrink-0" aria-hidden />
+            <span className="truncate">{t.groupName}</span>
+          </span>
         </div>
-        <p className="text-sm text-text-primary line-clamp-3 break-words">
-          {t.sourceText || <span className="italic text-text-tertiary">(no text)</span>}
-        </p>
+
+        <div className="mt-3 flex-1 rounded-lg bg-bg-base border border-border-subtle px-3 py-2.5 min-w-0">
+          <div className="flex items-center gap-1.5 text-xs text-text-tertiary mb-1 min-w-0">
+            <MessageSquareQuote size={13} className="shrink-0" aria-hidden />
+            <span className="truncate font-semibold text-text-secondary">{t.sourceSenderName ?? "Client"}</span>
+          </div>
+          <p className="text-[15px] font-medium text-text-primary line-clamp-3 break-words">
+            {t.sourceText || <span className="italic font-normal text-text-tertiary">(no text)</span>}
+          </p>
+        </div>
+
+        {t.category && (
+          <span className="mt-3 self-start text-xs font-semibold px-2 py-0.5 rounded-full bg-bg-elevated text-text-secondary">
+            {t.category}
+          </span>
+        )}
       </div>
 
-      {t.category && (
-        <span className="mt-3 self-start text-xs px-2 py-0.5 rounded-full bg-bg-elevated text-text-secondary">{t.category}</span>
-      )}
+      <div className="relative my-3" aria-hidden>
+        <div className="mx-5 border-t-2 border-dashed border-[color-mix(in_srgb,var(--text-primary)_22%,transparent)]" />
+        <Notches />
+      </div>
 
-      <div className="mt-3 pt-3 border-t border-border-subtle space-y-1.5 text-xs">
+      <div className="pl-5 pr-4 pb-3.5 space-y-1.5 text-xs">
         <div className="flex items-center gap-2 min-w-0">
           <span
-            className="w-6 h-6 shrink-0 rounded-full bg-bg-elevated border border-border-subtle text-[10px] font-semibold text-text-secondary inline-flex items-center justify-center"
+            className={clsx(
+              "w-6 h-6 shrink-0 rounded-full text-[10px] font-bold inline-flex items-center justify-center",
+              tone.pill
+            )}
             aria-hidden
           >
             {initials(t.openedBy?.name)}
           </span>
           <span className="min-w-0 truncate text-text-tertiary">
-            Opened by <span className="text-text-primary font-medium">{t.openedBy?.name ?? "—"}</span>
+            Opened by <span className="text-text-primary font-semibold">{t.openedBy?.name ?? "—"}</span>
           </span>
           <span className="ml-auto shrink-0 text-text-tertiary">{ago(t.openedAt)}</span>
         </div>
         {t.status === "closed" && t.closedAt != null && (
           <div className="flex items-center gap-2 min-w-0">
-            <span className="w-6 h-6 shrink-0 inline-flex items-center justify-center text-text-tertiary" aria-hidden>
-              {notTicket ? <Ban size={14} /> : <CheckCircle2 size={14} className="text-green-500" />}
+            <span className="w-6 h-6 shrink-0 inline-flex items-center justify-center" aria-hidden>
+              {notTicket ? (
+                <Ban size={15} className="text-text-tertiary" />
+              ) : (
+                <CheckCircle2 size={15} strokeWidth={2.5} className="text-green-500" />
+              )}
             </span>
             <span className="min-w-0 truncate text-text-tertiary">
               {notTicket ? "Not a ticket, by" : "Done by"}{" "}
-              <span className="text-text-primary font-medium">{t.closedBy?.name ?? "—"}</span>
+              <span className="text-text-primary font-semibold">{t.closedBy?.name ?? "—"}</span>
             </span>
             <span className="ml-auto shrink-0 text-text-tertiary">{ago(t.closedAt)}</span>
           </div>
