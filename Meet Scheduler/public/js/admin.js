@@ -581,7 +581,7 @@
           <div class="field"><label for="s-cohost">Co-hosts <span class="hint">(optional)</span></label>
             <div class="cohost-combo" id="s-cohost-combo">
               <div class="chips-input" id="s-cohosts"><ul class="chips" id="s-cohost-list" aria-label="Co-hosts added"></ul>
-                <input id="s-cohost" name="cohosts" type="email" maxlength="200" autocomplete="off" placeholder="Add co-host email" aria-describedby="s-cohost-hint"
+                <input id="s-cohost" name="cohosts" type="email" maxlength="200" autocomplete="off" placeholder="Add co-host email"
                   role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="s-cohost-options">
                 <button type="button" class="btn btn-quiet btn-small cohost-add" id="s-cohost-add" disabled>Add</button>
                 <button type="button" class="icon-btn cohost-toggle" id="s-cohost-toggle" aria-label="Show recent co-hosts" title="Recent co-hosts"
@@ -590,9 +590,6 @@
                 <p class="cohost-menu-label" id="s-cohost-menu-label">Recent co-hosts</p>
                 <ul class="picker-list" role="listbox" id="s-cohost-options" aria-labelledby="s-cohost-menu-label"></ul></div>
             </div>
-            <span class="hint" id="s-cohost-hint">Type an email and press Add. It is saved to the list on the right, so you can pick it again next time. ${overview.sendInvites
-              ? 'Google emails each one the invitation with the Meet link. In the call, make them co-host from the People list.'
-              : 'They are added to the Google Calendar event. Google invitations are off, so they are not emailed.'}</span>
             <span class="field-error" data-error-for="cohosts"></span></div>
           <div class="field"><label for="s-tz">Client time zone</label><select id="s-tz" name="timezone">${MS.timeZoneOptions(hostTz())}</select></div>
           <div class="field"><label for="s-notes">Notes <span class="hint">(optional)</span></label><textarea id="s-notes" name="notes" maxlength="1000"></textarea></div>
