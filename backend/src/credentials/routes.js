@@ -74,6 +74,7 @@ import { buildCredentialsPdf } from "./export-pdf.js";
 import { canExport, confirmFreshCode, requireVault, requireVaultAdmin } from "./vault.js";
 import vaultRouter from "./vault-routes.js";
 import { pool } from "../../db.js";
+import { createDownloadTicket, wantsDownloadTicket } from "../util/download-tickets.js";
 
 const router = express.Router();
 
@@ -392,8 +393,16 @@ router.post(
     const slug = input.projectId
       ? groups[0].project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project"
       : "all";
+    const filename = `credentials-${slug}-${new Date().toISOString().slice(0, 10)}.pdf`;
+    // The Android app can't save a file the page builds: hand it a short-lived
+    // GET link for this user instead (util/download-tickets.js).
+    if (wantsDownloadTicket(req)) {
+      const url = createDownloadTicket({ userId: req.user.id, body: pdf, contentType: "application/pdf", filename });
+      res.json({ url, filename });
+      return;
+    }
     res.set("Content-Type", "application/pdf");
-    res.set("Content-Disposition", `attachment; filename="credentials-${slug}-${new Date().toISOString().slice(0, 10)}.pdf"`);
+    res.set("Content-Disposition", `attachment; filename="${filename}"`);
     res.set("Content-Length", String(pdf.length));
     res.end(pdf);
   })

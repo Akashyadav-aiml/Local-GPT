@@ -1,37 +1,69 @@
 package com.fourxbo.portal;
 
+import android.Manifest;
+import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.webkit.CookieManager;
 import android.webkit.URLUtil;
 import android.widget.Toast;
 
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+
 import com.getcapacitor.BridgeActivity;
 
 /**
  * Capacitor shell for the 4XBO portal.
  *
- * The web app offers downloads as a real `<a href="/media/..." download>`.
- * A browser honours that; an Android WebView does NOT unless a
- * DownloadListener is registered — which is why "download any file" did
- * nothing in the APK while working fine in Chrome.
+ * Downloads: the web app offers every file as an http(s) URL that answers
+ * with Content-Disposition: attachment (chat attachments via `?download=1`,
+ * the app installers, and short-lived `/api/downloads/<token>` links for
+ * files the server builds on request: the chat CSV export, the Credentials
+ * PDF). The WebView hands that URL to the DownloadListener below instead of
+ * opening it. Android's DownloadManager fetches it outside the WebView,
+ * without its cookies, so the session cookie is copied onto the request or
+ * every download comes back as a 401 page.
  *
- * `/media/*` is auth-gated and DownloadManager runs outside the WebView with
- * none of its cookies, so the session cookie is copied onto the request by
- * hand or every download comes back as an HTML 401 page.
- *
- * targetSdk is 35: writing into the public Downloads directory via
- * DownloadManager needs no storage permission under scoped storage.
+ * Android 10+ writes into the public Downloads folder without any permission.
+ * Android 6–9 needs WRITE_EXTERNAL_STORAGE for that folder: it is asked for on
+ * the first download, and that tap is skipped (the toast says to tap again).
  */
 public class MainActivity extends BridgeActivity {
+
+  private static final int STORAGE_REQUEST = 4210;
 
   @Override
   public void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
     registerDownloadListener();
+  }
+
+  /**
+   * True when the public Downloads folder can be written. On Android 6–9
+   * without the permission it asks for it, tells the user to try again and
+   * returns false.
+   */
+  private static boolean canWriteDownloads(Activity activity) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return true;
+    if (
+      ContextCompat.checkSelfPermission(activity, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+      PackageManager.PERMISSION_GRANTED
+    ) {
+      return true;
+    }
+    ActivityCompat.requestPermissions(
+      activity,
+      new String[] { Manifest.permission.WRITE_EXTERNAL_STORAGE },
+      STORAGE_REQUEST
+    );
+    Toast.makeText(activity, "Allow storage access, then tap Download again.", Toast.LENGTH_LONG).show();
+    return false;
   }
 
   private void registerDownloadListener() {
@@ -40,15 +72,13 @@ public class MainActivity extends BridgeActivity {
     getBridge()
       .getWebView()
       .setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
-        // blob: / data: URLs are generated inside the page (the CSV export
-        // builds one via URL.createObjectURL). DownloadManager can only
-        // fetch http(s), so tell the user plainly instead of failing mute.
+        // blob: / data: URLs are built inside the page; DownloadManager can
+        // only fetch http(s). The web app never offers those here.
         if (!URLUtil.isNetworkUrl(url)) {
-          Toast
-            .makeText(this, "This file can only be saved from a browser.", Toast.LENGTH_LONG)
-            .show();
+          Toast.makeText(this, "Couldn't save this file here. Try it from a browser.", Toast.LENGTH_LONG).show();
           return;
         }
+        if (!canWriteDownloads(this)) return;
 
         try {
           String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);

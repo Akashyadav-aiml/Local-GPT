@@ -73,9 +73,9 @@ npm run build        # release: compiles + produces installers
 
 | Artifact | Path |
 |---|---|
-| Executable (`.exe`) | `src-tauri/target/release/4XBO Support.exe` |
-| MSI installer | `src-tauri/target/release/bundle/msi/4XBO Support_1.0.0_x64_en-US.msi` |
-| NSIS installer (`.exe`) | `src-tauri/target/release/bundle/nsis/4XBO Support_1.0.0_x64-setup.exe` |
+| Executable (`.exe`) | `src-tauri/target/release/fourxbo-desktop.exe` |
+| MSI installer | `src-tauri/target/release/bundle/msi/4XBO Support_<version>_x64_en-US.msi` |
+| NSIS installer (`.exe`) | `src-tauri/target/release/bundle/nsis/4XBO Support_<version>_x64-setup.exe` |
 
 ---
 
@@ -107,6 +107,7 @@ $env:FOURXBO_URL = "https://staging.4xbo.com"; & ".\4XBO Support.exe"
 | System tray | **Open** · **Reload** · **Start with Windows** (toggle) · **Quit**. Left-click the tray = Open. |
 | Minimize to tray | Closing the window **hides** it (keeps running); quit only from the tray (or `app.exit`). |
 | Native notifications | The website raises Windows toasts through the notification plugin (see note). |
+| Downloads | WebView2 saves into the Downloads folder (unique name). Since 1.0.1 a Windows toast says "Saved to Downloads: <name>" or "Download failed" (`.on_download` in `lib.rs`); the shell also sets `window.__FOURXBO_DOWNLOAD_TOASTS__`, and without it (1.0.0) the website shows its own "Saving <name>" toast instead. |
 | Launch on startup | Optional, toggled from the tray (`tauri-plugin-autostart`). |
 | Offline fallback | If the site is unreachable **at launch**, the bundled offline page is shown; it auto-recovers when connectivity returns, and **Reload** retries the live site. |
 

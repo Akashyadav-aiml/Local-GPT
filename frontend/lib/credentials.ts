@@ -1,4 +1,6 @@
-import { deleteJSON, getJSON, patchJSON, postForBlob, postJSON, putJSON } from "./api";
+import { deleteJSON, getJSON, patchJSON, postForBlob, postForDownloadLink, postJSON, putJSON } from "./api";
+import { isNativeApp } from "./native/capacitor";
+import { openDownload, saveBlob } from "./native/save-file";
 import type { Role } from "./auth";
 
 // Client credentials (RDP, MT5 manager, CRM logins) grouped by project.
@@ -259,20 +261,19 @@ export type ExportRequest =
 
 /**
  * Downloads an AES-256 encrypted PDF. Needs the export permission and a
- * fresh authenticator code; the server records it in Activity.
+ * fresh authenticator code; the server records it in Activity. In the
+ * Android app the server answers with a short-lived link instead of the file
+ * (lib/native/save-file.ts explains why).
  */
 export async function exportCredentialsPdf(req: ExportRequest): Promise<string> {
+  if (isNativeApp()) {
+    const { url, filename } = await guarded(postForDownloadLink(`${BASE}/export`, req));
+    openDownload(url);
+    return filename;
+  }
   const { blob, filename } = await guarded(postForBlob(`${BASE}/export`, req));
   const name = filename ?? "credentials.pdf";
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  // Give the browser a moment to start the download before freeing the bytes.
-  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  saveBlob(blob, name);
   return name;
 }
 

@@ -132,8 +132,13 @@ export function MediaViewerProvider({
   );
 }
 
+// Viewing uses the static /media file when it is already on disk. A download
+// always goes through the company media route with ?download=1: it sends
+// Content-Disposition: attachment with the real filename, which the Android
+// app needs (its WebView opens an inline image instead of downloading it) and
+// which names the file properly everywhere else.
 function resolveSrc(sessionId: string, m: ViewerItem, download = false): string {
-  if (m.mediaUrl && m.mediaDownloaded !== false) {
+  if (!download && m.mediaUrl && m.mediaDownloaded !== false) {
     return mediaUrl(m.mediaUrl);
   }
   return lazyMediaUrl(sessionId, m.chatId, m.id, download);

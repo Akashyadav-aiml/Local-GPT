@@ -41,4 +41,9 @@
     <!-- Android 13+: forward-compat for native FCM notifications (Phase 2).
          Unused in Phase 1 (web push is unavailable in the Android WebView). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Android 6–9 only: saving downloads into the public Downloads folder.
+         Android 10+ needs no permission for that (scoped storage). -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 </manifest>

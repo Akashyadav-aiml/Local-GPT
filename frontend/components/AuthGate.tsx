@@ -17,6 +17,8 @@ import {
   initNativePushListeners,
 } from "@/lib/native/push-native";
 import { isNativeApp } from "@/lib/native/capacitor";
+import { watchDesktopDownloads } from "@/lib/native/tauri";
+import { notify } from "@/lib/notify";
 import AppBootScreen, { BrandedLoader } from "@/components/ui/AppBootScreen";
 
 type Ctx = {
@@ -148,6 +150,17 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
       getSocket().emit("presence:activity", { idleMs: 0 });
     });
   }, [user?.id]);
+
+  // Windows app 1.0.0 saves downloads silently; tell the user where they go.
+  useEffect(
+    () =>
+      watchDesktopDownloads((name) =>
+        notify.info(name ? `Saving ${name}` : "Saving the file", {
+          description: "It goes to your Downloads folder.",
+        })
+      ),
+    []
+  );
 
   // Service worker → page bridge. When the user taps a push notification,
   // the SW posts {type:"open_chat", chatId, url}. Navigate to /whatsapp

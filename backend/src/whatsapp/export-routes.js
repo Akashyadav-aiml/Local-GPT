@@ -7,6 +7,10 @@
 // pages instead of loading the whole conversation. Auth + CSRF protected
 // like every other write surface (a download IS a side effect — produces
 // an audit row).
+//
+// With `X-Download-Ticket: 1` (the Android app, which can't save a file the
+// page builds) the CSV is collected instead and the answer is a short-lived
+// GET link (util/download-tickets.js).
 
 import express from "express";
 
@@ -15,7 +19,7 @@ import { requireCsrf } from "../middleware/requireCsrf.js";
 import { requireRole } from "../middleware/requireRole.js";
 import { asyncRoute } from "../util/httpError.js";
 import { logger } from "../util/logger.js";
-
+import { createDownloadTicket, wantsDownloadTicket } from "../util/download-tickets.js";
 import { pool } from "../../db.js";
 import { getCompanySession } from "./db.js";
 import { recordActivity as collabRecordActivity } from "./collab.js";
@@ -49,12 +53,15 @@ router.post(
   asyncRoute(async (req, res) => {
     const sess = req.companySession;
     const { chatId } = req.params;
-    res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="chat-${chatId.replace(/[^A-Za-z0-9._-]/g, "_")}-${Date.now()}.csv"`
-    );
-    res.write("ts,iso,direction,sender,sender_name,sender_role,type,text,media_url,filename\r\n");
+    const filename = `chat-${chatId.replace(/[^A-Za-z0-9._-]/g, "_")}-${Date.now()}.csv`;
+    const asTicket = wantsDownloadTicket(req);
+    const chunks = [];
+    const write = asTicket ? (s) => chunks.push(s) : (s) => res.write(s);
+    if (!asTicket) {
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    }
+    write("ts,iso,direction,sender,sender_name,sender_role,type,text,media_url,filename\r\n");
 
     const PAGE = 1000;
     let lastTs = 0;
@@ -86,7 +93,7 @@ router.post(
           ? r.sender_name || ""
           : r.incoming_sender_name || r.push_name || "";
         const senderRole = r.from_me ? r.sender_role || "" : "";
-        res.write(
+        write(
           [
             ts,
             iso,
@@ -107,7 +114,17 @@ router.post(
       totalRows += rows.length;
       if (rows.length < PAGE) break;
     }
-    res.end();
+    if (asTicket) {
+      const url = createDownloadTicket({
+        userId: req.user.id,
+        body: Buffer.from(chunks.join(""), "utf8"),
+        contentType: "text/csv; charset=utf-8",
+        filename,
+      });
+      res.json({ url, filename });
+    } else {
+      res.end();
+    }
     collabRecordActivity(sess.id, chatId, req.user.id, "export_chat", {
       rows: totalRows,
     }).catch(() => {});

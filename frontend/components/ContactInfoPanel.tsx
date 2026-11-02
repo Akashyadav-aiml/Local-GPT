@@ -40,7 +40,7 @@ import {
   User,
 } from "lucide-react";
 
-import { getJSON, postJSON, putJSON, mediaUrl } from "@/lib/api";
+import { getJSON, postJSON, putJSON, mediaUrl, postForDownloadLink } from "@/lib/api";
 import { useSocketEvent } from "@/lib/realtime";
 import { senderDisplayLabel, chatInitials, formatPhoneNumber } from "@/lib/sender";
 import {
@@ -59,6 +59,8 @@ import MentionRenderer from "./mentions/MentionRenderer";
 import { Skeleton } from "./ui/Skeleton";
 import { MediaViewerProvider, useMediaViewer, type ViewerItem } from "./MediaViewer";
 import { useCompanySession } from "@/lib/company-session";
+import { openDownload, saveBlob } from "@/lib/native/save-file";
+import { isNativeApp } from "@/lib/native/capacitor";
 
 type InternalNote = {
   id: number;
@@ -1365,12 +1367,10 @@ function MediaLinksDocs({
     { key: "links" as const, label: "Links", count: links.length },
   ];
 
-  const fileHref = (m: { id: string; mediaUrl: string | null }) =>
-    m.mediaUrl
-      ? mediaUrl(m.mediaUrl)
-      : `/api/wa/company/media/${encodeURIComponent(
-          info?.chatId || ""
-        )}/${encodeURIComponent(m.id)}`;
+  // The attachment URL (?download=1): the real filename, and the Android
+  // app's WebView downloads it instead of opening it inline.
+  const fileHref = (m: { id: string }) =>
+    `/api/wa/company/media/${encodeURIComponent(info?.chatId || "")}/${encodeURIComponent(m.id)}?download=1`;
 
   return (
     <section className="border-b border-wa-divider">
@@ -2075,6 +2075,16 @@ function ExportChatButton({ chatId }: { chatId: string }) {
         type="button"
         onClick={async () => {
           try {
+            // Android app: it can't save a file the page builds, so the
+            // server answers with a short-lived download link instead.
+            if (isNativeApp()) {
+              const { url } = await postForDownloadLink(
+                `/api/wa/company/export/chat/${encodeURIComponent(chatId)}`,
+                {}
+              );
+              openDownload(url);
+              return;
+            }
             const csrf =
               (typeof document !== "undefined" &&
                 document.cookie
@@ -2092,14 +2102,7 @@ function ExportChatButton({ chatId }: { chatId: string }) {
             );
             if (!r.ok) throw new Error(`export failed (${r.status})`);
             const blob = await r.blob();
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = `chat-${chatId.replace(/[^A-Za-z0-9._-]/g, "_")}-${Date.now()}.csv`;
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            URL.revokeObjectURL(url);
+            saveBlob(blob, `chat-${chatId.replace(/[^A-Za-z0-9._-]/g, "_")}-${Date.now()}.csv`);
           } catch (e: any) {
             alert(e?.message || "export failed");
           }

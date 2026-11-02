@@ -31,14 +31,14 @@ let pool;
 let mod;
 const users = {};
 
-async function call(who, method, path, body, { csrf = true } = {}) {
-  const headers = { "Content-Type": "application/json" };
+async function call(who, method, path, body, { csrf = true, headers: extra = {}, prefix = "/api/credentials" } = {}) {
+  const headers = { "Content-Type": "application/json", ...extra };
   const u = users[who];
   if (u) {
     headers.Cookie = `portal_session=${u.sid}; portal_csrf=${u.csrf}${u.vault ? `; portal_vault=${u.vault}` : ""}`;
     if (csrf) headers["X-CSRF-Token"] = u.csrf;
   }
-  const r = await fetch(`${base}/api/credentials${path}`, {
+  const r = await fetch(`${base}${prefix}${path}`, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -90,6 +90,7 @@ before(async () => {
   const { initCredentialsSchema } = await import("../src/credentials/db.js");
   const { initVaultSchema } = await import("../src/credentials/vault.js");
   const router = (await import("../src/credentials/routes.js")).default;
+  const downloadsRouter = (await import("../src/routes/downloads.js")).default;
   mod = { initCredentialsSchema, initVaultSchema };
 
   await initAuthSchema();
@@ -117,6 +118,7 @@ before(async () => {
   const app = express();
   app.use(express.json());
   app.use("/api/credentials", router);
+  app.use("/api/downloads", downloadsRouter);
   await new Promise((resolve) => {
     server = app.listen(0, "127.0.0.1", resolve);
   });
@@ -795,13 +797,38 @@ describe("credentials PDF export", () => {
     );
   });
 
-  test("exports are rate-limited (5, then 1 per minute)", async () => {
-    const statuses = [];
+  test("the Android app gets a short-lived link only the exporter can open", async () => {
+    await rewind("exporter");
+    const r = await call(
+      "exporter",
+      "POST",
+      "/export",
+      { scope: "all", code: hotp(users.exporter.totp, timeStep()), pdfPassword: EXPORT_PW },
+      { headers: { "X-Download-Ticket": "1" } }
+    );
+    assert.equal(r.status, 200);
+    assert.match(r.json.filename, /^credentials-all-\d{4}-\d{2}-\d{2}\.pdf$/);
+    assert.match(r.json.url, /^\/api\/downloads\/[A-Za-z0-9_-]{43}$/);
+    const token = r.json.url.slice("/api/downloads".length);
+
+    // The WebView fetches the link once, then Android's DownloadManager again.
     for (let i = 0; i < 2; i++) {
-      await rewind("exporter");
-      statuses.push((await exportAs("exporter", { scope: "all" })).status);
+      const file = await call("exporter", "GET", token, undefined, { prefix: "/api/downloads" });
+      assert.equal(file.status, 200);
+      assert.equal(file.headers.get("content-type"), "application/pdf");
+      assert.equal(file.headers.get("content-disposition"), `attachment; filename="${r.json.filename}"`);
+      assert.ok(file.buf.toString("latin1").startsWith("%PDF-1.7"));
+      assert.equal(file.buf.includes(Buffer.from(SECRET)), false, "no plaintext secret in the file");
     }
-    // Four exports above plus this one fill the bucket.
-    assert.deepEqual(statuses, [200, 429]);
+
+    const other = await call("admin", "GET", token, undefined, { prefix: "/api/downloads" });
+    assert.equal(other.status, 404, "someone else's link");
+    assert.equal((await call(null, "GET", token, undefined, { prefix: "/api/downloads" })).status, 401);
+  });
+
+  test("exports are rate-limited (5, then 1 per minute)", async () => {
+    await rewind("exporter");
+    // Five exports above fill the bucket.
+    assert.equal((await exportAs("exporter", { scope: "all" })).status, 429);
   });
 });

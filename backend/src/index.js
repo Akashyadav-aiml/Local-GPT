@@ -14,6 +14,7 @@ import systemRoutes from "./routes/system.js";
 import employeesRoutes from "./hr/routes/employees.js";
 import departmentsRoutes from "./hr/routes/departments.js";
 import presenceRoutes from "./presence/routes.js";
+import downloadsRoutes from "./routes/downloads.js";
 
 export async function mountAuthAndHr(app) {
   const errs = validateBootEnv();
@@ -44,6 +45,7 @@ export async function mountAuthAndHr(app) {
   app.use("/api/employees", employeesRoutes);
   app.use("/api/departments", departmentsRoutes);
   app.use("/api/presence", presenceRoutes);
+  app.use("/api/downloads", downloadsRoutes);
 }
 
 export { cookie };

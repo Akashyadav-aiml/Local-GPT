@@ -14,6 +14,7 @@ use std::time::Duration;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::DownloadEvent,
     Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
@@ -93,6 +94,34 @@ pub fn run() {
                 .inner_size(1200.0, 800.0)
                 .min_inner_size(360.0, 600.0)
                 .background_color((10, 10, 10, 255).into()) // #0A0A0A
+                // Tells the site this shell toasts downloads itself, so it skips
+                // its own "Saving …" hint (frontend/lib/native/tauri.ts).
+                .initialization_script("window.__FOURXBO_DOWNLOAD_TOASTS__ = true;")
+                // Downloads: WebView2 already saves into the Downloads folder
+                // (unique name), but on its own it shows nothing, so a click on
+                // Download looked like it did nothing. Keep its path and tell
+                // the user where the file went.
+                .on_download(|webview, event| {
+                    if let DownloadEvent::Finished { path, success, .. } = event {
+                        let name = path
+                            .as_deref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned());
+                        let body = match (success, name) {
+                            (true, Some(name)) => format!("Saved to Downloads: {name}"),
+                            (true, None) => "Saved to your Downloads folder.".to_string(),
+                            (false, _) => "Download failed. Try again.".to_string(),
+                        };
+                        let _ = webview
+                            .app_handle()
+                            .notification()
+                            .builder()
+                            .title("4XBO Support")
+                            .body(body)
+                            .show();
+                    }
+                    true
+                })
                 .build()?;
 
             // ---- system tray: Open / Reload / Start with Windows / Quit -----

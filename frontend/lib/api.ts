@@ -163,6 +163,25 @@ export async function postForBlob(path: string, body: unknown): Promise<{ blob: 
   return { blob: await r.blob(), filename };
 }
 
+/**
+ * Like postForBlob, but the server parks the file and answers with a
+ * short-lived GET link to it (`X-Download-Ticket`, backend
+ * util/download-tickets.js). The Android app needs this: it can only save a
+ * download it can fetch by URL.
+ */
+export async function postForDownloadLink(
+  path: string,
+  body: unknown
+): Promise<{ url: string; filename: string }> {
+  const r = await send(`${API}${path}`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json", "X-Download-Ticket": "1", ...csrfHeader() },
+    body: JSON.stringify(body ?? {}),
+  });
+  return handle<{ url: string; filename: string }>(r);
+}
+
 export async function postForm<T>(path: string, form: FormData): Promise<T> {
   const r = await send(`${API}${path}`, {
     method: "POST",

@@ -4560,9 +4560,11 @@ function DocumentTile({
       </div>
       {/* Circular download button, WhatsApp's affordance. A real <a download>
           rather than a scripted click, so the browser's own save path (and
-          right-click → Save link as) keeps working. */}
+          right-click → Save link as) keeps working. It points at the
+          attachment URL (?download=1) so the Android app's WebView hands it to
+          the download manager under the real filename. */}
       <a
-        href={src}
+        href={lazyMediaUrl("", m.chatId, m.id, true)}
         download={m.filename || ""}
         title="Download"
         aria-label={`Download ${m.filename || "document"}`}

@@ -16,6 +16,9 @@ declare global {
   interface Window {
     // Set by the desktop shell; absent everywhere else.
     __TAURI_INTERNALS__?: { invoke?: unknown };
+    // Set by desktop shell 1.0.1+, which shows its own "Saved to Downloads"
+    // toast when a download ends (desktop/src-tauri/src/lib.rs).
+    __FOURXBO_DOWNLOAD_TOASTS__?: boolean;
   }
 }
 
@@ -30,6 +33,26 @@ function tauriInvoke(): TauriInvoke | null {
 /** True inside the Windows desktop app, where popups are native OS toasts. */
 export function isDesktopApp(): boolean {
   return tauriInvoke() !== null;
+}
+
+/**
+ * The Windows app 1.0.0 saves downloads into the Downloads folder without
+ * showing anything, so a click on Download looked like it did nothing. There,
+ * say where the file goes. Shells that toast on their own (1.0.1+) set
+ * `__FOURXBO_DOWNLOAD_TOASTS__` and get nothing extra. Returns the cleanup.
+ */
+export function watchDesktopDownloads(onDownload: (name: string) => void): () => void {
+  if (!isDesktopApp() || window.__FOURXBO_DOWNLOAD_TOASTS__) return () => {};
+  const onClick = (e: MouseEvent) => {
+    const target = e.target instanceof Element ? e.target : null;
+    const a = target?.closest("a[download]");
+    if (!a) return;
+    onDownload(a.getAttribute("download") || "");
+  };
+  // Capture phase: a scripted a.click() on a detached-then-removed link still
+  // passes through the document.
+  document.addEventListener("click", onClick, true);
+  return () => document.removeEventListener("click", onClick, true);
 }
 
 /**
