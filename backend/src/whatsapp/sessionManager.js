@@ -440,6 +440,10 @@ class WhatsAppSession {
     // on key.senderPn the first time we see a message. Cache it so later
     // chats.upsert / chats.update rows for the same LID can be remapped.
     this.lidToPn = new Map();
+    // Reverse of lidToPn (PN -> LID), kept in step by _cacheLid. Lets the live
+    // `senderIsSaved` check find a saved name stored under the member's LID
+    // contact row, which the REST read reaches through its phone match (ctp).
+    this._pnToLid = new Map();
     // Per-chat LID→PN map: chatId -> (lidJid -> pnJid). Durable correctness
     // backstop scoped per group so a LID that maps to different PNs in two
     // different groups (rare Baileys edge case) stays disambiguated. Filled
@@ -548,6 +552,7 @@ class WhatsAppSession {
     this.savedNames.clear();
     this.contactNames.clear();
     this.lidToPn.clear();
+    this._pnToLid.clear();
     this._groupParticipantPn.clear();
     this._customNames.clear();
     this._lidPhonePersisted.clear();
@@ -1062,9 +1067,14 @@ class WhatsAppSession {
       !this.lidToPn.has(lid)
     ) {
       const oldest = this.lidToPn.keys().next().value;
-      if (oldest !== undefined) this.lidToPn.delete(oldest);
+      if (oldest !== undefined) {
+        const oldPn = this.lidToPn.get(oldest);
+        this.lidToPn.delete(oldest);
+        if (this._pnToLid.get(oldPn) === oldest) this._pnToLid.delete(oldPn);
+      }
     }
     this.lidToPn.set(lid, pn);
+    if (isLidJid(lid) && pn.endsWith("@s.whatsapp.net")) this._pnToLid.set(pn, lid);
     // Durably backfill the participant's phone onto their LID contact row the
     // first time we learn their LID->PN mapping from a live message. WhatsApp's
     // group metadata often omits the PN for privacy LIDs, so without this the
@@ -1927,6 +1937,11 @@ class WhatsAppSession {
       // participant aliases). The map drives senderName resolution for live
       // message pushes; group bubbles need it for LID participants too.
       if (name) this.contactNames.set(c.id, name);
+      // A LID participant's saved name also goes in savedNames (as the boot
+      // loader _loadSavedNames already does) so the live `senderIsSaved` check
+      // finds it once the member's messages arrive under their phone JID.
+      // No setSavedName write: that is the chat-name path, and a LID is no chat.
+      if (name && isLidJid(c.id)) this.savedNames.set(c.id, name);
       // Chat-name update path only applies to real chat JIDs — LID and bot
       // participants are not chats and must not get a setSavedName call.
       if (!isIngestibleChatJid(c.id)) continue;
@@ -3468,9 +3483,15 @@ class WhatsAppSession {
     // clean-name-vs-"+phone ~pushName" bubble header on this flag (Issue #4),
     // so without it a live message from a renamed member showed the number
     // until refresh. _customNames = admin renames, savedNames = saved/verified/
-    // notify — exactly the columns the REST expression checks.
+    // notify — exactly the columns the REST expression checks. The REST read
+    // also matches a contact row by PHONE (`ctp`), which is how a member whose
+    // saved name sits on their LID row reads as saved after a refresh; the
+    // `_pnToLid` alias is the live equivalent of that phone match.
+    const senderLid = this._pnToLid.get(sender);
     const senderIsSaved = !senderIsChatItself && !!(
-      this._customNames.get(sender) || this.savedNames.get(sender)
+      this._customNames.get(sender) ||
+      this.savedNames.get(sender) ||
+      (senderLid && (this._customNames.get(senderLid) || this.savedNames.get(senderLid)))
     );
 
     // Group sender-resolution trace. True system events (join/leave/subject/
