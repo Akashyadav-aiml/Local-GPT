@@ -92,7 +92,6 @@ export default function AgentPerformancePage() {
     const m = new Map<number, {
       userId: number;
       userName: string;
-      role: string;
       chatsClaimed: number;
       chatsResolved: number;
       messagesSent: number;
@@ -107,7 +106,6 @@ export default function AgentPerformancePage() {
         a = {
           userId: r.userId,
           userName: r.userName || `User ${r.userId}`,
-          role: r.role || "—",
           chatsClaimed: 0,
           chatsResolved: 0,
           messagesSent: 0,
@@ -215,13 +213,12 @@ export default function AgentPerformancePage() {
         <div className="px-4 py-3 border-b border-border-subtle text-sm font-semibold text-text-primary">
           Agent leaderboard ({days} days)
         </div>
-        {/* Seven columns: scroll sideways on phones instead of pushing the page wide. */}
+        {/* Six columns: scroll sideways on phones instead of pushing the page wide. */}
         <div className="overflow-x-auto">
-        <table className="w-full min-w-[640px] text-[13px] [&_th]:whitespace-nowrap">
+        <table className="w-full min-w-[560px] text-[13px] [&_th]:whitespace-nowrap">
           <thead className="text-[11px] uppercase tracking-wider text-text-tertiary bg-bg-elevated/40">
             <tr>
               <th className="px-4 py-2 text-left">Agent</th>
-              <th className="px-4 py-2 text-left">Role</th>
               <th className="px-4 py-2 text-right">Messages</th>
               <th className="px-4 py-2 text-right">Claimed</th>
               <th className="px-4 py-2 text-right">Resolved</th>
@@ -233,7 +230,7 @@ export default function AgentPerformancePage() {
             {perAgent.length === 0 ? (
               <tr>
                 <td
-                  colSpan={7}
+                  colSpan={6}
                   className="px-4 py-6 text-left sm:text-center text-text-tertiary"
                 >
                   No agent activity in the selected range.
@@ -248,7 +245,6 @@ export default function AgentPerformancePage() {
                   <td className="px-4 py-2 text-text-primary font-medium">
                     {a.userName}
                   </td>
-                  <td className="px-4 py-2 text-text-tertiary">{a.role}</td>
                   <td className="px-4 py-2 text-right tabular-nums">
                     {a.messagesSent}
                   </td>
