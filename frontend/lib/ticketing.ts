@@ -44,7 +44,8 @@ export type TicketEventType =
   | "reopened"
   | "sla_breached"
   | "done_ignored"
-  | "message_linked";
+  | "message_linked"
+  | "message_moved";
 export type TicketPerson = { id: number; name: string };
 
 /** Times are epoch ms. */
@@ -110,7 +111,14 @@ export type TicketMessage = {
   fromMe: boolean;
   senderName: string | null;
   role: "client" | "reply";
+  /** "text", "image", "video", "sticker", …; null once the message was purged. */
+  type: string | null;
 };
+
+/** The inbox opened on `chatId`, scrolled to `messageId` (WhatsAppWidget reads `?chat=&msg=`). */
+export function chatMessageHref(chatId: string, messageId: string): string {
+  return `/whatsapp?chat=${encodeURIComponent(chatId)}&msg=${encodeURIComponent(messageId)}`;
+}
 
 export type TicketNote = { id: number; body: string; authorId: number | null; authorName: string | null; at: number };
 /** events newest first; messages and notes oldest first. */
@@ -125,7 +133,12 @@ export type TicketFilters = {
   category?: string | null;
   /** User id. */
   openedBy?: number | null;
+  /** Group tag id (the client). */
+  tagId?: number | null;
+  source?: TicketSource | null;
 } & Partial<TicketRange>;
+/** Choices for the "Opened by" and "Tag" filters. */
+export type TicketFilterOptions = { users: TicketPerson[]; tags: { id: number; name: string; color: TagColor }[] };
 export type TicketList = { tickets: Ticket[]; /** Done: more than the latest 200 exist. */ limited: boolean };
 
 export type TicketSummary = {
@@ -198,6 +211,7 @@ export const EVENT_LABEL: Record<TicketEventType, string> = {
   sla_breached: "SLA deadline passed",
   done_ignored: "\"Done\" reply ignored",
   message_linked: "Message linked",
+  message_moved: "Message moved to its own ticket",
 };
 
 /** Fired in this tab after a ticket change so the sidebar badge refreshes at once. */
@@ -221,6 +235,8 @@ export function listTickets(tab: TicketTab, filters: TicketFilters = {}) {
     priority: filters.priority,
     category: filters.category,
     openedBy: filters.openedBy,
+    tagId: filters.tagId,
+    source: filters.source,
     from: tab === "done" ? filters.from : null,
     to: tab === "done" ? filters.to : null,
   })}`;
@@ -236,9 +252,8 @@ export function getTicketCounts(opts: { dayStart?: number } & Partial<TicketRang
   return getJSON<TicketSummary>(path, { noStore: true });
 }
 
-/** Everyone who opened a ticket (the "Opened by" filter). */
-export async function listTicketOpeners(): Promise<TicketPerson[]> {
-  return (await getJSON<{ users: TicketPerson[] }>("/api/ticketing/tickets/openers", { noStore: true })).users;
+export function getTicketFilterOptions() {
+  return getJSON<TicketFilterOptions>("/api/ticketing/tickets/filter-options", { noStore: true });
 }
 
 export function getTicket(id: number) {
@@ -255,7 +270,7 @@ export function openTicket(input: { chatId: string; messageId: string }) {
   return postJSON<TicketDetail>("/api/ticketing/tickets", input);
 }
 
-/** Done / reopen: owner or admin only (403 `not_your_ticket`); open ↔ waiting: any writer. */
+/** Close (→ done): any writer, and the ticket records who closed it. Reopen (done → open): owner or admin only (403 `not_your_ticket`). open ↔ waiting: any writer. */
 export function updateTicket(id: number, patch: TicketPatch) {
   return patchJSON<TicketDetail>(`/api/ticketing/tickets/${id}`, patch);
 }

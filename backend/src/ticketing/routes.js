@@ -5,11 +5,11 @@
 //   GET    /config                       { enabled, canAdmin, canWrite }
 //
 // Tickets — everyone signed in reads; admin + operator write:
-//   GET    /tickets?tab=mine|open|waiting|overdue|done&q=&priority=&category=&openedBy=&from=&to=
+//   GET    /tickets?tab=mine|open|waiting|overdue|done&q=&priority=&category=&openedBy=&tagId=&source=&from=&to=
 //          { tickets, limited } — from/to (epoch ms, from inclusive, to exclusive)
 //          apply to the done tab only (by closed time); open tabs show everything
 //   GET    /tickets/summary?dayStart=&from=&to=   stats row + tab counts (`mine` = sidebar badge)
-//   GET    /tickets/openers              { users } for the "Opened by" filter
+//   GET    /tickets/filter-options       { users, tags } for the "Opened by" and "Tag" filters
 //   GET    /tickets/:id                  { ticket, events, messages, notes }
 //   POST   /tickets                      New ticket form, or { chatId, messageId } (chat menu)
 //   PATCH  /tickets/:id                  { status?, closeReason?, priority?, category? }
@@ -50,8 +50,8 @@ import {
 import {
   addNote,
   createTicketByHand,
+  filterOptions,
   getSettings,
-  listOpeners,
   listTickets,
   pickerGroups,
   pickerMessages,
@@ -144,6 +144,8 @@ router.get(
         priority: q.priority === undefined ? null : String(q.priority),
         category: q.category ? String(q.category) : null,
         openedBy: q.openedBy ? parseId(q.openedBy, "user") : null,
+        tagId: q.tagId ? parseId(q.tagId, "tag") : null,
+        source: q.source === undefined ? null : String(q.source),
         ...parseRange(q),
       })
     );
@@ -161,9 +163,9 @@ router.get(
 );
 
 router.get(
-  "/tickets/openers",
+  "/tickets/filter-options",
   asyncRoute(async (req, res) => {
-    res.json({ users: await listOpeners(req.companySessionId) });
+    res.json(await filterOptions(req.companySessionId));
   })
 );
 

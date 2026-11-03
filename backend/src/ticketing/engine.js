@@ -7,10 +7,10 @@
 // handled once (ticket_engine_seen, in the same transaction as its effect):
 //
 //   reply to a client message, "open" phrase
-//     → that message already belongs to a ticket       nothing
-//     → the same client (sender) has a not-done ticket
-//       in this group                                  link the message to it
-//     → otherwise                                      open a ticket (source chat)
+//     → a ticket was already opened on that message   nothing (no duplicates)
+//     → otherwise                                     open a ticket (source chat);
+//       if the message was only linked to another ticket (a follow-up sent
+//       while that one was open), it moves to the new one ('message_moved')
 //   "close" phrase, as a reply   → the not-done ticket whose client message,
 //                                  opening reply or a linked/later message was
 //                                  quoted
@@ -20,7 +20,9 @@
 //   "ask" phrase or ending in "?" → nothing (asking for information)
 //
 // The same pass links new client messages to that client's not-done ticket in
-// the group, and every minute ./sla.js marks tickets past their deadline.
+// the group (so its Chat tab shows them), and every minute ./sla.js marks
+// tickets past their deadline. Several queries sent at once each still get
+// their own ticket as soon as someone replies "checking" to them.
 //
 // Why a poll and not a hook: the message pipeline (_persistIncomingMessage) is
 // off limits, and Postgres is the truth. Messages typed on the company phone
@@ -46,7 +48,7 @@ import {
   linkMessage,
   subjectFrom,
   taggedGroup,
-  ticketOfMessage,
+  ticketStartedBy,
   withTx,
 } from "./tickets.js";
 
@@ -67,29 +69,9 @@ async function onOpenReply(db, sessionId, m, at) {
   if (!m.quoted_message_id) return null;
   const client = (await db.query(MESSAGE_BY_ID, [sessionId, m.chat_id, m.quoted_message_id])).rows[0];
   if (!client || client.from_me) return null;
-  if (await ticketOfMessage(db, sessionId, m.chat_id, client.id)) return null;
+  if (await ticketStartedBy(db, sessionId, m.chat_id, client.id)) return null;
 
   const userId = m.replied_by_user_id;
-  if (client.sender) {
-    const same = await db.query(
-      `SELECT id FROM tickets
-        WHERE session_id = $1 AND chat_id = $2 AND source_sender = $3 AND status <> 'done'
-        ORDER BY opened_at DESC, id DESC LIMIT 1
-        FOR UPDATE`,
-      [sessionId, m.chat_id, client.sender]
-    );
-    const id = same.rows[0]?.id;
-    if (id) {
-      if (!(await linkMessage(db, { sessionId, chatId: m.chat_id, messageId: client.id, ticketId: id, role: "client", at }))) {
-        return null;
-      }
-      await linkMessage(db, { sessionId, chatId: m.chat_id, messageId: m.id, ticketId: id, role: "reply", at });
-      await addEvent(db, { ticketId: id, sessionId, userId, type: "message_linked", messageId: client.id, at });
-      await touch(db, id, at);
-      logger.info({ ticketId: id, userId }, "ticket_message_linked");
-      return id;
-    }
-  }
 
   const group = await taggedGroup(db, sessionId, m.chat_id);
   const id = await insertTicket(db, {

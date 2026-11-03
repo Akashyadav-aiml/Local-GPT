@@ -268,19 +268,23 @@ export default function WhatsAppWidget() {
     setFilter("");
   }, [sessionId]);
 
-  // Deep link from a desktop-notification click: `/whatsapp?chat=<jid>`.
-  // Open that conversation, then strip the param so a refresh or back-nav
-  // doesn't re-trigger it. The chat row may not be in `chats` yet (still
-  // loading) — setting the id eagerly is fine; the panel resolves it once
-  // the list arrives.
+  // Deep link from a desktop-notification click: `/whatsapp?chat=<jid>`, or
+  // from a ticket: `/whatsapp?chat=<jid>&msg=<id>`, which also scrolls the
+  // thread to that message. Open that conversation, then strip the params so
+  // a refresh or back-nav doesn't re-trigger it. The chat row may not be in
+  // `chats` yet (still loading) — setting the id eagerly is fine; the panel
+  // resolves it once the list arrives.
   const router = useRouter();
   const searchParams = useSearchParams();
   const chatParam = searchParams.get("chat");
+  const msgParam = searchParams.get("msg");
+  const [focusMessage, setFocusMessage] = useState<{ chatId: string; messageId: string } | null>(null);
   useEffect(() => {
     if (!chatParam) return;
     setActiveChatId(chatParam);
+    setFocusMessage(msgParam ? { chatId: chatParam, messageId: msgParam } : null);
     router.replace("/whatsapp", { scroll: false });
-  }, [chatParam, router]);
+  }, [chatParam, msgParam, router]);
 
   // Mirror the locally-selected chat into the notification provider so the
   // sound suppresses correctly when the user is actively reading the same
@@ -725,6 +729,8 @@ export default function WhatsAppWidget() {
                       chat={activeChat}
                       embedded
                       jumpRef={searchJumpRef}
+                      focusMessageId={focusMessage?.chatId === activeChat.id ? focusMessage.messageId : null}
+                      onFocusHandled={() => setFocusMessage(null)}
                     />
                     {searchOpen ? (
                       <MessageSearchPanel

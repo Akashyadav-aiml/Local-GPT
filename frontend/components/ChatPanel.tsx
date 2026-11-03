@@ -173,6 +173,8 @@ export default function ChatPanel({
   chat,
   embedded = false,
   jumpRef,
+  focusMessageId = null,
+  onFocusHandled,
 }: {
   sessionId: string;
   chat: Chat;
@@ -184,6 +186,14 @@ export default function ChatPanel({
    * a value prop cannot express.
    */
   jumpRef?: React.MutableRefObject<((messageId: string) => void) | null>;
+  /**
+   * Deep-link target (`/whatsapp?chat=&msg=`, e.g. from a ticket): once the
+   * thread has loaded, page older rows out of Postgres until this message is
+   * in the buffer, then scroll to it and flash it. `onFocusHandled` fires
+   * after the attempt so the parent can drop the target.
+   */
+  focusMessageId?: string | null;
+  onFocusHandled?: () => void;
 }) {
   const {
     messages,
@@ -1336,6 +1346,47 @@ export default function ChatPanel({
       if (flashTimer.current) clearTimeout(flashTimer.current);
     };
   }, [jumpRef, jumpToMessage]);
+
+  // Deep link to one message. Waits for the first load (and the panel's own
+  // follow-up refetch) so the initial snap-to-bottom doesn't undo the jump,
+  // then pages older rows from Postgres only — never the WhatsApp history
+  // fetch — until the target is loaded or the DB has nothing older.
+  // `handledRef` marks a target done only once the jump ran, so a re-run of
+  // the effect (a dependency changing mid-paging) restarts the search instead
+  // of dropping it.
+  const handledRef = useRef<string | null>(null);
+  const onFocusHandledRef = useRef(onFocusHandled);
+  onFocusHandledRef.current = onFocusHandled;
+  const hasMessages = messages.length > 0;
+  useEffect(() => {
+    if (!focusMessageId) {
+      handledRef.current = null; // the parent dropped the target: a new link to it may jump again
+      return;
+    }
+    if (!hasMessages) return;
+    const key = `${chat.id}:${focusMessageId}`;
+    if (handledRef.current === key) return;
+    let live = true;
+    void (async () => {
+      await delay(900);
+      for (let page = 0; page < 15 && live; page++) {
+        if (messagesRef.current.some((m) => m.id === focusMessageId)) break;
+        if (dbExhaustedRef.current) break;
+        // 0 also means "a scroll-triggered page is already in flight": retry.
+        if ((await pageOlderFromDb(200)) === 0) await delay(300);
+        else await delay(60); // let the prepend render before checking again
+      }
+      if (!live) return;
+      handledRef.current = key;
+      requestAnimationFrame(() => {
+        jumpToMessage(focusMessageId);
+        onFocusHandledRef.current?.();
+      });
+    })();
+    return () => {
+      live = false;
+    };
+  }, [chat.id, focusMessageId, hasMessages, pageOlderFromDb, jumpToMessage]);
 
   /**
    * Insert an emoji at the CURRENT caret position rather than appending to the

@@ -2,6 +2,7 @@
 
 import clsx from "clsx";
 
+import { TagPill } from "@/components/ticketing/TagPill";
 import { PriorityPill, StatusPill } from "@/components/tickets/TicketBits";
 import { CHANNEL_LABEL, type Ticket } from "@/lib/ticketing";
 
@@ -9,12 +10,14 @@ function sourceText(t: Ticket): string {
   return t.source === "chat" ? "From chat" : t.channel ? `Manual · ${CHANNEL_LABEL[t.channel]}` : "Manual";
 }
 
+/** Client name and MT5 login under the subject. The client name is left out when it is just the tag's name, which has its own column. */
 function ClientLine({ t }: { t: Ticket }) {
-  if (!t.clientName && !t.mt5Login) return null;
+  const client = t.clientName && t.clientName !== t.tag?.name ? t.clientName : null;
+  if (!client && !t.mt5Login) return null;
   return (
     <div className="text-xs text-text-tertiary truncate">
-      {t.clientName}
-      {t.clientName && t.mt5Login && " · "}
+      {client}
+      {client && t.mt5Login && " · "}
       {t.mt5Login && <span className="tabular-nums">MT5 {t.mt5Login}</span>}
     </div>
   );
@@ -44,7 +47,7 @@ export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (i
             <tr>
               <th className={TH}>Ticket</th>
               <th className={TH}>Subject and client</th>
-              <th className={TH}>Group</th>
+              <th className={TH}>Tag</th>
               <th className={TH}>Priority</th>
               <th className={TH}>Status</th>
               <th className={TH}>Opened by</th>
@@ -77,8 +80,9 @@ export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (i
                   <ClientLine t={t} />
                 </td>
                 <td className={TD}>
-                  <div className="truncate text-text-secondary" title={t.groupName ?? undefined}>
-                    {t.groupName ?? "—"}
+                  {/* The admin's Group tag (Ticketing → Group tags); the WhatsApp group's own name is the tooltip. */}
+                  <div className="min-w-0" title={t.groupName ?? undefined}>
+                    {t.tag ? <TagPill tag={t.tag} /> : <span className="text-text-tertiary">—</span>}
                   </div>
                 </td>
                 <td className={TD}>
@@ -113,10 +117,9 @@ export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (i
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                 <StatusPill ticket={t} />
                 <PriorityPill priority={t.priority} />
+                {t.tag && <TagPill tag={t.tag} className="max-w-[160px]" />}
               </div>
-              <div className="mt-2 text-xs text-text-tertiary truncate">
-                {t.groupName ?? "No group"} · {t.openedBy?.name ?? "—"}
-              </div>
+              <div className="mt-2 text-xs text-text-tertiary truncate">{t.openedBy?.name ?? "—"}</div>
             </button>
           </li>
         ))}

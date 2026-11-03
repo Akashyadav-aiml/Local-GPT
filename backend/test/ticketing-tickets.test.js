@@ -257,20 +257,27 @@ describe("engine", () => {
     assert.deepEqual(await eventKinds(ids.tA), ["opened"]);
   });
 
-  test("the same client's new messages join their open ticket instead of opening another", async () => {
-    // A follow-up the client sends is linked on its own (by the system).
+  test("several queries from one client at once: follow-ups link to the open ticket until someone takes them on", async () => {
+    // Follow-ups the client sends while TKT-A is open are linked to it on their own (by the system).
     ids.a2 = await msg({ client: "A", text: "any update?", at: T0 + 14 * MIN });
+    ids.a3 = await msg({ client: "A", text: "also change my leverage", at: T0 + 14.5 * MIN });
     await tick(T0 + 15 * MIN);
-    assert.deepEqual(await lastEvent(ids.tA), { kind: "message_linked", user_id: null, message_id: ids.a2 });
+    assert.deepEqual(await eventKinds(ids.tA), ["opened", "message_linked", "message_linked"]);
+    assert.deepEqual(await lastEvent(ids.tA), { kind: "message_linked", user_id: null, message_id: ids.a3 });
 
-    // "checking" on another request from the same client links it to the open ticket.
-    ids.a3 = await msg({ client: "A", text: "also change my leverage", at: T0 + 16 * MIN });
+    // "checking" on the second query gives it its OWN ticket; the message moves off TKT-A.
     await msg({ text: "checking", at: T0 + 16.5 * MIN, by: "priya", quoted: ids.a3 });
     await tick(T0 + 17 * MIN);
-    assert.equal((await tickets()).length, 1);
-    assert.deepEqual(await lastEvent(ids.tA), { kind: "message_linked", user_id: users.priya.userId, message_id: ids.a3 });
-    assert.deepEqual(await eventKinds(ids.tA), ["opened", "message_linked", "message_linked"]);
-    assert.ok((await links(ids.tA)).some(([id, role]) => id === ids.a3 && role === "client"));
+    const tA3 = await ticketOf(ids.a3);
+    assert.deepEqual([tA3.status, tA3.by, tA3.src], ["open", users.priya.userId, "chat"]);
+    assert.equal((await tickets()).length, 2);
+    const moved = await lastEvent(ids.tA);
+    assert.deepEqual([moved.kind, moved.user_id, moved.message_id], ["message_moved", users.priya.userId, ids.a3]);
+    assert.ok(!(await links(ids.tA)).some(([id]) => id === ids.a3), "a3 left TKT-A");
+    assert.ok((await links(ids.tA)).some(([id]) => id === ids.a2), "a2 stays on TKT-A");
+    assert.deepEqual((await links(tA3.id)).map(([, role]) => role), ["client", "reply"]);
+    assert.deepEqual(await eventKinds(tA3.id), ["opened"]);
+    ids.tA3 = tA3.id;
   });
 
   test("asks, phone replies, failed sends, untagged groups and plain chat open nothing", async () => {
@@ -282,15 +289,16 @@ describe("engine", () => {
     await msg({ text: "checking", at: T0 + 22 * MIN, by: "priya" }); // not a reply
     const u1 = await msg({ chat: UNTAGGED, client: "B", text: "hi", at: T0 + 21 * MIN });
     await msg({ chat: UNTAGGED, text: "checking", at: T0 + 22 * MIN, by: "ravi", quoted: u1 });
+    const before = (await tickets()).length;
     await tick(T0 + 30 * MIN);
-    assert.equal((await tickets()).length, 1);
+    assert.equal((await tickets()).length, before);
   });
 
   test("an unacknowledged send waits, then counts", async () => {
     ids.c1 = await msg({ client: "C", text: "Bonus not credited", at: T0 + 31 * MIN });
     await msg({ text: "checking", at: T0 + 32 * MIN, by: "priya", quoted: ids.c1, status: 0 });
     await tick(T0 + 33 * MIN);
-    assert.equal((await tickets()).length, 1);
+    assert.equal(await ticketOf(ids.c1), undefined);
     await tick(T0 + 35 * MIN);
     const t = await ticketOf(ids.c1);
     assert.equal(t.by, users.priya.userId);
@@ -473,7 +481,8 @@ describe("ticket API", () => {
     const picks = (await call("priya", "GET", `/picker/messages?chatId=${encodeURIComponent(TAGGED)}`)).json.messages;
     assert.equal(picks[0].id, k1);
     assert.equal(picks[0].hasTicket, false);
-    assert.equal(picks.find((m) => m.id === ids.a2).hasTicket, true, "linked messages count as ticketed");
+    assert.equal(picks.find((m) => m.id === ids.a1).hasTicket, true, "the message that started TKT-A");
+    assert.equal(picks.find((m) => m.id === ids.a2).hasTicket, false, "only linked to TKT-A: can still get its own");
 
     const r = await call("priya", "POST", "/tickets", { channel: "tagged_group", chatId: TAGGED, messageId: k1, subject: "Call back" });
     assert.equal(r.status, 201);
@@ -483,10 +492,18 @@ describe("ticket API", () => {
     );
     assert.deepEqual(r.json.messages.map((m) => m.id), [k1]);
 
-    // The chat menu's { chatId, messageId } body, on a message that already has a ticket / is linked.
-    for (const m of [k1, ids.a2]) {
-      assert.equal((await call("ravi", "POST", "/tickets", { chatId: TAGGED, messageId: m })).json.code, "already_open");
+    // The chat menu's { chatId, messageId } body: refused on a message that started a ticket…
+    for (const m of [k1, ids.a1]) {
+      const dup = await call("ravi", "POST", "/tickets", { chatId: TAGGED, messageId: m });
+      assert.deepEqual([dup.status, dup.json.code], [409, "already_open"]);
     }
+    // …but a message only linked to another ticket gets its own, and moves off the old one.
+    const own = await call("ravi", "POST", "/tickets", { chatId: TAGGED, messageId: ids.a2 });
+    assert.equal(own.status, 201);
+    assert.deepEqual(own.json.messages.map((m) => m.id), [ids.a2]);
+    const old = (await call("ravi", "GET", `/tickets/${ids.tA}`)).json;
+    assert.deepEqual([old.events[0].type, old.events[0].toValue], ["message_moved", own.json.ticket.key]);
+    assert.ok(!old.messages.some((m) => m.id === ids.a2));
     const reply = (await pool.query(`SELECT id FROM messages WHERE from_me ORDER BY ts DESC LIMIT 1`)).rows[0].id;
     assert.equal((await call("ravi", "POST", "/tickets", { chatId: TAGGED, messageId: reply })).json.code, "not_a_client_message");
     const dm = await msg({ chat: UNTAGGED, client: "K", text: "x", at: T0 + 90 * MIN });
@@ -504,7 +521,7 @@ describe("ticket API", () => {
     assert.match(menu.json.ticket.key, /^TKT-\d+$/);
   });
 
-  test("status, priority, category and notes write one event each; close and reopen only for the owner or an admin", async () => {
+  test("status, priority, category and notes write one event each; any writer may close, reopen only for the owner or an admin", async () => {
     const id = ids.manual; // Priya's
     const before = new Set((await call("priya", "GET", `/tickets/${id}`)).json.events.map((e) => e.id));
 
@@ -522,17 +539,16 @@ describe("ticket API", () => {
     assert.equal((await call("priya", "PATCH", `/tickets/${id}`, { category: "Nope" })).json.field, "category");
     assert.equal((await call("priya", "PATCH", `/tickets/${id}`, {})).status, 400);
 
-    // Close: not Ravi (403), Priya can.
-    r = await call("ravi", "PATCH", `/tickets/${id}`, { status: "done" });
-    assert.deepEqual([r.status, r.json.code], [403, "not_your_ticket"]);
-    assert.match(r.json.error, /Priya Shah/);
-    r = await call("priya", "PATCH", `/tickets/${id}`, { status: "done", closeReason: "not_a_ticket" });
+    // Close: any writer may close — even Ravi, who did not open it; the ticket records who closed it.
+    r = await call("ravi", "PATCH", `/tickets/${id}`, { status: "done", closeReason: "not_a_ticket" });
     assert.deepEqual(
       [r.json.ticket.status, r.json.ticket.closeReason, r.json.ticket.closedBy.name],
-      ["done", "not_a_ticket", "Priya Shah"]
+      ["done", "not_a_ticket", "Ravi Kumar"]
     );
-    // Reopen: not Ravi, an admin can.
-    assert.equal((await call("ravi", "PATCH", `/tickets/${id}`, { status: "open" })).json.code, "not_your_ticket");
+    // Reopen stays owner-or-admin: not Ravi (403, he did not open it), an admin can.
+    const reopenByRavi = await call("ravi", "PATCH", `/tickets/${id}`, { status: "open" });
+    assert.deepEqual([reopenByRavi.status, reopenByRavi.json.code], [403, "not_your_ticket"]);
+    assert.match(reopenByRavi.json.error, /Priya Shah/);
     r = await call("boss", "PATCH", `/tickets/${id}`, { status: "open" });
     assert.deepEqual([r.json.ticket.status, r.json.ticket.closedBy, r.json.ticket.reopenCount], ["open", null, 1]);
     // Same status again changes nothing.
@@ -622,8 +638,22 @@ describe("ticket API", () => {
     assert.deepEqual(await get("category=Deposit"), [ids.manual]);
     const priyas = await get(`openedBy=${users.priya.userId}`);
     assert.ok(priyas.includes(ids.manual) && !priyas.includes(ids.tA));
-    const openers = (await call("ravi", "GET", "/tickets/openers")).json.users.map((u) => u.name);
-    assert.deepEqual(openers, ["Priya Shah", "Ravi Kumar"]);
+    // Tag (client) and source filters, combinable with the others.
+    const all = (await call("ravi", "GET", "/tickets?tab=open")).json.tickets;
+    const tagId = all.find((t) => t.tag)?.tag.id;
+    assert.deepEqual(await get(`tagId=${tagId}`), all.filter((t) => t.tag?.id === tagId).map((t) => t.id));
+    assert.ok(!(await get(`tagId=${tagId}`)).includes(ids.manual), "the phone ticket has no tag");
+    assert.deepEqual(await get("source=manual"), all.filter((t) => t.source === "manual").map((t) => t.id));
+    assert.deepEqual(await get("source=chat"), all.filter((t) => t.source === "chat").map((t) => t.id));
+    assert.deepEqual(await get(`source=manual&tagId=${tagId}&openedBy=${users.priya.userId}`),
+      all.filter((t) => t.source === "manual" && t.tag?.id === tagId && t.openedBy?.id === users.priya.userId).map((t) => t.id));
+    assert.equal((await call("ravi", "GET", "/tickets?tab=open&source=fax")).status, 400);
+    assert.equal((await call("ravi", "GET", "/tickets?tab=open&tagId=abc")).status, 400);
+
+    // Viewers get the filter choices too (the tag routes themselves are admin-only).
+    const opts = (await call("vik", "GET", "/tickets/filter-options")).json;
+    assert.deepEqual(opts.users.map((u) => u.name), ["Priya Shah", "Ravi Kumar"]);
+    assert.deepEqual(opts.tags.map((t) => [t.name, t.color]), [["CentFX", "blue"]]);
   });
 
   test("SLA minutes are admin settings; bad values are refused", async () => {

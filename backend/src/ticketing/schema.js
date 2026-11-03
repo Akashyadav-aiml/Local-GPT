@@ -43,6 +43,7 @@ export const EVENT_TYPES = [
   "sla_breached",
   "done_ignored",
   "message_linked",
+  "message_moved",
 ];
 export const DEFAULT_SLA_MINUTES = { urgent: 30, high: 60, normal: 240, low: 1440 };
 const DEFAULT_CATEGORIES = ["Account opening", "Deposit", "Withdrawal", "Trading platform", "Other"];

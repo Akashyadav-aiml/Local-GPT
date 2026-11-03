@@ -2,12 +2,22 @@
 
 import { Search, X } from "lucide-react";
 
-import { PRIORITIES, PRIORITY_LABEL, type TicketPerson, type TicketPriority } from "@/lib/ticketing";
+import {
+  PRIORITIES,
+  PRIORITY_LABEL,
+  type TicketFilterOptions,
+  type TicketPriority,
+  type TicketSource,
+} from "@/lib/ticketing";
 
 const SELECT =
   "min-w-0 text-sm rounded-md bg-bg-surface border border-border-subtle text-text-primary px-2.5 py-2 outline-none focus:border-text-accent";
 
-/** Search + priority / opened-by filters. The search box is controlled; the page debounces it. */
+/**
+ * Search + priority / tag (client) / source / opened-by filters. The search box
+ * is controlled; the page debounces it. `onClear` (shown while any filter is
+ * set) resets them all.
+ */
 export function TicketFilters({
   search,
   onSearch,
@@ -15,7 +25,12 @@ export function TicketFilters({
   onPriority,
   openedBy,
   onOpenedBy,
-  openers,
+  tagId,
+  onTagId,
+  source,
+  onSource,
+  options,
+  onClear,
 }: {
   search: string;
   onSearch: (v: string) => void;
@@ -23,11 +38,16 @@ export function TicketFilters({
   onPriority: (v: TicketPriority | "") => void;
   openedBy: number | null;
   onOpenedBy: (v: number | null) => void;
-  openers: TicketPerson[];
+  tagId: number | null;
+  onTagId: (v: number | null) => void;
+  source: TicketSource | "";
+  onSource: (v: TicketSource | "") => void;
+  options: TicketFilterOptions;
+  onClear?: () => void;
 }) {
   return (
-    <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2">
-      <div className="relative flex-1 min-w-0 sm:min-w-[220px]">
+    <div className="flex flex-col lg:flex-row lg:flex-wrap gap-2">
+      <div className="relative flex-1 min-w-0 lg:min-w-[220px]">
         <Search size={15} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-text-tertiary pointer-events-none" aria-hidden />
         <input
           type="search"
@@ -48,7 +68,20 @@ export function TicketFilters({
           </button>
         )}
       </div>
-      <div className="grid grid-cols-2 sm:flex gap-2">
+      <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2">
+        <select
+          value={tagId ?? ""}
+          onChange={(e) => onTagId(e.target.value ? Number(e.target.value) : null)}
+          aria-label="Tag"
+          className={SELECT}
+        >
+          <option value="">All tags</option>
+          {options.tags.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.name}
+            </option>
+          ))}
+        </select>
         <select
           value={priority}
           onChange={(e) => onPriority(e.target.value as TicketPriority | "")}
@@ -63,18 +96,37 @@ export function TicketFilters({
           ))}
         </select>
         <select
+          value={source}
+          onChange={(e) => onSource(e.target.value as TicketSource | "")}
+          aria-label="Source"
+          className={SELECT}
+        >
+          <option value="">Chat and manual</option>
+          <option value="chat">From chat</option>
+          <option value="manual">Manual</option>
+        </select>
+        <select
           value={openedBy ?? ""}
           onChange={(e) => onOpenedBy(e.target.value ? Number(e.target.value) : null)}
           aria-label="Opened by"
           className={SELECT}
         >
           <option value="">Opened by anyone</option>
-          {openers.map((u) => (
+          {options.users.map((u) => (
             <option key={u.id} value={u.id}>
               {u.name}
             </option>
           ))}
         </select>
+        {onClear && (
+          <button
+            type="button"
+            onClick={onClear}
+            className="inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-md text-sm text-text-tertiary hover:text-text-primary hover:bg-bg-elevated transition-colors"
+          >
+            <X size={14} aria-hidden /> Clear filters
+          </button>
+        )}
       </div>
     </div>
   );

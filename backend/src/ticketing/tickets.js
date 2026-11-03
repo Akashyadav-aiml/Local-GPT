@@ -3,8 +3,9 @@
 // A ticket is a piece of client work one employee took on. It opens from a
 // "checking" reply in a tagged group (./engine.js, source 'chat') or from the
 // New ticket form / the chat menu (source 'manual'). The employee who opened
-// it owns it for good (opened_by never changes); only they or an admin may
-// close or reopen it. Statuses: open → waiting_client / waiting_finance →
+// it owns it for good (opened_by never changes); any writer may close it when
+// done (the ticket records who closed it), but only they or an admin may
+// reopen it. Statuses: open → waiting_client / waiting_finance →
 // done; a done ticket can be reopened (reopen_count + 1).
 //
 // Every change writes exactly one ticket_events row per changed field, in the
@@ -14,7 +15,7 @@
 
 import { pool } from "../../db.js";
 import { KEYWORD_KINDS, cleanPhrases } from "./rules.js";
-import { CHANNELS, CLOSE_REASONS, PRIORITIES, STATUSES } from "./schema.js";
+import { CHANNELS, CLOSE_REASONS, PRIORITIES, SOURCES, STATUSES } from "./schema.js";
 
 const SOURCE_TEXT_MAX = 2000;
 const SUBJECT_MAX = 200;
@@ -91,13 +92,35 @@ export async function linkMessage(db, { sessionId, chatId, messageId, ticketId, 
   return rowCount > 0;
 }
 
-/** The ticket a chat message already belongs to (as its trigger or linked), or null. */
-export async function ticketOfMessage(db, sessionId, chatId, messageId) {
+/**
+ * Puts a client message on a NEW ticket. A message that was only linked to
+ * another ticket (a follow-up the same client sent while that one was open)
+ * moves here; the old ticket gets a `message_moved` event. Returns the ticket
+ * it moved from, or null.
+ */
+export async function claimMessage(db, { sessionId, chatId, messageId, ticketId, userId = null, at }) {
+  const prev = await db.query(
+    `DELETE FROM ticket_messages
+      WHERE session_id = $1 AND chat_id = $2 AND message_id = $3 AND ticket_id <> $4
+      RETURNING ticket_id`,
+    [sessionId, chatId, messageId, ticketId]
+  );
+  const from = prev.rows[0]?.ticket_id ?? null;
+  if (from) {
+    await addEvent(db, { ticketId: from, sessionId, userId, type: "message_moved", toValue: `TKT-${ticketId}`, messageId, at });
+    await db.query(`UPDATE tickets SET updated_at = GREATEST(updated_at, $2) WHERE id = $1`, [from, at]);
+  }
+  await linkMessage(db, { sessionId, chatId, messageId, ticketId, role: "client", at });
+  return from;
+}
+
+/**
+ * The ticket a client message STARTED, or null. Only this blocks a second
+ * ticket on the message; being merely linked to a ticket does not.
+ */
+export async function ticketStartedBy(db, sessionId, chatId, messageId) {
   const { rows } = await db.query(
-    `SELECT id FROM tickets WHERE session_id = $1 AND chat_id = $2 AND source_message_id = $3
-     UNION ALL
-     SELECT ticket_id FROM ticket_messages WHERE session_id = $1 AND chat_id = $2 AND message_id = $3
-     LIMIT 1`,
+    `SELECT id FROM tickets WHERE session_id = $1 AND chat_id = $2 AND source_message_id = $3`,
     [sessionId, chatId, messageId]
   );
   return rows[0]?.id ?? null;
@@ -242,6 +265,9 @@ export async function listTickets(sessionId, userId, input = {}) {
   if (priority) where.push(`t.priority = ${p(priority)}`);
   if (input.category) where.push(`t.category = ${p(String(input.category))}`);
   if (input.openedBy != null) where.push(`t.opened_by_user_id = ${p(input.openedBy)}`);
+  if (input.tagId != null) where.push(`t.tag_id = ${p(input.tagId)}`);
+  const source = oneOf(input.source, SOURCES, "source", "source");
+  if (source) where.push(`t.source = ${p(source)}`);
 
   const order =
     tab === "done"
@@ -283,18 +309,24 @@ export async function ticketSummary(sessionId, userId, { now = Date.now(), daySt
   };
 }
 
-/** Everyone who opened a ticket, for the "Opened by" filter. */
-export async function listOpeners(sessionId) {
-  const { rows } = await pool.query(
-    `SELECT DISTINCT t.opened_by_user_id AS id, ${NAME("u", "e")} AS name
-       FROM tickets t
-       JOIN auth_users u ON u.id = t.opened_by_user_id
-       LEFT JOIN hr_employees e ON e.user_id = t.opened_by_user_id
-      WHERE t.session_id = $1
-      ORDER BY name`,
-    [sessionId]
-  );
-  return rows.map((r) => ({ id: r.id, name: r.name }));
+/** Choices for the list filters: everyone who opened a ticket, and the session's Group tags. */
+export async function filterOptions(sessionId) {
+  const [users, tags] = await Promise.all([
+    pool.query(
+      `SELECT DISTINCT t.opened_by_user_id AS id, ${NAME("u", "e")} AS name
+         FROM tickets t
+         JOIN auth_users u ON u.id = t.opened_by_user_id
+         LEFT JOIN hr_employees e ON e.user_id = t.opened_by_user_id
+        WHERE t.session_id = $1
+        ORDER BY name`,
+      [sessionId]
+    ),
+    pool.query(`SELECT id, name, color FROM ticket_tags WHERE session_id = $1 ORDER BY lower(name)`, [sessionId]),
+  ]);
+  return {
+    users: users.rows.map((r) => ({ id: r.id, name: r.name })),
+    tags: tags.rows.map((r) => ({ id: r.id, name: r.name, color: r.color })),
+  };
 }
 
 export async function getTicket(sessionId, id, db = pool) {
@@ -317,7 +349,7 @@ export async function ticketDetail(sessionId, id) {
       [id]
     ),
     pool.query(
-      `SELECT tm.message_id, tm.chat_id, tm.role, tm.linked_at, m.ts, m.from_me,
+      `SELECT tm.message_id, tm.chat_id, tm.role, tm.linked_at, m.ts, m.from_me, m.type,
               COALESCE(NULLIF(m.text, ''), m.preview, '') AS text,
               ${SENDER_NAME} AS sender_display, ${NAME("ru", "re")} AS replied_by_name
          FROM ticket_messages tm
@@ -363,6 +395,8 @@ export async function ticketDetail(sessionId, id) {
         fromMe,
         senderName: fromMe ? r.replied_by_name : r.sender_display || (purged ? ticket.sourceSenderName : null),
         role: r.role,
+        // "text", "image", "video", "sticker", … (null once the message is purged).
+        type: purged ? null : r.type,
       };
     }),
     notes: notes.rows.map((r) => ({
@@ -432,7 +466,7 @@ export async function insertTicket(
   if (!id) return null;
   await addEvent(db, { ticketId: id, sessionId, userId, type: "opened", toValue: "open", note: source, at });
   if (msg && chatId) {
-    await linkMessage(db, { sessionId, chatId, messageId: msg.id, ticketId: id, role: "client", at });
+    await claimMessage(db, { sessionId, chatId, messageId: msg.id, ticketId: id, userId, at });
   }
   return id;
 }
@@ -502,8 +536,10 @@ export async function createTicketByHand(sessionId, userId, input = {}) {
       msg = (await db.query(MESSAGE_BY_ID, [sessionId, chatId, messageId])).rows[0];
       if (!msg) throw clientError(400, "That message is not in the chat history.", { code: "unknown_message", field: "messageId" });
       if (msg.from_me) throw clientError(400, "Pick a message the client sent.", { code: "not_a_client_message", field: "messageId" });
-      const existing = await ticketOfMessage(db, sessionId, chatId, messageId);
-      if (existing) throw clientError(409, `This client message already belongs to TKT-${existing}.`, { code: "already_open" });
+      const existing = await ticketStartedBy(db, sessionId, chatId, messageId);
+      if (existing) {
+        throw clientError(409, `TKT-${existing} was opened on this client message.`, { code: "already_open", ticketId: existing });
+      }
     }
     if (!subject) subject = subjectFrom(msg?.text || msg?.preview);
     if (!clientName) clientName = group?.tagName ?? null;
@@ -551,16 +587,17 @@ export async function closeTicket(db, t, { userId, reason = "done", messageId = 
   });
 }
 
-/** Only the employee who opened a ticket, or an admin, may close or reopen it. */
+/** Only the employee who opened a ticket, or an admin, may reopen it. */
 async function assertOwnerOrAdmin(db, t, user) {
   if (user.role === "admin" || t.opened_by_user_id === user.id) return;
   const owner = (await userName(db, t.opened_by_user_id)) ?? "the employee who opened it";
-  throw clientError(403, `Only ${owner} or an admin can close or reopen this ticket.`, { code: "not_your_ticket" });
+  throw clientError(403, `Only ${owner} or an admin can reopen this ticket.`, { code: "not_your_ticket" });
 }
 
 /**
  * Changes any of status / priority / category; each changed field writes one
- * event. Moving to or from done needs the owner or an admin. A priority change
+ * event. Closing (→ done) is allowed for any writer and records who closed it;
+ * reopening (done → open) needs the owner or an admin. A priority change
  * moves the SLA deadline unless the ticket is done. null when not found.
  */
 export async function updateTicket(sessionId, id, user, patch = {}) {
@@ -597,9 +634,11 @@ export async function updateTicket(sessionId, id, user, patch = {}) {
     }
     if (status && status !== t.status) {
       if (status === "done") {
-        await assertOwnerOrAdmin(db, t, user);
+        // Any writer may close a ticket when it's done; closeTicket records
+        // closed_by_user_id so the UI and the event log show who closed it.
         await closeTicket(db, t, { userId: user.id, reason, at });
       } else if (t.status === "done") {
+        // Reopening undoes someone's completion — still the opener or an admin only.
         await assertOwnerOrAdmin(db, t, user);
         await db.query(
           `UPDATE tickets SET status = $2, closed_by_user_id = NULL, close_reason = NULL, closed_message_id = NULL,
@@ -664,10 +703,8 @@ export async function pickerGroups(sessionId) {
 export async function pickerMessages(sessionId, chatId) {
   const { rows } = await pool.query(
     `SELECT m.id, COALESCE(NULLIF(m.text, ''), m.preview) AS text, m.ts, ${SENDER_NAME} AS sender_display,
-            (EXISTS (SELECT 1 FROM tickets t WHERE t.session_id = m.session_id AND t.chat_id = m.chat_id
-                      AND t.source_message_id = m.id)
-             OR EXISTS (SELECT 1 FROM ticket_messages tm WHERE tm.session_id = m.session_id
-                         AND tm.chat_id = m.chat_id AND tm.message_id = m.id)) AS has_ticket
+            EXISTS (SELECT 1 FROM tickets t WHERE t.session_id = m.session_id AND t.chat_id = m.chat_id
+                     AND t.source_message_id = m.id) AS has_ticket
        FROM messages m ${SENDER_JOINS}
       WHERE m.session_id = $1 AND m.chat_id = $2 AND m.from_me = FALSE
         AND EXISTS (SELECT 1 FROM ticket_tag_groups g WHERE g.session_id = m.session_id AND g.chat_id = m.chat_id)

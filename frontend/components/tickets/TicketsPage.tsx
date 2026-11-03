@@ -6,7 +6,14 @@ import { Plus } from "lucide-react";
 
 import { NewTicketDialog } from "@/components/tickets/NewTicketDialog";
 import { dayStartOf } from "@/components/tickets/TicketBits";
-import { TicketDateRange, rangeFor, rangePhrase, type RangePreset } from "@/components/tickets/TicketDateRange";
+import {
+  TicketDateRange,
+  dayKey,
+  rangeFor,
+  rangePhrase,
+  type CustomDays,
+  type RangePreset,
+} from "@/components/tickets/TicketDateRange";
 import { TicketDrawer } from "@/components/tickets/TicketDrawer";
 import { TicketFilters } from "@/components/tickets/TicketFilters";
 import { TicketStats } from "@/components/tickets/TicketStats";
@@ -17,11 +24,12 @@ import {
   TICKETS_CHANGED_EVENT,
   getTicketCounts,
   getTicketingConfig,
-  listTicketOpeners,
+  getTicketFilterOptions,
   listTickets,
   type Ticket,
-  type TicketPerson,
+  type TicketFilterOptions,
   type TicketPriority,
+  type TicketSource,
   type TicketSummary,
   type TicketTab,
 } from "@/lib/ticketing";
@@ -63,12 +71,21 @@ export default function TicketsPage() {
   const [q, setQ] = useState("");
   const [priority, setPriority] = useState<TicketPriority | "">("");
   const [openedBy, setOpenedBy] = useState<number | null>(null);
+  const [tagId, setTagId] = useState<number | null>(null);
+  const [source, setSource] = useState<TicketSource | "">("");
   const [preset, setPreset] = useState<RangePreset>("today");
-  const [openers, setOpeners] = useState<TicketPerson[]>([]);
+  // Custom range starts as the last 7 days, so picking "Custom" shows something sensible.
+  const [custom, setCustom] = useState<CustomDays>(() => {
+    const to = new Date();
+    const from = new Date(to);
+    from.setDate(from.getDate() - 6);
+    return { from: dayKey(from), to: dayKey(to) };
+  });
+  const [options, setOptions] = useState<TicketFilterOptions>({ users: [], tags: [] });
 
   // Rolls over at local midnight (the minute tick updates `now`).
   const dayStart = dayStartOf(now);
-  const range = useMemo(() => rangeFor(preset, dayStart), [preset, dayStart]);
+  const range = useMemo(() => rangeFor(preset, dayStart, custom), [preset, dayStart, custom]);
 
   // Search waits for a pause in typing.
   useEffect(() => {
@@ -81,7 +98,7 @@ export default function TicketsPage() {
     const mySeq = ++seq.current;
     try {
       const [list, s] = await Promise.all([
-        listTickets(tab, { q, priority: priority || null, openedBy, ...range }),
+        listTickets(tab, { q, priority: priority || null, openedBy, tagId, source: source || null, ...range }),
         getTicketCounts({ dayStart, ...range }),
       ]);
       if (mySeq !== seq.current) return;
@@ -93,11 +110,11 @@ export default function TicketsPage() {
       if (mySeq !== seq.current) return;
       setError(apiFailure(e, "Couldn't load the tickets.").message);
     }
-  }, [tab, q, priority, openedBy, range, dayStart]);
+  }, [tab, q, priority, openedBy, tagId, source, range, dayStart]);
 
   const loadOptions = useCallback(() => {
-    listTicketOpeners()
-      .then(setOpeners)
+    getTicketFilterOptions()
+      .then(setOptions)
       .catch(() => {});
   }, []);
 
@@ -159,9 +176,17 @@ export default function TicketsPage() {
     );
   }
 
-  const filtered = Boolean(q || priority || openedBy != null);
+  const filtered = Boolean(q || priority || openedBy != null || tagId != null || source);
+  function clearFilters() {
+    setSearch("");
+    setQ("");
+    setPriority("");
+    setOpenedBy(null);
+    setTagId(null);
+    setSource("");
+  }
   const emptyText =
-    (tab === "done" ? `${EMPTY.done} ${rangePhrase(preset)}.` : EMPTY[tab]) + (filtered ? " Try clearing the filters." : "");
+    (tab === "done" ? `${EMPTY.done} ${rangePhrase(preset, custom)}.` : EMPTY[tab]) + (filtered ? " Try clearing the filters." : "");
 
   return (
     <div className="h-full overflow-y-auto bg-bg-base">
@@ -220,7 +245,9 @@ export default function TicketsPage() {
               })}
             </div>
           </div>
-          {tab === "done" && <TicketDateRange value={preset} onChange={setPreset} />}
+          {tab === "done" && (
+            <TicketDateRange value={preset} onChange={setPreset} custom={custom} onCustom={setCustom} now={now} />
+          )}
         </div>
 
         <TicketFilters
@@ -230,7 +257,12 @@ export default function TicketsPage() {
           onPriority={setPriority}
           openedBy={openedBy}
           onOpenedBy={setOpenedBy}
-          openers={openers}
+          tagId={tagId}
+          onTagId={setTagId}
+          source={source}
+          onSource={setSource}
+          options={options}
+          onClear={filtered ? clearFilters : undefined}
         />
 
         {error && (

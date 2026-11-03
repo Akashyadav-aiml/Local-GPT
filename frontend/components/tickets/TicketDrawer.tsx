@@ -1,10 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import clsx from "clsx";
 import {
   AlarmClock,
   ArrowRight,
+  ArrowUpRight,
   Ban,
   CheckCircle2,
   CircleDot,
@@ -22,7 +24,15 @@ import { toast } from "sonner";
 import { useAuth } from "@/components/AuthGate";
 import { useConfirm, type ConfirmOptions } from "@/components/ConfirmDialog";
 import { TagPill } from "@/components/ticketing/TagPill";
-import { PriorityPill, StatusPill, fmtDuration, fullTime } from "@/components/tickets/TicketBits";
+import {
+  PRIORITY_TONE,
+  PriorityPill,
+  StatusPill,
+  TONE,
+  fmtDuration,
+  fullTime,
+} from "@/components/tickets/TicketBits";
+import { lazyMediaUrl } from "@/lib/api";
 import { apiFailure } from "@/lib/employees";
 import {
   CHANNEL_LABEL,
@@ -33,12 +43,14 @@ import {
   STATUS_LABEL,
   addTicketNote,
   announceTicketsChanged,
+  chatMessageHref,
   getTicket,
   updateTicket,
   type TicketCloseReason,
   type TicketDetail,
   type TicketEvent,
   type TicketEventType,
+  type TicketMessage,
   type TicketPatch,
   type TicketPriority,
   type TicketStatus,
@@ -48,10 +60,17 @@ const NOTE_MAX = 2000;
 const LABEL = "text-xs font-semibold uppercase tracking-wide text-text-tertiary";
 const SELECT =
   "w-full text-sm rounded-md bg-bg-base border border-border-subtle text-text-primary px-2.5 py-2 outline-none focus:border-text-accent disabled:opacity-60";
+const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-accent/60";
 const BTN =
-  "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm border border-border-subtle text-text-secondary hover:bg-bg-elevated hover:text-text-primary disabled:opacity-50 transition-colors";
+  "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm border border-border-subtle text-text-secondary hover:bg-bg-elevated hover:text-text-primary disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-colors " +
+  FOCUS;
 const BTN_PRIMARY =
-  "inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm disabled:opacity-50";
+  "inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-opacity " +
+  FOCUS;
+// Quiet de-escalation action ("Not a ticket") — present but not competing with the primary CTA.
+const BTN_SUBTLE =
+  "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm text-text-tertiary hover:bg-bg-elevated hover:text-text-secondary disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-colors " +
+  FOCUS;
 
 const EVENT_ICON: Record<TicketEventType, typeof CircleDot> = {
   opened: TicketIcon,
@@ -64,6 +83,7 @@ const EVENT_ICON: Record<TicketEventType, typeof CircleDot> = {
   sla_breached: AlarmClock,
   done_ignored: Ban,
   message_linked: Link2,
+  message_moved: ArrowUpRight,
 };
 
 /** A from/to value as a label: status / priority codes, close reasons, or category names. */
@@ -192,7 +212,9 @@ export function TicketDrawer({
   const isDone = t?.status === "done";
   const waiting = t?.status === "waiting_client" || t?.status === "waiting_finance";
   const isOwnerOrAdmin = Boolean(user && t && (user.role === "admin" || t.openedBy?.id === user.id));
-  const canClose = canWrite && isOwnerOrAdmin;
+  // Any writer may close a ticket when it's done; only the opener or an admin may reopen it.
+  const canClose = canWrite;
+  const canReopen = canWrite && isOwnerOrAdmin;
 
   const tabs: { key: Tab; label: string; count?: number }[] = [
     { key: "activity", label: "Activity" },
@@ -231,14 +253,33 @@ export function TicketDrawer({
             {t?.subject ?? (error ? "" : "Loading…")}
           </h2>
           {t && (
-            <div className="mt-1 flex items-center gap-x-2 gap-y-1 flex-wrap text-sm text-text-secondary min-w-0">
-              {t.clientName && <span className="font-medium text-text-primary">{t.clientName}</span>}
-              {t.mt5Login && <span className="tabular-nums">MT5 {t.mt5Login}</span>}
-              {t.groupName && <span className="truncate max-w-full">{t.groupName}</span>}
-              {t.tag && t.tag.name !== t.clientName && <TagPill tag={t.tag} className="max-w-[160px]" />}
-              <span className="text-xs text-text-tertiary">
-                {t.source === "chat" ? "From chat" : t.channel ? `Manual · ${CHANNEL_LABEL[t.channel]}` : "Manual"}
-              </span>
+            <div className="mt-1.5 flex flex-col gap-1 min-w-0">
+              {(t.clientName || (t.tag && t.tag.name !== t.clientName)) && (
+                <div className="flex items-center gap-2 flex-wrap min-w-0">
+                  {t.clientName && (
+                    <span className="text-sm font-medium text-text-primary truncate max-w-full">{t.clientName}</span>
+                  )}
+                  {t.tag && t.tag.name !== t.clientName && <TagPill tag={t.tag} className="max-w-[160px]" />}
+                </div>
+              )}
+              <div className="flex items-center gap-x-1.5 gap-y-0.5 flex-wrap text-xs text-text-tertiary min-w-0">
+                {[
+                  t.mt5Login ? `MT5 ${t.mt5Login}` : null,
+                  t.groupName || null,
+                  t.source === "chat" ? "From chat" : t.channel ? `Manual · ${CHANNEL_LABEL[t.channel]}` : "Manual",
+                ]
+                  .filter((x): x is string => Boolean(x))
+                  .map((item, i) => (
+                    <span key={i} className="flex items-center gap-x-1.5 min-w-0">
+                      {i > 0 && (
+                        <span aria-hidden="true" className="opacity-50">
+                          ·
+                        </span>
+                      )}
+                      <span className="truncate max-w-[240px]">{item}</span>
+                    </span>
+                  ))}
+              </div>
             </div>
           )}
         </div>
@@ -255,7 +296,7 @@ export function TicketDrawer({
           ) : (
             <>
               {/* Editable fields */}
-              <section className="px-4 sm:px-5 py-4 border-b border-border-subtle grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <section className="px-4 sm:px-5 py-4 border-b border-border-subtle grid grid-cols-1 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-3">
                 <div>
                   <label htmlFor="ticket-status" className={clsx(LABEL, "block mb-1.5")}>
                     Status
@@ -279,25 +320,14 @@ export function TicketDrawer({
                   </select>
                 </div>
                 <div>
-                  <label htmlFor="ticket-priority" className={clsx(LABEL, "block mb-1.5")}>
+                  <div id="ticket-priority-label" className={clsx(LABEL, "mb-1.5")}>
                     Priority
-                  </label>
-                  <select
-                    id="ticket-priority"
+                  </div>
+                  <PriorityPicker
                     value={t.priority}
                     disabled={!canWrite || busy}
-                    onChange={(e) => {
-                      const p = e.target.value as TicketPriority;
-                      void patch({ priority: p }, `Priority: ${PRIORITY_LABEL[p]}`);
-                    }}
-                    className={SELECT}
-                  >
-                    {PRIORITIES.map((p) => (
-                      <option key={p} value={p}>
-                        {PRIORITY_LABEL[p]}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(p) => void patch({ priority: p }, `Priority: ${PRIORITY_LABEL[p]}`)}
+                  />
                 </div>
               </section>
 
@@ -306,7 +336,7 @@ export function TicketDrawer({
                 <section className="px-4 sm:px-5 py-3 border-b border-border-subtle">
                   <div className="flex flex-wrap gap-2">
                     {isDone ? (
-                      canClose && (
+                      canReopen && (
                         <button
                           type="button"
                           disabled={busy}
@@ -354,17 +384,21 @@ export function TicketDrawer({
                           </button>
                         )}
                         {canClose && (
-                          <button type="button" disabled={busy} onClick={() => void closeAs("not_a_ticket")} className={BTN}>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void closeAs("not_a_ticket")}
+                            className={clsx(BTN_SUBTLE, "sm:ml-auto")}
+                          >
                             <Ban size={15} /> Not a ticket
                           </button>
                         )}
                       </>
                     )}
                   </div>
-                  {!canClose && (
+                  {isDone && !canReopen && (
                     <p className="mt-2 text-xs text-text-tertiary">
-                      Only {t.openedBy?.name ?? "the employee who opened it"} or an admin can {isDone ? "reopen" : "close"} this
-                      ticket.
+                      Only {t.openedBy?.name ?? "the employee who opened it"} or an admin can reopen this ticket.
                     </p>
                   )}
                 </section>
@@ -394,15 +428,21 @@ export function TicketDrawer({
                 {(t.sourceText || t.sourceSenderName) && (
                   <div className="mt-4">
                     <div className={clsx(LABEL, "mb-1.5")}>Client&apos;s message</div>
-                    <div className="rounded-lg bg-bg-base border border-border-subtle px-3 py-2.5">
+                    <ChatMessageLink
+                      chatId={t.chatId}
+                      messageId={t.sourceMessageId}
+                      className="block rounded-lg bg-bg-base border border-border-subtle px-3 py-2.5"
+                    >
                       <div className="flex items-center gap-2 text-xs text-text-tertiary mb-1">
                         <span className="font-medium text-text-secondary">{t.sourceSenderName ?? "Client"}</span>
                         <span>{fullTime(t.clientMessageAt)}</span>
                       </div>
-                      <p className="text-sm text-text-primary whitespace-pre-wrap break-words">
-                        {t.sourceText || <span className="italic text-text-tertiary">(media)</span>}
-                      </p>
-                    </div>
+                      <MessageBody
+                        chatId={t.chatId}
+                        message={data.messages.find((m) => m.id === t.sourceMessageId) ?? null}
+                        text={t.sourceText}
+                      />
+                    </ChatMessageLink>
                   </div>
                 )}
                 {t.description && (
@@ -446,9 +486,11 @@ export function TicketDrawer({
                         const reply = m.role === "reply";
                         return (
                           <li key={m.id} className={clsx("flex", reply ? "justify-end" : "justify-start")}>
-                            <div
+                            <ChatMessageLink
+                              chatId={m.chatId}
+                              messageId={m.id}
                               className={clsx(
-                                "max-w-[85%] rounded-lg px-3 py-2 border",
+                                "block max-w-[85%] rounded-lg px-3 py-2 border",
                                 reply
                                   ? "bg-[color-mix(in_srgb,var(--text-accent)_10%,var(--bg-surface))] border-[color-mix(in_srgb,var(--text-accent)_30%,transparent)]"
                                   : "bg-bg-base border-border-subtle"
@@ -460,10 +502,8 @@ export function TicketDrawer({
                                 </span>
                                 <span className="shrink-0">{fullTime(m.ts)}</span>
                               </div>
-                              <p className="text-sm text-text-primary whitespace-pre-wrap break-words">
-                                {m.text || <span className="italic text-text-tertiary">(media)</span>}
-                              </p>
-                            </div>
+                              <MessageBody chatId={m.chatId} message={m} text={m.text} />
+                            </ChatMessageLink>
                           </li>
                         );
                       })}
@@ -563,7 +603,7 @@ function Activity({ events }: { events: TicketEvent[] }) {
                 {e.type !== "done_ignored" && <span>{e.actorName ?? (e.actorId == null ? "System" : "Someone")}</span>}
                 {e.type !== "done_ignored" && <span aria-hidden>·</span>}
                 <span>{fullTime(e.at)}</span>
-                {e.messageId && e.type !== "message_linked" && (
+                {e.messageId && e.type !== "message_linked" && e.type !== "message_moved" && (
                   <span className="inline-flex items-center gap-1">
                     · <MessageSquareReply size={11} aria-hidden /> from a chat reply
                   </span>
@@ -574,5 +614,116 @@ function Activity({ events }: { events: TicketEvent[] }) {
         );
       })}
     </ol>
+  );
+}
+
+/**
+ * A chat message that opens the inbox on its group, scrolled to it
+ * (`/whatsapp?chat=&msg=`). Without a chat or message id it is a plain box.
+ */
+function ChatMessageLink({
+  chatId,
+  messageId,
+  className,
+  children,
+}: {
+  chatId: string | null;
+  messageId: string | null;
+  className: string;
+  children: React.ReactNode;
+}) {
+  if (!chatId || !messageId) return <div className={className}>{children}</div>;
+  return (
+    <Link
+      href={chatMessageHref(chatId, messageId)}
+      title="Open in chat"
+      className={clsx(
+        className,
+        "group hover:border-text-accent focus-visible:border-text-accent outline-none transition-colors"
+      )}
+    >
+      {children}
+      <span className="mt-1.5 inline-flex items-center gap-1 text-xs text-text-tertiary group-hover:text-text-accent">
+        Open in chat <ArrowUpRight size={12} aria-hidden />
+      </span>
+    </Link>
+  );
+}
+
+// Media rows carry a "[image]"-style preview as their text; with the picture shown it adds nothing.
+const MEDIA_PLACEHOLDER = /^\[(image|sticker|photo)\]$/i;
+/** A message's picture (images and stickers, through the inbox's media route) and its text or caption. */
+function MessageBody({ chatId, message, text }: { chatId: string | null; message: TicketMessage | null; text: string | null }) {
+  const [failed, setFailed] = useState(false);
+  const isImage = message?.type === "image" || message?.type === "sticker";
+  const showImage = !!chatId && !!message && isImage && !failed;
+  const body = (text ?? "").trim();
+  const showText = body && !(showImage && MEDIA_PLACEHOLDER.test(body));
+  return (
+    <>
+      {showImage && (
+        // eslint-disable-next-line @next/next/no-img-element -- auth-gated media route, not a static asset
+        <img
+          src={lazyMediaUrl("", chatId, message.id)}
+          alt={body && !MEDIA_PLACEHOLDER.test(body) ? body : "Client's image"}
+          loading="lazy"
+          onError={() => setFailed(true)}
+          className="mb-1 max-h-64 w-auto max-w-full rounded-md border border-border-subtle bg-bg-elevated object-contain"
+        />
+      )}
+      {showText ? (
+        <p className="text-sm text-text-primary whitespace-pre-wrap break-words">{body}</p>
+      ) : (
+        !showImage && <p className="text-sm italic text-text-tertiary">(media)</p>
+      )}
+    </>
+  );
+}
+
+/**
+ * Priority as one row of toggle buttons (Urgent · High · Normal · Low): every
+ * choice is visible and one click away. The pressed one wears its priority
+ * colour, the same tones as PriorityPill. Clicking the current one does nothing.
+ */
+function PriorityPicker({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: TicketPriority;
+  disabled: boolean;
+  onChange: (p: TicketPriority) => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-labelledby="ticket-priority-label"
+      className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-bg-base border border-border-subtle"
+    >
+      {PRIORITIES.map((p) => {
+        const active = p === value;
+        return (
+          <button
+            key={p}
+            type="button"
+            aria-pressed={active}
+            disabled={disabled}
+            onClick={() => {
+              if (!active) onChange(p);
+            }}
+            className={clsx(
+              "min-w-0 inline-flex items-center justify-center gap-1.5 rounded-md border px-1.5 py-1 text-[13px] font-semibold transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--text-accent)] disabled:cursor-not-allowed",
+              active
+                ? TONE[PRIORITY_TONE[p]]
+                : "border-transparent text-text-tertiary hover:text-text-primary hover:bg-bg-elevated disabled:hover:bg-transparent disabled:hover:text-text-tertiary",
+              disabled && !active && "opacity-60"
+            )}
+          >
+            <span className="w-1.5 h-1.5 shrink-0 rounded-full bg-current" aria-hidden />
+            <span className="truncate">{PRIORITY_LABEL[p]}</span>
+          </button>
+        );
+      })}
+    </div>
   );
 }
