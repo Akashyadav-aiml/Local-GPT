@@ -1,140 +1,32 @@
-// Ticketing — tickets. A ticket is one client message in a tagged WhatsApp
-// group that an employee took on. The engine (./engine.js) opens one when an
-// employee replies "checking" from the portal and closes it on "done"; the
-// Tickets page can open one by hand, close, reopen, mark "not a ticket", set a
-// category and add internal notes.
+// Ticketing — tickets (tables and their upgrade: ./schema.js).
 //
-//   tickets             one row per ticket; a copy of the client's message
-//                       (text, sender, time) so it survives a message purge
-//   ticket_events       the timeline; every change writes exactly one row in
-//                       the same transaction (opened, joined, closed,
-//                       reopened, category, note)
-//   ticket_notes        internal notes, never sent anywhere
-//   ticket_keywords     the admin-editable open / close / ask phrase lists
-//   ticket_categories   the admin-editable category list
-//   ticket_engine_seen  portal messages the engine already handled (dedupe)
-//   ticket_engine_state when the engine first ran per session (no history)
+// A ticket is a piece of client work one employee took on. It opens from a
+// "checking" reply in a tagged group (./engine.js, source 'chat') or from the
+// New ticket form / the chat menu (source 'manual'). The employee who opened
+// it owns it for good (opened_by never changes); only they or an admin may
+// close or reopen it. Statuses: open → waiting_client / waiting_finance →
+// done; a done ticket can be reopened (reopen_count + 1).
 //
-// Invariant: at most ONE open ticket per client message, enforced by the
-// partial unique index ux_tickets_open_source.
-// Boundary: reads chats / messages / group_metadata, writes only these tables,
-// sends nothing.
+// Every change writes exactly one ticket_events row per changed field, in the
+// same transaction as the change.
+// Boundary: reads chats / messages / contacts / group_metadata, writes only
+// ticket tables, sends nothing.
 
 import { pool } from "../../db.js";
-import { DEFAULT_KEYWORDS, KEYWORD_KINDS, cleanPhrases } from "./rules.js";
+import { KEYWORD_KINDS, cleanPhrases } from "./rules.js";
+import { CHANNELS, CLOSE_REASONS, PRIORITIES, STATUSES } from "./schema.js";
 
-const SKIP_DB = process.env.SKIP_DB === "1";
-
-export const CLOSE_REASONS = ["done", "not_a_ticket"];
-const DEFAULT_CATEGORIES = ["Account opening", "Deposit", "Withdrawal", "Trading platform", "Other"];
 const SOURCE_TEXT_MAX = 2000;
+const SUBJECT_MAX = 200;
+const DESCRIPTION_MAX = 4000;
+const CLIENT_NAME_MAX = 120;
 const NOTE_MAX = 2000;
 const CATEGORY_MAX = 40;
 const LIST_MAX = 200;
-const CLOSED_LIMIT = 200;
-
-export async function initTicketsTables() {
-  if (SKIP_DB) return;
-  const fresh = async (table) => !(await pool.query(`SELECT to_regclass($1) AS r`, [table])).rows[0].r;
-  const seedKeywords = await fresh("ticket_keywords");
-  const seedCategories = await fresh("ticket_categories");
-
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS tickets (
-      id                  SERIAL PRIMARY KEY,
-      session_id          TEXT NOT NULL,
-      tag_id              INTEGER REFERENCES ticket_tags(id) ON DELETE SET NULL,
-      chat_id             TEXT NOT NULL,
-      source_message_id   TEXT NOT NULL,
-      source_sender       TEXT,
-      source_sender_name  TEXT,
-      source_text         TEXT,
-      source_ts           BIGINT,
-      status              TEXT NOT NULL DEFAULT 'open',
-      source              TEXT NOT NULL,
-      category            TEXT,
-      opened_by_user_id   INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
-      opened_message_id   TEXT,
-      opened_at           BIGINT NOT NULL,
-      closed_by_user_id   INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
-      closed_message_id   TEXT,
-      close_reason        TEXT,
-      closed_at           BIGINT,
-      updated_at          BIGINT NOT NULL,
-      CONSTRAINT tickets_status_chk CHECK (status IN ('open','closed')),
-      CONSTRAINT tickets_source_chk CHECK (source IN ('auto','manual')),
-      CONSTRAINT tickets_close_reason_chk CHECK (close_reason IS NULL OR close_reason IN ('done','not_a_ticket'))
-    );
-  `);
-  await pool.query(`
-    CREATE UNIQUE INDEX IF NOT EXISTS ux_tickets_open_source
-      ON tickets (session_id, chat_id, source_message_id) WHERE status = 'open';
-    CREATE INDEX IF NOT EXISTS ix_tickets_status ON tickets (session_id, status, updated_at DESC);
-    CREATE INDEX IF NOT EXISTS ix_tickets_owner ON tickets (session_id, opened_by_user_id, status);
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS ticket_events (
-      id          BIGSERIAL PRIMARY KEY,
-      ticket_id   INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-      session_id  TEXT NOT NULL,
-      user_id     INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
-      user_name   TEXT,
-      kind        TEXT NOT NULL,
-      message_id  TEXT,
-      detail      JSONB,
-      created_at  BIGINT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS ix_ticket_events_ticket ON ticket_events (ticket_id, created_at);
-    CREATE INDEX IF NOT EXISTS ix_ticket_events_message
-      ON ticket_events (session_id, message_id) WHERE message_id IS NOT NULL;
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS ticket_notes (
-      id              SERIAL PRIMARY KEY,
-      ticket_id       INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-      author_user_id  INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
-      body            TEXT NOT NULL,
-      created_at      BIGINT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS ix_ticket_notes_ticket ON ticket_notes (ticket_id, created_at);
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS ticket_keywords (
-      kind    TEXT NOT NULL,
-      phrase  TEXT NOT NULL,
-      PRIMARY KEY (kind, phrase),
-      CONSTRAINT ticket_keywords_kind_chk CHECK (kind IN ('open','close','ask'))
-    );
-    CREATE TABLE IF NOT EXISTS ticket_categories (
-      name  TEXT PRIMARY KEY
-    );
-    CREATE TABLE IF NOT EXISTS ticket_engine_seen (
-      session_id  TEXT NOT NULL,
-      chat_id     TEXT NOT NULL,
-      message_id  TEXT NOT NULL,
-      seen_at     BIGINT NOT NULL,
-      PRIMARY KEY (session_id, chat_id, message_id)
-    );
-    CREATE INDEX IF NOT EXISTS ix_ticket_engine_seen_at ON ticket_engine_seen (seen_at);
-    CREATE TABLE IF NOT EXISTS ticket_engine_state (
-      session_id  TEXT PRIMARY KEY,
-      enabled_at  BIGINT NOT NULL
-    );
-  `);
-  if (seedKeywords) {
-    for (const kind of KEYWORD_KINDS) {
-      await pool.query(
-        `INSERT INTO ticket_keywords (kind, phrase) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING`,
-        [kind, cleanPhrases(DEFAULT_KEYWORDS[kind])]
-      );
-    }
-  }
-  if (seedCategories) {
-    await pool.query(`INSERT INTO ticket_categories (name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING`, [
-      DEFAULT_CATEGORIES,
-    ]);
-  }
-}
+const DONE_LIMIT = 200;
+const SEARCH_MAX = 100;
+const SLA_MAX_MINUTES = 43_200;
+export const TABS = ["mine", "open", "waiting", "overdue", "done"];
 
 export function clientError(status, message, extra = {}) {
   const e = new Error(message);
@@ -171,14 +63,63 @@ export async function userName(db, userId) {
   return rows[0]?.name ?? null;
 }
 
-/** Writes the one timeline row a ticket change needs (inside its transaction). */
-export async function addEvent(db, { ticketId, sessionId, userId, kind, messageId = null, detail = null, at }) {
+export async function isAdmin(db, userId) {
+  if (!userId) return false;
+  const { rowCount } = await db.query(`SELECT 1 FROM auth_users WHERE id = $1 AND role = 'admin'`, [userId]);
+  return rowCount > 0;
+}
+
+/** Writes one timeline row (inside the caller's transaction). userId null = the system. */
+export async function addEvent(
+  db,
+  { ticketId, sessionId, userId = null, type, fromValue = null, toValue = null, note = null, messageId = null, at }
+) {
   await db.query(
-    `INSERT INTO ticket_events (ticket_id, session_id, user_id, user_name, kind, message_id, detail, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-    [ticketId, sessionId, userId ?? null, await userName(db, userId), kind, messageId, detail, at]
+    `INSERT INTO ticket_events (ticket_id, session_id, user_id, user_name, kind, from_value, to_value, note, message_id, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+    [ticketId, sessionId, userId, await userName(db, userId), type, fromValue, toValue, note, messageId, at]
   );
 }
+
+/** Puts a chat message on a ticket. false when it already belongs to one. */
+export async function linkMessage(db, { sessionId, chatId, messageId, ticketId, role, at }) {
+  const { rowCount } = await db.query(
+    `INSERT INTO ticket_messages (session_id, chat_id, message_id, ticket_id, role, linked_at)
+     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+    [sessionId, chatId, messageId, ticketId, role, at]
+  );
+  return rowCount > 0;
+}
+
+/** The ticket a chat message already belongs to (as its trigger or linked), or null. */
+export async function ticketOfMessage(db, sessionId, chatId, messageId) {
+  const { rows } = await db.query(
+    `SELECT id FROM tickets WHERE session_id = $1 AND chat_id = $2 AND source_message_id = $3
+     UNION ALL
+     SELECT ticket_id FROM ticket_messages WHERE session_id = $1 AND chat_id = $2 AND message_id = $3
+     LIMIT 1`,
+    [sessionId, chatId, messageId]
+  );
+  return rows[0]?.id ?? null;
+}
+
+// ---------- SLA ----------
+
+export async function slaMinutes(db = pool) {
+  const { rows } = await db.query(`SELECT priority, minutes FROM ticket_sla`);
+  const out = {};
+  for (const r of rows) out[r.priority] = Number(r.minutes);
+  return out;
+}
+
+/** The deadline for a ticket of `priority` whose client wrote at `clientAt`. */
+export async function slaDue(db, priority, clientAt) {
+  const minutes = (await slaMinutes(db))[priority];
+  if (!minutes) throw new Error(`no SLA for priority ${priority}`);
+  return Number(clientAt) + minutes * 60_000;
+}
+
+// ---------- reading ----------
 
 // The client's name as the inbox shows it (db.js getMessages): saved contact
 // by JID, then by phone, then the WhatsApp pushName, then +phone. Old history
@@ -199,7 +140,7 @@ const SENDER_JOINS = `
      LIMIT 1
   ) ctp ON TRUE`;
 
-/** One message by id ($1 session, $2 chat, $3 id), with `sender_display`; what openTicket() takes. */
+/** One message by id ($1 session, $2 chat, $3 id), with `sender_display`. */
 export const MESSAGE_BY_ID = `
   SELECT m.id, m.chat_id, m.sender, m.text, m.preview, m.ts, m.from_me, ${SENDER_NAME} AS sender_display
     FROM messages m ${SENDER_JOINS}
@@ -207,7 +148,8 @@ export const MESSAGE_BY_ID = `
 
 const SELECT = `
   SELECT t.*,
-         COALESCE(NULLIF(c.name, ''), NULLIF(gm.name, ''), t.chat_id) AS group_name,
+         CASE WHEN t.chat_id IS NULL THEN NULL
+              ELSE COALESCE(NULLIF(c.name, ''), NULLIF(gm.name, ''), t.chat_id) END AS group_name,
          tg.name AS tag_name, tg.color AS tag_color,
          ${NAME("ou", "oe")} AS opened_by_name,
          ${NAME("cu", "ce")} AS closed_by_name
@@ -221,76 +163,138 @@ const SELECT = `
     LEFT JOIN hr_employees ce ON ce.user_id = t.closed_by_user_id
 `;
 
+const num = (v) => (v == null ? null : Number(v));
+
 function toTicket(r) {
+  const openedAt = Number(r.opened_at);
+  const clientAt = num(r.source_ts) ?? openedAt;
   return {
     id: r.id,
-    key: `TKT-${r.id}`,
+    key: r.ticket_no,
+    source: r.source,
+    channel: r.channel,
     chatId: r.chat_id,
     groupName: r.group_name,
     tag: r.tag_id ? { id: r.tag_id, name: r.tag_name, color: r.tag_color } : null,
+    clientName: r.client_name,
+    mt5Login: r.mt5_login,
+    subject: r.subject,
+    description: r.description,
+    category: r.category,
+    priority: r.priority,
+    status: r.status,
+    closeReason: r.close_reason,
     sourceMessageId: r.source_message_id,
-    sourceSender: r.source_sender,
     sourceSenderName: r.source_sender_name,
     sourceText: r.source_text,
-    sourceTs: r.source_ts == null ? null : Number(r.source_ts),
-    status: r.status,
-    source: r.source,
-    category: r.category,
+    clientMessageAt: clientAt,
     openedBy: r.opened_by_user_id ? { id: r.opened_by_user_id, name: r.opened_by_name } : null,
-    openedAt: Number(r.opened_at),
+    openedAt,
     closedBy: r.closed_by_user_id ? { id: r.closed_by_user_id, name: r.closed_by_name } : null,
-    closeReason: r.close_reason,
-    closedAt: r.closed_at == null ? null : Number(r.closed_at),
+    closedAt: num(r.closed_at),
+    slaDueAt: Number(r.sla_due_at),
+    reopenCount: r.reopen_count,
+    replyMs: r.source === "chat" && r.source_ts != null ? Math.max(0, openedAt - clientAt) : null,
+    createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
 }
 
-/**
- * Tickets for one tab, in an optional date range (`from` inclusive, `to`
- * exclusive, epoch ms; null = open-ended). Open tabs filter on when the ticket
- * opened, newest first (all, or only `mineUserId`'s); Done filters on when it
- * closed, latest first, capped.
- */
-export async function listTickets(sessionId, { status, mineUserId = null, from = null, to = null }) {
-  if (status === "closed") {
-    const { rows } = await pool.query(
-      `${SELECT} WHERE t.session_id = $1 AND t.status = 'closed'
-         AND ($2::bigint IS NULL OR t.closed_at >= $2) AND ($3::bigint IS NULL OR t.closed_at < $3)
-       ORDER BY t.closed_at DESC, t.id DESC LIMIT ${CLOSED_LIMIT}`,
-      [sessionId, from, to]
-    );
-    return rows.map(toTicket);
-  }
-  const { rows } = await pool.query(
-    `${SELECT} WHERE t.session_id = $1 AND t.status = 'open' AND ($2::int IS NULL OR t.opened_by_user_id = $2)
-       AND ($3::bigint IS NULL OR t.opened_at >= $3) AND ($4::bigint IS NULL OR t.opened_at < $4)
-     ORDER BY t.opened_at DESC, t.id DESC`,
-    [sessionId, mineUserId, from, to]
-  );
-  return rows.map(toTicket);
+const PRIORITY_RANK = `CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END`;
+
+function oneOf(raw, allowed, field, label) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const v = String(raw);
+  if (!allowed.includes(v)) throw clientError(400, `Unknown ${label}.`, { field });
+  return v;
 }
 
 /**
- * Tab counts for the same range: open / mine (opened in range, still open),
- * closed (closed in range), and openBefore — tickets still open that opened
- * before `from`, so a "Today" view can say older work is waiting.
+ * Tickets for a tab. Open tabs (mine / open / waiting / overdue) ignore the
+ * date range; `done` filters on when the ticket closed. Not-done tickets come
+ * overdue first, then by priority, then by deadline.
  */
-export async function ticketCounts(sessionId, userId, { from = null, to = null } = {}) {
+export async function listTickets(sessionId, userId, input = {}) {
+  const tab = oneOf(input.tab ?? "open", TABS, "tab", "tab");
+  const now = input.now ?? Date.now();
+  const params = [sessionId];
+  const p = (v) => {
+    params.push(v);
+    return `$${params.length}`;
+  };
+  const where = ["t.session_id = $1"];
+  if (tab === "done") {
+    where.push(`t.status = 'done'`);
+    if (input.from != null) where.push(`t.closed_at >= ${p(input.from)}`);
+    if (input.to != null) where.push(`t.closed_at < ${p(input.to)}`);
+  } else {
+    where.push(`t.status <> 'done'`);
+    if (tab === "mine") where.push(`t.opened_by_user_id = ${p(userId)}`);
+    if (tab === "waiting") where.push(`t.status IN ('waiting_client', 'waiting_finance')`);
+    if (tab === "overdue") where.push(`t.sla_due_at < ${p(now)}`);
+  }
+  const q = String(input.q ?? "").trim().slice(0, SEARCH_MAX);
+  if (q) {
+    const like = p(`%${q.replace(/[\\%_]/g, "\\$&")}%`);
+    where.push(`(t.ticket_no ILIKE ${like} OR t.client_name ILIKE ${like} OR t.mt5_login ILIKE ${like} OR t.subject ILIKE ${like})`);
+  }
+  const priority = oneOf(input.priority, PRIORITIES, "priority", "priority");
+  if (priority) where.push(`t.priority = ${p(priority)}`);
+  if (input.category) where.push(`t.category = ${p(String(input.category))}`);
+  if (input.openedBy != null) where.push(`t.opened_by_user_id = ${p(input.openedBy)}`);
+
+  const order =
+    tab === "done"
+      ? `t.closed_at DESC, t.id DESC LIMIT ${DONE_LIMIT + 1}`
+      : `(t.sla_due_at < ${p(now)}) DESC, ${PRIORITY_RANK}, t.sla_due_at ASC, t.id ASC`;
+  const { rows } = await pool.query(`${SELECT} WHERE ${where.join(" AND ")} ORDER BY ${order}`, params);
+  const limited = tab === "done" && rows.length > DONE_LIMIT;
+  return { tickets: (limited ? rows.slice(0, DONE_LIMIT) : rows).map(toTicket), limited };
+}
+
+/**
+ * The stats row and tab counts. `dayStart` (the viewer's local midnight)
+ * bounds "today"; `from`/`to` only bound the Done tab count.
+ */
+export async function ticketSummary(sessionId, userId, { now = Date.now(), dayStart, from = null, to = null }) {
   const { rows } = await pool.query(
-    `SELECT COUNT(*) FILTER (WHERE status = 'open' AND in_open) AS open,
-            COUNT(*) FILTER (WHERE status = 'open' AND in_open AND opened_by_user_id = $2) AS mine,
-            COUNT(*) FILTER (WHERE status = 'closed' AND ($3::bigint IS NULL OR closed_at >= $3)
-                                                     AND ($4::bigint IS NULL OR closed_at < $4)) AS closed,
-            COUNT(*) FILTER (WHERE status = 'open' AND $3::bigint IS NOT NULL AND opened_at < $3) AS open_before
-       FROM (
-         SELECT status, opened_by_user_id, closed_at, opened_at,
-                ($3::bigint IS NULL OR opened_at >= $3) AND ($4::bigint IS NULL OR opened_at < $4) AS in_open
-           FROM tickets WHERE session_id = $1
-       ) t`,
-    [sessionId, userId, from, to]
+    `SELECT COUNT(*) FILTER (WHERE status <> 'done') AS open_now,
+            COUNT(*) FILTER (WHERE status <> 'done' AND sla_due_at < $3) AS past_sla,
+            COUNT(*) FILTER (WHERE status IN ('waiting_client', 'waiting_finance')) AS waiting,
+            COUNT(*) FILTER (WHERE status <> 'done' AND opened_by_user_id = $2) AS mine,
+            COUNT(*) FILTER (WHERE status = 'done' AND closed_at >= $4) AS closed_today,
+            COUNT(*) FILTER (WHERE status = 'done' AND ($5::bigint IS NULL OR closed_at >= $5)
+                                                   AND ($6::bigint IS NULL OR closed_at < $6)) AS done,
+            AVG(GREATEST(opened_at - source_ts, 0))
+              FILTER (WHERE source = 'chat' AND source_ts IS NOT NULL AND opened_at >= $4) AS avg_reply
+       FROM tickets WHERE session_id = $1`,
+    [sessionId, userId, now, dayStart, from, to]
   );
   const r = rows[0];
-  return { open: Number(r.open), mine: Number(r.mine), closed: Number(r.closed), openBefore: Number(r.open_before) };
+  const n = (v) => Number(v);
+  return {
+    openNow: n(r.open_now),
+    pastSla: n(r.past_sla),
+    waiting: n(r.waiting),
+    avgReplyMs: r.avg_reply == null ? null : Math.round(Number(r.avg_reply)),
+    closedToday: n(r.closed_today),
+    mine: n(r.mine),
+    tabs: { mine: n(r.mine), open: n(r.open_now), waiting: n(r.waiting), overdue: n(r.past_sla), done: n(r.done) },
+  };
+}
+
+/** Everyone who opened a ticket, for the "Opened by" filter. */
+export async function listOpeners(sessionId) {
+  const { rows } = await pool.query(
+    `SELECT DISTINCT t.opened_by_user_id AS id, ${NAME("u", "e")} AS name
+       FROM tickets t
+       JOIN auth_users u ON u.id = t.opened_by_user_id
+       LEFT JOIN hr_employees e ON e.user_id = t.opened_by_user_id
+      WHERE t.session_id = $1
+      ORDER BY name`,
+    [sessionId]
+  );
+  return rows.map((r) => ({ id: r.id, name: r.name }));
 }
 
 export async function getTicket(sessionId, id, db = pool) {
@@ -298,14 +302,31 @@ export async function getTicket(sessionId, id, db = pool) {
   return rows[0] ? toTicket(rows[0]) : null;
 }
 
-/** Ticket + its timeline (oldest first) + notes (oldest first). */
+/** Ticket + timeline (newest first) + linked chat messages (oldest first) + notes (oldest first). */
 export async function ticketDetail(sessionId, id) {
   const ticket = await getTicket(sessionId, id);
   if (!ticket) return null;
-  const [events, notes] = await Promise.all([
+  const [events, messages, notes] = await Promise.all([
     pool.query(
-      `SELECT id, user_id, user_name, kind, message_id, detail, created_at
-         FROM ticket_events WHERE ticket_id = $1 ORDER BY created_at ASC, id ASC`,
+      `SELECT ev.id, ev.user_id, COALESCE(ev.user_name, ${NAME("u", "e")}) AS actor_name, ev.kind,
+              ev.from_value, ev.to_value, ev.note, ev.message_id, ev.created_at
+         FROM ticket_events ev
+         LEFT JOIN auth_users u ON u.id = ev.user_id
+         LEFT JOIN hr_employees e ON e.user_id = ev.user_id
+        WHERE ev.ticket_id = $1 ORDER BY ev.created_at DESC, ev.id DESC`,
+      [id]
+    ),
+    pool.query(
+      `SELECT tm.message_id, tm.chat_id, tm.role, tm.linked_at, m.ts, m.from_me,
+              COALESCE(NULLIF(m.text, ''), m.preview, '') AS text,
+              ${SENDER_NAME} AS sender_display, ${NAME("ru", "re")} AS replied_by_name
+         FROM ticket_messages tm
+         LEFT JOIN messages m ON m.session_id = tm.session_id AND m.chat_id = tm.chat_id AND m.id = tm.message_id
+         ${SENDER_JOINS}
+         LEFT JOIN auth_users ru ON ru.id = m.replied_by_user_id
+         LEFT JOIN hr_employees re ON re.user_id = m.replied_by_user_id
+        WHERE tm.ticket_id = $1
+        ORDER BY COALESCE(m.ts, tm.linked_at), tm.message_id`,
       [id]
     ),
     pool.query(
@@ -321,13 +342,29 @@ export async function ticketDetail(sessionId, id) {
     ticket,
     events: events.rows.map((r) => ({
       id: Number(r.id),
-      kind: r.kind,
-      userId: r.user_id,
-      userName: r.user_name,
+      type: r.kind,
+      actorId: r.user_id,
+      actorName: r.user_id ? r.actor_name : null,
+      fromValue: r.from_value,
+      toValue: r.to_value,
+      note: r.note,
       messageId: r.message_id,
-      detail: r.detail,
       at: Number(r.created_at),
     })),
+    messages: messages.rows.map((r) => {
+      // A purged message still shows the ticket's copy of the client's text.
+      const purged = r.ts == null;
+      const fromMe = purged ? r.role === "reply" : r.from_me;
+      return {
+        id: r.message_id,
+        chatId: r.chat_id,
+        text: purged && r.message_id === ticket.sourceMessageId ? ticket.sourceText || "" : r.text || "",
+        ts: Number(purged ? r.linked_at : r.ts),
+        fromMe,
+        senderName: fromMe ? r.replied_by_name : r.sender_display || (purged ? ticket.sourceSenderName : null),
+        role: r.role,
+      };
+    }),
     notes: notes.rows.map((r) => ({
       id: r.id,
       body: r.body,
@@ -338,134 +375,243 @@ export async function ticketDetail(sessionId, id) {
   };
 }
 
+// ---------- opening ----------
+
+/** First line of a message, as a ticket subject. */
+export function subjectFrom(text) {
+  const line = String(text ?? "")
+    .split("\n")
+    .map((l) => l.trim())
+    .find(Boolean);
+  return line ? line.slice(0, SUBJECT_MAX) : "(no text)";
+}
+
 /**
- * Opens a ticket on a client message, inside the caller's transaction.
- * `msg` is the client's messages row. Returns { id, created } — created=false
- * when that message already has an open ticket (the unique index decides).
+ * Inserts a ticket (status open) and its 'opened' event, inside the caller's
+ * transaction. `msg` is the client's messages row or null. Returns the id, or
+ * null when that message already has a ticket (the unique index decides).
  */
-export async function openTicket(db, { sessionId, tagId, msg, userId, source, openedMessageId = null, at }) {
+export async function insertTicket(
+  db,
+  { sessionId, tagId = null, chatId = null, msg = null, source, channel = null, clientName = null, mt5Login = null,
+    subject, description = null, category = null, priority = "normal", userId, openedMessageId = null, at }
+) {
+  const clientAt = msg?.ts != null ? Number(msg.ts) : at;
   const { rows } = await db.query(
     `INSERT INTO tickets (session_id, tag_id, chat_id, source_message_id, source_sender, source_sender_name,
-                          source_text, source_ts, status, source, opened_by_user_id, opened_message_id,
-                          opened_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open', $9, $10, $11, $12, $12)
-     ON CONFLICT (session_id, chat_id, source_message_id) WHERE status = 'open' DO NOTHING
+                          source_text, source_ts, status, source, channel, client_name, mt5_login, subject,
+                          description, category, priority, opened_by_user_id, opened_message_id, opened_at,
+                          sla_due_at, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open', $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $19, $19)
+     ON CONFLICT (session_id, chat_id, source_message_id) WHERE source_message_id IS NOT NULL DO NOTHING
      RETURNING id`,
     [
       sessionId,
       tagId,
-      msg.chat_id,
-      msg.id,
-      msg.sender || null,
-      msg.sender_display || null,
-      String(msg.text || msg.preview || "").slice(0, SOURCE_TEXT_MAX) || null,
-      msg.ts == null ? null : Number(msg.ts),
+      chatId,
+      msg?.id ?? null,
+      msg?.sender || null,
+      msg?.sender_display || null,
+      msg ? String(msg.text || msg.preview || "").slice(0, SOURCE_TEXT_MAX) || null : null,
+      clientAt,
       source,
+      channel,
+      clientName,
+      mt5Login,
+      subject,
+      description,
+      category,
+      priority,
       userId,
       openedMessageId,
       at,
+      await slaDue(db, priority, clientAt),
     ]
   );
-  if (rows[0]) {
-    await addEvent(db, { ticketId: rows[0].id, sessionId, userId, kind: "opened", messageId: openedMessageId, detail: { source }, at });
-    return { id: rows[0].id, created: true };
+  const id = rows[0]?.id;
+  if (!id) return null;
+  await addEvent(db, { ticketId: id, sessionId, userId, type: "opened", toValue: "open", note: source, at });
+  if (msg && chatId) {
+    await linkMessage(db, { sessionId, chatId, messageId: msg.id, ticketId: id, role: "client", at });
   }
-  const existing = await db.query(
-    `SELECT id FROM tickets WHERE session_id = $1 AND chat_id = $2 AND source_message_id = $3 AND status = 'open'`,
-    [sessionId, msg.chat_id, msg.id]
-  );
-  return { id: existing.rows[0].id, created: false };
+  return id;
 }
 
-/** Closes an open ticket. false when it was not open. */
-export async function closeTicket(db, { sessionId, id, userId, reason, messageId = null, at }) {
-  const { rowCount } = await db.query(
-    `UPDATE tickets SET status = 'closed', closed_by_user_id = $3, close_reason = $4, closed_message_id = $5,
-                        closed_at = $6, updated_at = $6
-      WHERE session_id = $1 AND id = $2 AND status = 'open'`,
-    [sessionId, id, userId, reason, messageId, at]
+/** The tagged group a chat belongs to: { tagId, tagName, addedAt } or null. */
+export async function taggedGroup(db, sessionId, chatId) {
+  const { rows } = await db.query(
+    `SELECT g.tag_id, g.added_at, t.name AS tag_name
+       FROM ticket_tag_groups g JOIN ticket_tags t ON t.id = g.tag_id
+      WHERE g.session_id = $1 AND g.chat_id = $2`,
+    [sessionId, chatId]
   );
-  if (!rowCount) return false;
-  await addEvent(db, { ticketId: id, sessionId, userId, kind: "closed", messageId, detail: { reason }, at });
-  return true;
+  return rows[0] ? { tagId: rows[0].tag_id, tagName: rows[0].tag_name, addedAt: Number(rows[0].added_at) } : null;
+}
+
+const trimmed = (raw) => (raw == null ? "" : String(raw).trim());
+
+async function validCategory(db, raw) {
+  const category = trimmed(raw) || null;
+  if (!category) return null;
+  const { rowCount } = await db.query(`SELECT 1 FROM ticket_categories WHERE name = $1`, [category]);
+  if (!rowCount) throw clientError(400, "Pick one of the listed categories.", { field: "category" });
+  return category;
 }
 
 /**
- * Only the employee who opened a ticket, or an admin, may close or reopen it.
- * Locks the row; false when the ticket doesn't exist; 403 `not_your_ticket`.
+ * New ticket by hand (opened_by = the signed-in user, never the body). The
+ * chat menu's `{ chatId, messageId }` is a Tagged group ticket on that message.
  */
-async function lockForOwner(db, sessionId, id, user) {
-  const { rows } = await db.query(
-    `SELECT t.opened_by_user_id, ${NAME("u", "e")} AS owner_name
-       FROM tickets t
-       LEFT JOIN auth_users u ON u.id = t.opened_by_user_id
-       LEFT JOIN hr_employees e ON e.user_id = t.opened_by_user_id
-      WHERE t.session_id = $1 AND t.id = $2
-      FOR UPDATE OF t`,
-    [sessionId, id]
-  );
-  if (!rows[0]) return false;
-  if (user.role !== "admin" && rows[0].opened_by_user_id !== user.id) {
-    const owner = rows[0].owner_name ?? "the employee who opened it";
-    throw clientError(403, `Only ${owner} or an admin can close or reopen this ticket.`, { code: "not_your_ticket" });
-  }
-  return true;
-}
+export async function createTicketByHand(sessionId, userId, input = {}) {
+  const legacy = input.channel === undefined && input.subject === undefined;
+  const channel = legacy ? "tagged_group" : oneOf(input.channel, CHANNELS, "channel", "source channel");
+  if (!channel) throw clientError(400, "Pick where the request came from.", { field: "channel" });
+  const chatId = channel === "tagged_group" ? trimmed(input.chatId) : "";
+  const messageId = channel === "tagged_group" ? trimmed(input.messageId) : "";
+  if (channel === "tagged_group" && !chatId) throw clientError(400, "Pick the tagged group.", { field: "chatId" });
+  if (legacy && !messageId) throw clientError(400, "Pick a group and a client message.", { field: "messageId" });
 
-export async function reopenTicket(sessionId, id, user) {
-  const at = Date.now();
-  try {
-    return await withTx(async (db) => {
-      if (!(await lockForOwner(db, sessionId, id, user))) return false;
-      const { rowCount } = await db.query(
-        `UPDATE tickets SET status = 'open', closed_by_user_id = NULL, close_reason = NULL, closed_message_id = NULL,
-                            closed_at = NULL, updated_at = $3
-          WHERE session_id = $1 AND id = $2 AND status = 'closed'`,
-        [sessionId, id, at]
-      );
-      if (!rowCount) return false;
-      await addEvent(db, { ticketId: id, sessionId, userId: user.id, kind: "reopened", at });
-      return true;
-    });
-  } catch (e) {
-    if (e?.code === "23505" && e?.constraint === "ux_tickets_open_source") {
-      throw clientError(409, "This client message already has another open ticket.", { code: "already_open" });
-    }
-    throw e;
+  const description = trimmed(input.description) || null;
+  if (description && description.length > DESCRIPTION_MAX) {
+    throw clientError(400, `Details must be ≤ ${DESCRIPTION_MAX} characters.`, { field: "description" });
   }
-}
+  const mt5Login = trimmed(input.mt5Login) || null;
+  if (mt5Login && !/^\d{1,20}$/.test(mt5Login)) {
+    throw clientError(400, "An MT5 login is digits only.", { field: "mt5Login" });
+  }
+  let clientName = trimmed(input.clientName) || null;
+  if (clientName && clientName.length > CLIENT_NAME_MAX) {
+    throw clientError(400, `A client name must be ≤ ${CLIENT_NAME_MAX} characters.`, { field: "clientName" });
+  }
+  const priority = oneOf(input.priority, PRIORITIES, "priority", "priority") ?? "normal";
+  let subject = trimmed(input.subject);
+  if (!legacy && !subject) throw clientError(400, "Write a subject.", { field: "subject" });
+  if (subject.length > SUBJECT_MAX) {
+    throw clientError(400, `A subject must be ≤ ${SUBJECT_MAX} characters.`, { field: "subject" });
+  }
 
-export async function closeTicketByHand(sessionId, id, user, rawReason) {
-  const reason = rawReason == null || rawReason === "" ? "done" : String(rawReason);
-  if (!CLOSE_REASONS.includes(reason)) throw clientError(400, "Unknown close reason.", { field: "reason" });
   return withTx(async (db) => {
-    if (!(await lockForOwner(db, sessionId, id, user))) return false;
-    return closeTicket(db, { sessionId, id, userId: user.id, reason, at: Date.now() });
+    const category = await validCategory(db, input.category);
+    let group = null;
+    let msg = null;
+    if (chatId) {
+      group = await taggedGroup(db, sessionId, chatId);
+      if (!group) throw clientError(400, "That group is not in a Group tag.", { code: "group_not_tagged", field: "chatId" });
+    }
+    if (messageId) {
+      msg = (await db.query(MESSAGE_BY_ID, [sessionId, chatId, messageId])).rows[0];
+      if (!msg) throw clientError(400, "That message is not in the chat history.", { code: "unknown_message", field: "messageId" });
+      if (msg.from_me) throw clientError(400, "Pick a message the client sent.", { code: "not_a_client_message", field: "messageId" });
+      const existing = await ticketOfMessage(db, sessionId, chatId, messageId);
+      if (existing) throw clientError(409, `This client message already belongs to TKT-${existing}.`, { code: "already_open" });
+    }
+    if (!subject) subject = subjectFrom(msg?.text || msg?.preview);
+    if (!clientName) clientName = group?.tagName ?? null;
+    const id = await insertTicket(db, {
+      sessionId,
+      tagId: group?.tagId ?? null,
+      chatId: chatId || null,
+      msg,
+      source: "manual",
+      channel,
+      clientName,
+      mt5Login,
+      subject,
+      description,
+      category,
+      priority,
+      userId,
+      at: Date.now(),
+    });
+    if (!id) throw clientError(409, "This client message already has a ticket.", { code: "already_open" });
+    return id;
   });
 }
 
-/** Sets or clears the category. null when the ticket doesn't exist. */
-export async function setCategory(sessionId, id, userId, raw) {
-  const category = raw == null || raw === "" ? null : String(raw).trim();
-  if (category) {
-    const { rowCount } = await pool.query(`SELECT 1 FROM ticket_categories WHERE name = $1`, [category]);
-    if (!rowCount) throw clientError(400, "Pick one of the listed categories.", { field: "category" });
+// ---------- changing ----------
+
+/** done → status. Inside the caller's transaction; `t` is the locked row. */
+export async function closeTicket(db, t, { userId, reason = "done", messageId = null, at }) {
+  await db.query(
+    `UPDATE tickets SET status = 'done', closed_by_user_id = $2, close_reason = $3, closed_message_id = $4,
+                        closed_at = $5, updated_at = $5
+      WHERE id = $1`,
+    [t.id, userId, reason, messageId, at]
+  );
+  await addEvent(db, {
+    ticketId: t.id,
+    sessionId: t.session_id,
+    userId,
+    type: "closed",
+    fromValue: t.status,
+    toValue: "done",
+    note: reason,
+    messageId,
+    at,
+  });
+}
+
+/** Only the employee who opened a ticket, or an admin, may close or reopen it. */
+async function assertOwnerOrAdmin(db, t, user) {
+  if (user.role === "admin" || t.opened_by_user_id === user.id) return;
+  const owner = (await userName(db, t.opened_by_user_id)) ?? "the employee who opened it";
+  throw clientError(403, `Only ${owner} or an admin can close or reopen this ticket.`, { code: "not_your_ticket" });
+}
+
+/**
+ * Changes any of status / priority / category; each changed field writes one
+ * event. Moving to or from done needs the owner or an admin. A priority change
+ * moves the SLA deadline unless the ticket is done. null when not found.
+ */
+export async function updateTicket(sessionId, id, user, patch = {}) {
+  const has = (k) => Object.prototype.hasOwnProperty.call(patch, k);
+  if (!has("status") && !has("priority") && !has("category")) {
+    throw clientError(400, "Nothing to change.", { field: "status" });
   }
-  const at = Date.now();
+  const status = has("status") ? oneOf(patch.status, STATUSES, "status", "status") : null;
+  if (has("status") && !status) throw clientError(400, "Unknown status.", { field: "status" });
+  const reason = oneOf(patch.closeReason, CLOSE_REASONS, "closeReason", "close reason") ?? "done";
+  const priority = has("priority") ? oneOf(patch.priority, PRIORITIES, "priority", "priority") : null;
+  if (has("priority") && !priority) throw clientError(400, "Unknown priority.", { field: "priority" });
+
   return withTx(async (db) => {
-    const { rows } = await db.query(`SELECT category FROM tickets WHERE session_id = $1 AND id = $2 FOR UPDATE`, [
-      sessionId,
-      id,
-    ]);
-    if (!rows[0]) return null;
-    if (rows[0].category !== category) {
-      await db.query(`UPDATE tickets SET category = $3, updated_at = $4 WHERE session_id = $1 AND id = $2`, [
-        sessionId,
-        id,
-        category,
-        at,
-      ]);
-      await addEvent(db, { ticketId: id, sessionId, userId, kind: "category", detail: { category }, at });
+    const { rows } = await db.query(`SELECT * FROM tickets WHERE session_id = $1 AND id = $2 FOR UPDATE`, [sessionId, id]);
+    const t = rows[0];
+    if (!t) return null;
+    const at = Date.now();
+    const ev = (type, fromValue, toValue, note = null) =>
+      addEvent(db, { ticketId: id, sessionId, userId: user.id, type, fromValue, toValue, note, at });
+
+    if (has("category")) {
+      const category = await validCategory(db, patch.category);
+      if (category !== t.category) {
+        await db.query(`UPDATE tickets SET category = $2, updated_at = $3 WHERE id = $1`, [id, category, at]);
+        await ev("category_changed", t.category, category);
+      }
+    }
+    if (priority && priority !== t.priority) {
+      const clientAt = num(t.source_ts) ?? Number(t.opened_at);
+      const due = t.status === "done" ? Number(t.sla_due_at) : await slaDue(db, priority, clientAt);
+      await db.query(`UPDATE tickets SET priority = $2, sla_due_at = $3, updated_at = $4 WHERE id = $1`, [id, priority, due, at]);
+      await ev("priority_changed", t.priority, priority);
+    }
+    if (status && status !== t.status) {
+      if (status === "done") {
+        await assertOwnerOrAdmin(db, t, user);
+        await closeTicket(db, t, { userId: user.id, reason, at });
+      } else if (t.status === "done") {
+        await assertOwnerOrAdmin(db, t, user);
+        await db.query(
+          `UPDATE tickets SET status = $2, closed_by_user_id = NULL, close_reason = NULL, closed_message_id = NULL,
+                              closed_at = NULL, reopen_count = reopen_count + 1, updated_at = $3
+            WHERE id = $1`,
+          [id, status, at]
+        );
+        await ev("reopened", "done", status);
+      } else {
+        await db.query(`UPDATE tickets SET status = $2, updated_at = $3 WHERE id = $1`, [id, status, at]);
+        await ev("status_changed", t.status, status);
+      }
     }
     return true;
   });
@@ -478,7 +624,7 @@ export async function addNote(sessionId, id, userId, raw) {
   if (body.length > NOTE_MAX) throw clientError(400, `A note must be ≤ ${NOTE_MAX} characters.`, { field: "body" });
   const at = Date.now();
   return withTx(async (db) => {
-    const t = await db.query(`SELECT id FROM tickets WHERE session_id = $1 AND id = $2`, [sessionId, id]);
+    const t = await db.query(`SELECT id FROM tickets WHERE session_id = $1 AND id = $2 FOR UPDATE`, [sessionId, id]);
     if (!t.rowCount) return null;
     await db.query(`INSERT INTO ticket_notes (ticket_id, author_user_id, body, created_at) VALUES ($1, $2, $3, $4)`, [
       id,
@@ -486,49 +632,15 @@ export async function addNote(sessionId, id, userId, raw) {
       body,
       at,
     ]);
-    await db.query(`UPDATE tickets SET updated_at = $3 WHERE session_id = $1 AND id = $2`, [sessionId, id, at]);
-    await addEvent(db, { ticketId: id, sessionId, userId, kind: "note", at });
+    await db.query(`UPDATE tickets SET updated_at = $2 WHERE id = $1`, [id, at]);
+    await addEvent(db, { ticketId: id, sessionId, userId, type: "note_added", at });
     return true;
   });
 }
 
-/** The tagged group a chat belongs to: { tagId } or null. */
-export async function taggedGroup(db, sessionId, chatId) {
-  const { rows } = await db.query(
-    `SELECT tag_id, added_at FROM ticket_tag_groups WHERE session_id = $1 AND chat_id = $2`,
-    [sessionId, chatId]
-  );
-  return rows[0] ? { tagId: rows[0].tag_id, addedAt: Number(rows[0].added_at) } : null;
-}
+// ---------- New ticket pickers ----------
 
-/** Opens a ticket by hand on a client message of a tagged group. */
-export async function openTicketByHand(sessionId, userId, input) {
-  const chatId = String(input?.chatId ?? "");
-  const messageId = String(input?.messageId ?? "");
-  if (!chatId || !messageId) throw clientError(400, "Pick a group and a client message.", { field: "messageId" });
-  return withTx(async (db) => {
-    const group = await taggedGroup(db, sessionId, chatId);
-    if (!group) throw clientError(400, "That group is not in a Group tag.", { code: "group_not_tagged" });
-    const { rows } = await db.query(MESSAGE_BY_ID, [sessionId, chatId, messageId]);
-    const msg = rows[0];
-    if (!msg) throw clientError(400, "That message is not in the chat history.", { code: "unknown_message" });
-    if (msg.from_me) throw clientError(400, "Pick a message the client sent.", { code: "not_a_client_message" });
-    const out = await openTicket(db, {
-      sessionId,
-      tagId: group.tagId,
-      msg,
-      userId,
-      source: "manual",
-      at: Date.now(),
-    });
-    if (!out.created) {
-      throw clientError(409, "This client message already has an open ticket.", { code: "already_open" });
-    }
-    return out.id;
-  });
-}
-
-/** Tagged groups for the New ticket picker. */
+/** Tagged groups for the New ticket form. */
 export async function pickerGroups(sessionId) {
   const { rows } = await pool.query(
     `SELECT g.chat_id, COALESCE(NULLIF(c.name, ''), NULLIF(gm.name, ''), g.chat_id) AS name,
@@ -548,12 +660,14 @@ export async function pickerGroups(sessionId) {
   }));
 }
 
-/** The latest client messages of a tagged group, newest first, for the picker. */
+/** The latest client messages of a tagged group, newest first, for the form. */
 export async function pickerMessages(sessionId, chatId) {
   const { rows } = await pool.query(
     `SELECT m.id, COALESCE(NULLIF(m.text, ''), m.preview) AS text, m.ts, ${SENDER_NAME} AS sender_display,
-            EXISTS (SELECT 1 FROM tickets t WHERE t.session_id = m.session_id AND t.chat_id = m.chat_id
-                     AND t.source_message_id = m.id AND t.status = 'open') AS has_open_ticket
+            (EXISTS (SELECT 1 FROM tickets t WHERE t.session_id = m.session_id AND t.chat_id = m.chat_id
+                      AND t.source_message_id = m.id)
+             OR EXISTS (SELECT 1 FROM ticket_messages tm WHERE tm.session_id = m.session_id
+                         AND tm.chat_id = m.chat_id AND tm.message_id = m.id)) AS has_ticket
        FROM messages m ${SENDER_JOINS}
       WHERE m.session_id = $1 AND m.chat_id = $2 AND m.from_me = FALSE
         AND EXISTS (SELECT 1 FROM ticket_tag_groups g WHERE g.session_id = m.session_id AND g.chat_id = m.chat_id)
@@ -566,20 +680,21 @@ export async function pickerMessages(sessionId, chatId) {
     text: r.text || "",
     ts: Number(r.ts),
     senderName: r.sender_display || null,
-    hasOpenTicket: r.has_open_ticket,
+    hasTicket: r.has_ticket,
   }));
 }
 
 // ---------- settings ----------
 
 export async function getSettings() {
-  const [kw, cats] = await Promise.all([
+  const [kw, cats, sla] = await Promise.all([
     pool.query(`SELECT kind, phrase FROM ticket_keywords ORDER BY kind, phrase`),
     pool.query(`SELECT name FROM ticket_categories ORDER BY lower(name)`),
+    slaMinutes(),
   ]);
   const lists = { open: [], close: [], ask: [] };
   for (const r of kw.rows) lists[r.kind].push(r.phrase);
-  return { ...lists, categories: cats.rows.map((r) => r.name) };
+  return { ...lists, categories: cats.rows.map((r) => r.name), sla };
 }
 
 function cleanCategories(raw) {
@@ -599,7 +714,25 @@ function cleanCategories(raw) {
   return out;
 }
 
-/** Replaces the lists given in `input` ({ open?, close?, ask?, categories? }). */
+function cleanSla(raw) {
+  if (raw == null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw clientError(400, "SLA times must be minutes per priority.", { field: "sla" });
+  }
+  const out = {};
+  for (const [priority, value] of Object.entries(raw)) {
+    if (!PRIORITIES.includes(priority)) throw clientError(400, "Unknown priority.", { field: "sla" });
+    const minutes = Number(value);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > SLA_MAX_MINUTES) {
+      throw clientError(400, `SLA times are whole minutes from 1 to ${SLA_MAX_MINUTES} (30 days).`, {
+        field: `sla.${priority}`,
+      });
+    }
+    out[priority] = minutes;
+  }
+  return out;
+}
+
+/** Replaces the lists given in `input` ({ open?, close?, ask?, categories?, sla? }). */
 export async function saveSettings(input) {
   const lists = {};
   for (const kind of KEYWORD_KINDS) {
@@ -612,6 +745,7 @@ export async function saveSettings(input) {
   if (categories && categories.length > LIST_MAX) {
     throw clientError(400, `At most ${LIST_MAX} categories.`, { field: "categories" });
   }
+  const sla = input?.sla === undefined ? undefined : cleanSla(input.sla);
   await withTx(async (db) => {
     for (const [kind, phrases] of Object.entries(lists)) {
       await db.query(`DELETE FROM ticket_keywords WHERE kind = $1`, [kind]);
@@ -620,6 +754,9 @@ export async function saveSettings(input) {
     if (categories) {
       await db.query(`DELETE FROM ticket_categories`);
       await db.query(`INSERT INTO ticket_categories (name) SELECT unnest($1::text[])`, [categories]);
+    }
+    for (const [priority, minutes] of Object.entries(sla ?? {})) {
+      await db.query(`UPDATE ticket_sla SET minutes = $2 WHERE priority = $1`, [priority, minutes]);
     }
   });
   return getSettings();

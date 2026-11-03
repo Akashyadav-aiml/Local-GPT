@@ -5,10 +5,20 @@ import { toast } from "sonner";
 
 import { useAuth } from "@/components/AuthGate";
 import { TicketingAdminNav } from "@/components/ticketing/TicketingAdminNav";
+import { fmtDuration } from "@/components/tickets/TicketBits";
 import { apiFailure } from "@/lib/employees";
-import { getTicketSettings, saveTicketSettings, type TicketSettings } from "@/lib/ticketing";
+import {
+  PRIORITIES,
+  PRIORITY_LABEL,
+  getTicketSettings,
+  saveTicketSettings,
+  type TicketPriority,
+  type TicketSettings,
+} from "@/lib/ticketing";
 
-type Field = keyof TicketSettings;
+type Field = "open" | "close" | "ask";
+const SLA_MAX = 43_200;
+const SLA_DEFAULT: Record<TicketPriority, number> = { urgent: 30, high: 60, normal: 240, low: 1440 };
 
 const FIELDS: { key: Field; title: string; help: string }[] = [
   {
@@ -26,29 +36,35 @@ const FIELDS: { key: Field; title: string; help: string }[] = [
     title: "Asking for information",
     help: "Never opens or closes anything, even with an open or close word in it. Any message ending in \"?\" counts too.",
   },
-  {
-    key: "categories",
-    title: "Categories",
-    help: "The choices in a ticket's Category menu.",
-  },
 ];
 
 const toText = (s: TicketSettings) =>
   Object.fromEntries(FIELDS.map((f) => [f.key, s[f.key].join("\n")])) as Record<Field, string>;
 const toList = (text: string) => text.split("\n").map((l) => l.trim()).filter(Boolean);
+const toSlaText = (s: TicketSettings) =>
+  Object.fromEntries(PRIORITIES.map((p) => [p, String(s.sla?.[p] ?? SLA_DEFAULT[p])])) as Record<TicketPriority, string>;
+/** Whole minutes 1..43200, else null. */
+function slaMinutes(v: string): number | null {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1 && n <= SLA_MAX ? n : null;
+}
 
-/** /ticketing/settings — the phrase lists the ticket engine reads, and the categories. Admins only. */
+/** /ticketing/settings — the phrase lists the ticket engine reads, and the SLA times. Admins only. */
 export default function TicketSettingsPage() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const [text, setText] = useState<Record<Field, string> | null>(null);
+  const [sla, setSla] = useState<Record<TicketPriority, string> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!isAdmin) return;
     getTicketSettings()
-      .then((s) => setText(toText(s)))
+      .then((s) => {
+        setText(toText(s));
+        setSla(toSlaText(s));
+      })
       .catch((e) => setError(apiFailure(e, "Couldn't load the settings.").message));
   }, [isAdmin]);
 
@@ -58,7 +74,13 @@ export default function TicketSettingsPage() {
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
-    if (!text) return;
+    if (!text || !sla) return;
+    const minutes = Object.fromEntries(PRIORITIES.map((p) => [p, slaMinutes(sla[p])])) as Record<TicketPriority, number | null>;
+    const bad = PRIORITIES.find((p) => minutes[p] == null);
+    if (bad) {
+      setError(`${PRIORITY_LABEL[bad]} SLA must be a whole number of minutes from 1 to ${SLA_MAX}.`);
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -66,9 +88,10 @@ export default function TicketSettingsPage() {
         open: toList(text.open),
         close: toList(text.close),
         ask: toList(text.ask),
-        categories: toList(text.categories),
+        sla: minutes as Record<TicketPriority, number>,
       });
       setText(toText(saved));
+      setSla(toSlaText(saved));
       toast.success("Settings saved. The next replies use them.");
     } catch (err) {
       setError(apiFailure(err, "Couldn't save the settings.").message);
@@ -94,11 +117,11 @@ export default function TicketSettingsPage() {
         </div>
       )}
 
-      {!text ? (
+      {!text || !sla ? (
         !error && <div className="h-64 rounded-xl bg-bg-surface border border-border-subtle animate-pulse" aria-hidden />
       ) : (
         <form onSubmit={save}>
-          <div className="grid gap-4 md:grid-cols-2">
+          <div className="grid gap-4 md:grid-cols-3">
             {FIELDS.map((f) => (
               <div key={f.key} className="bg-bg-surface border border-border-subtle rounded-xl p-4">
                 <label htmlFor={`ticket-${f.key}`} className="text-sm font-semibold text-text-primary">
@@ -115,6 +138,43 @@ export default function TicketSettingsPage() {
                 />
               </div>
             ))}
+          </div>
+          <div className="mt-4 bg-bg-surface border border-border-subtle rounded-xl p-4">
+            <h2 className="text-sm font-semibold text-text-primary">SLA times</h2>
+            <p className="text-xs text-text-tertiary mt-1 mb-3">
+              Minutes from when the client wrote (or the ticket opened) until it should be done, by priority. Changes apply
+              to new tickets and priority changes.
+            </p>
+            <div className="grid gap-3 grid-cols-2 md:grid-cols-4">
+              {PRIORITIES.map((p) => {
+                const m = slaMinutes(sla[p]);
+                return (
+                  <div key={p}>
+                    <label htmlFor={`ticket-sla-${p}`} className="block text-xs font-semibold text-text-secondary mb-1">
+                      {PRIORITY_LABEL[p]}
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id={`ticket-sla-${p}`}
+                        type="number"
+                        inputMode="numeric"
+                        min={1}
+                        max={SLA_MAX}
+                        step={1}
+                        value={sla[p]}
+                        onChange={(e) => setSla({ ...sla, [p]: e.target.value })}
+                        aria-invalid={m == null}
+                        className="w-full min-w-0 text-sm tabular-nums rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent"
+                      />
+                      <span className="text-xs text-text-tertiary shrink-0">min</span>
+                    </div>
+                    <p className="mt-1 text-xs text-text-tertiary tabular-nums">
+                      {m == null ? `1 to ${SLA_MAX}` : fmtDuration(m * 60_000)}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
           </div>
           <div className="mt-4 flex justify-end">
             <button

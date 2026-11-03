@@ -2,78 +2,103 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import { CheckCircle2, Ban, MessageSquareQuote, Plus, Ticket as TicketIcon, Users } from "lucide-react";
+import { Plus } from "lucide-react";
 
-import { TagPill } from "@/components/ticketing/TagPill";
 import { NewTicketDialog } from "@/components/tickets/NewTicketDialog";
-import { ago } from "@/components/tickets/TicketBits";
-import {
-  TicketDateRange,
-  dayKey,
-  rangeFor,
-  rangePhrase,
-  type CustomDays,
-  type RangePreset,
-} from "@/components/tickets/TicketDateRange";
+import { dayStartOf } from "@/components/tickets/TicketBits";
+import { TicketDateRange, rangeFor, rangePhrase, type RangePreset } from "@/components/tickets/TicketDateRange";
 import { TicketDrawer } from "@/components/tickets/TicketDrawer";
+import { TicketFilters } from "@/components/tickets/TicketFilters";
+import { TicketStats } from "@/components/tickets/TicketStats";
+import { TicketTable, TicketTableSkeleton } from "@/components/tickets/TicketTable";
 import { apiFailure } from "@/lib/employees";
 import { useSocketEvent } from "@/lib/realtime";
 import {
   TICKETS_CHANGED_EVENT,
   getTicketCounts,
   getTicketingConfig,
+  listTicketOpeners,
   listTickets,
   type Ticket,
-  type TicketCounts,
-  type TicketRange,
-  type TicketView,
+  type TicketPerson,
+  type TicketPriority,
+  type TicketSummary,
+  type TicketTab,
 } from "@/lib/ticketing";
 
-const TABS: { view: TicketView; label: string }[] = [
-  { view: "mine", label: "Open · Mine" },
-  { view: "open", label: "Open · All" },
-  { view: "closed", label: "Done" },
+const TABS: { tab: TicketTab; label: string }[] = [
+  { tab: "mine", label: "My open" },
+  { tab: "open", label: "All open" },
+  { tab: "waiting", label: "Waiting" },
+  { tab: "overdue", label: "Overdue" },
+  { tab: "done", label: "Done" },
 ];
 
+const EMPTY: Record<TicketTab, string> = {
+  mine: "You have no open tickets.",
+  open: "No open tickets.",
+  waiting: "No tickets are waiting on the client or finance.",
+  overdue: "Nothing is past its SLA.",
+  done: "No tickets closed",
+};
+
 /**
- * /tickets — WhatsApp tickets. One opens when an employee replies "checking"
- * from the portal to a client's message in a tagged group, and closes when
- * they reply "done" (or someone presses Done here). Everyone sees every
- * ticket; nothing here ever shows in the chat or is sent to WhatsApp.
+ * /tickets — support tickets. One opens when an employee replies "checking"
+ * from the portal to a client's message in a tagged group, or by hand with
+ * New ticket. Everyone sees every ticket; clients never see any of this.
  */
 export default function TicketsPage() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [canWrite, setCanWrite] = useState(false);
-  const [view, setView] = useState<TicketView>("mine");
+  const [tab, setTab] = useState<TicketTab>("mine");
   const [tickets, setTickets] = useState<Ticket[] | null>(null);
-  const [counts, setCounts] = useState<TicketCounts | null>(null);
+  const [limited, setLimited] = useState(false);
+  const [summary, setSummary] = useState<TicketSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
   const [creating, setCreating] = useState(false);
-  const [, setTick] = useState(0);
-  // Default Today; the open tabs filter on when a ticket opened, Done on when it closed.
-  const [preset, setPreset] = useState<RangePreset>("today");
-  const [custom, setCustom] = useState<CustomDays>(() => {
-    const t = dayKey(new Date());
-    return { from: t, to: t };
-  });
-  // Changes at midnight (the minute tick re-renders), so "Today" rolls over.
-  const today = dayKey(new Date());
-  const range = useMemo(
-    () => rangeFor(preset, custom, new Date()),
-    // `today` is a dependency only so the range rolls over at midnight.
-    [preset, custom.from, custom.to, today]
-  );
+  const [now, setNow] = useState(() => Date.now());
 
-  const load = useCallback(async (v: TicketView, r: TicketRange) => {
+  const [search, setSearch] = useState("");
+  const [q, setQ] = useState("");
+  const [priority, setPriority] = useState<TicketPriority | "">("");
+  const [openedBy, setOpenedBy] = useState<number | null>(null);
+  const [preset, setPreset] = useState<RangePreset>("today");
+  const [openers, setOpeners] = useState<TicketPerson[]>([]);
+
+  // Rolls over at local midnight (the minute tick updates `now`).
+  const dayStart = dayStartOf(now);
+  const range = useMemo(() => rangeFor(preset, dayStart), [preset, dayStart]);
+
+  // Search waits for a pause in typing.
+  useEffect(() => {
+    const id = window.setTimeout(() => setQ(search.trim()), 300);
+    return () => window.clearTimeout(id);
+  }, [search]);
+
+  const seq = useRef(0);
+  const load = useCallback(async () => {
+    const mySeq = ++seq.current;
     try {
-      const [list, c] = await Promise.all([listTickets(v, r), getTicketCounts(r)]);
-      setTickets(list);
-      setCounts(c);
+      const [list, s] = await Promise.all([
+        listTickets(tab, { q, priority: priority || null, openedBy, ...range }),
+        getTicketCounts({ dayStart, ...range }),
+      ]);
+      if (mySeq !== seq.current) return;
+      setTickets(list.tickets);
+      setLimited(list.limited);
+      setSummary(s);
       setError(null);
     } catch (e) {
+      if (mySeq !== seq.current) return;
       setError(apiFailure(e, "Couldn't load the tickets.").message);
     }
+  }, [tab, q, priority, openedBy, range, dayStart]);
+
+  const loadOptions = useCallback(() => {
+    listTicketOpeners()
+      .then(setOpeners)
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -86,22 +111,39 @@ export default function TicketsPage() {
   }, []);
 
   useEffect(() => {
-    if (!enabled) return;
-    setTickets(null);
-    void load(view, range);
-  }, [enabled, view, range, load]);
+    if (enabled) loadOptions();
+  }, [enabled, loadOptions]);
 
-  // Keep "12m ago" honest.
   useEffect(() => {
-    const id = window.setInterval(() => setTick((n) => n + 1), 60_000);
+    if (!enabled) return;
+    void load();
+  }, [enabled, load]);
+
+  // A new tab shows the skeleton; filter changes keep the old rows until the new ones arrive.
+  function chooseTab(t: TicketTab) {
+    if (t === tab) return;
+    setTickets(null);
+    setLimited(false);
+    setTab(t);
+  }
+
+  // Keep times and SLA current.
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 60_000);
     return () => window.clearInterval(id);
   }, []);
 
   const timer = useRef<number | null>(null);
   const reloadSoon = useCallback(() => {
     if (timer.current) window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => void load(view, range), 300);
-  }, [load, view, range]);
+    timer.current = window.setTimeout(() => {
+      setNow(Date.now());
+      void load();
+    }, 300);
+  }, [load]);
+  useEffect(() => () => {
+    if (timer.current) window.clearTimeout(timer.current);
+  }, []);
   useSocketEvent("ticketing:changed", reloadSoon, [reloadSoon]);
   useEffect(() => {
     window.addEventListener(TICKETS_CHANGED_EVENT, reloadSoon);
@@ -117,19 +159,17 @@ export default function TicketsPage() {
     );
   }
 
-  const tabCount = (v: TicketView) => (v === "mine" ? counts?.mine : v === "open" ? counts?.open : counts?.closed);
-  const phrase = rangePhrase(preset, custom);
+  const filtered = Boolean(q || priority || openedBy != null);
+  const emptyText =
+    (tab === "done" ? `${EMPTY.done} ${rangePhrase(preset)}.` : EMPTY[tab]) + (filtered ? " Try clearing the filters." : "");
 
   return (
     <div className="h-full overflow-y-auto bg-bg-base">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
-        <div className="flex items-start justify-between gap-4 flex-wrap mb-5">
-          <div>
+      <div className="max-w-7xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-4">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
             <h1 className="text-2xl font-semibold text-text-primary tracking-tight">Tickets</h1>
-            <p className="text-sm text-text-tertiary mt-1 max-w-2xl">
-              A ticket opens when someone replies &ldquo;checking&rdquo; from the portal to a client&apos;s message in a
-              tagged group, and closes on &ldquo;done&rdquo;. Clients never see any of this.
-            </p>
+            <p className="text-sm text-text-tertiary mt-0.5">Client issues the team is working on. Clients never see this.</p>
           </div>
           {canWrite && (
             <button
@@ -142,77 +182,89 @@ export default function TicketsPage() {
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-3 flex-wrap mb-4">
-          <div role="tablist" aria-label="Tickets" className="inline-flex p-1 rounded-lg bg-bg-surface border border-border-subtle">
-            {TABS.map((t) => {
-              const n = tabCount(t.view);
-              return (
-                <button
-                  key={t.view}
-                  type="button"
-                  role="tab"
-                  aria-selected={view === t.view}
-                  onClick={() => setView(t.view)}
-                  className={clsx(
-                    "px-3 py-1.5 rounded-md text-sm font-medium transition-colors inline-flex items-center gap-1.5",
-                    view === t.view ? "bg-bg-elevated text-text-primary" : "text-text-tertiary hover:text-text-primary"
-                  )}
-                >
-                  {t.label}
-                  {n != null && <span className="text-xs tabular-nums text-text-tertiary">{n}</span>}
-                </button>
-              );
-            })}
+        <TicketStats summary={summary} />
+
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="max-w-full overflow-x-auto">
+            <div role="tablist" aria-label="Tickets" className="inline-flex p-1 rounded-lg bg-bg-surface border border-border-subtle">
+              {TABS.map((t) => {
+                const n = summary?.tabs[t.tab];
+                const active = tab === t.tab;
+                return (
+                  <button
+                    key={t.tab}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => chooseTab(t.tab)}
+                    className={clsx(
+                      "px-2.5 sm:px-3 py-1.5 rounded-md text-sm font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap",
+                      active ? "bg-bg-elevated text-text-primary" : "text-text-tertiary hover:text-text-primary"
+                    )}
+                  >
+                    {t.label}
+                    {n != null && (
+                      <span
+                        className={clsx(
+                          "text-xs tabular-nums",
+                          t.tab === "overdue" && n > 0
+                            ? "font-semibold text-[color-mix(in_srgb,var(--status-offline)_80%,var(--text-primary))]"
+                            : "text-text-tertiary"
+                        )}
+                      >
+                        {n}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <TicketDateRange preset={preset} custom={custom} onPreset={setPreset} onCustom={setCustom} />
+          {tab === "done" && <TicketDateRange value={preset} onChange={setPreset} />}
         </div>
 
-        {view !== "closed" && counts && counts.openBefore > 0 && (
-          <div className="mb-3 flex items-center gap-2 flex-wrap text-sm text-text-secondary">
-            <span>
-              {counts.openBefore} more open ticket{counts.openBefore === 1 ? "" : "s"} opened before this range.
-            </span>
-            <button type="button" onClick={() => setPreset("all")} className="text-text-accent hover:underline">
-              Show all time
-            </button>
-          </div>
-        )}
+        <TicketFilters
+          search={search}
+          onSearch={setSearch}
+          priority={priority}
+          onPriority={setPriority}
+          openedBy={openedBy}
+          onOpenedBy={setOpenedBy}
+          openers={openers}
+        />
 
         {error && (
-          <div className="mb-4 text-sm text-text-accent bg-[var(--gold-hover)] border border-border-subtle rounded-md px-3 py-2">
+          <div
+            role="alert"
+            className="text-sm text-text-primary bg-[color-mix(in_srgb,var(--status-offline)_10%,transparent)] border border-[color-mix(in_srgb,var(--status-offline)_35%,transparent)] rounded-md px-3 py-2"
+          >
             {error}
           </div>
         )}
 
+        {tab === "done" && limited && (
+          <p className="text-xs text-text-tertiary">Showing the latest 200. Narrow the dates or filters to see older ones.</p>
+        )}
+
         {!tickets ? (
-          !error && (
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-hidden>
-              {[0, 1, 2].map((i) => (
-                <div key={i} className="h-[196px] rounded-xl bg-bg-surface border border-border-subtle animate-pulse" />
-              ))}
-            </div>
-          )
+          !error && <TicketTableSkeleton />
         ) : tickets.length === 0 ? (
           <div className="rounded-xl bg-bg-surface border border-border-subtle px-6 py-12 text-center text-sm text-text-tertiary">
-            {view === "mine"
-              ? `No open tickets of yours ${phrase}.`
-              : view === "open"
-                ? `No open tickets ${phrase}.`
-                : `No tickets closed ${phrase}.`}
+            {emptyText}
           </div>
         ) : (
-          <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-            {tickets.map((t) => (
-              <li key={t.id} className="min-w-0">
-                <TicketCard ticket={t} onOpen={() => setOpenId(t.id)} />
-              </li>
-            ))}
-          </ul>
+          <TicketTable tickets={tickets} onOpen={setOpenId} />
         )}
       </div>
 
       {openId != null && (
-        <TicketDrawer id={openId} canWrite={canWrite} onClose={() => setOpenId(null)} onChanged={reloadSoon} />
+        <TicketDrawer
+          key={openId}
+          id={openId}
+          canWrite={canWrite}
+          onClose={() => setOpenId(null)}
+          onChanged={reloadSoon}
+        />
       )}
       {creating && (
         <NewTicketDialog
@@ -221,147 +273,10 @@ export default function TicketsPage() {
             setCreating(false);
             setOpenId(id);
             reloadSoon();
+            loadOptions();
           }}
         />
       )}
     </div>
-  );
-}
-
-function initials(name: string | null | undefined): string {
-  const parts = String(name ?? "").trim().split(/\s+/).filter(Boolean);
-  return (parts.slice(0, 2).map((p) => p[0]!.toUpperCase()).join("") || "?");
-}
-
-// Bold colour per state: gold = open (needs work), green = done, grey = not a ticket.
-const TONE = {
-  open: {
-    label: "Open",
-    band: "bg-text-accent",
-    head: "bg-[color-mix(in_srgb,var(--text-accent)_14%,transparent)]",
-    key: "text-text-accent",
-    pill: "bg-text-accent text-bg-base",
-  },
-  done: {
-    label: "Done",
-    band: "bg-green-500",
-    head: "bg-green-500/15",
-    key: "text-green-500",
-    pill: "bg-green-500 text-white",
-  },
-  notTicket: {
-    label: "Not a ticket",
-    band: "bg-zinc-500",
-    head: "bg-zinc-500/15",
-    key: "text-text-secondary",
-    pill: "bg-zinc-500 text-white",
-  },
-} as const;
-
-/** A punched hole on each side of the tear line, cut out of the card in the page colour. */
-function Notches() {
-  const hole = "absolute top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-bg-base border border-border-subtle";
-  return (
-    <>
-      <span className={clsx(hole, "-left-2.5")} aria-hidden />
-      <span className={clsx(hole, "-right-2.5")} aria-hidden />
-    </>
-  );
-}
-
-/**
- * One ticket, drawn as a ticket: a coloured header with the number and state,
- * the client's message, then a dashed tear line with punched holes and a stub
- * saying who opened it and who closed it.
- */
-function TicketCard({ ticket: t, onOpen }: { ticket: Ticket; onOpen: () => void }) {
-  const notTicket = t.closeReason === "not_a_ticket";
-  const tone = t.status === "open" ? TONE.open : notTicket ? TONE.notTicket : TONE.done;
-  return (
-    <button
-      type="button"
-      onClick={onOpen}
-      className="relative w-full h-full flex flex-col text-left rounded-2xl bg-bg-surface border border-border-subtle shadow-sm overflow-hidden hover:shadow-lg hover:-translate-y-0.5 transition-[box-shadow,transform]"
-    >
-      <span className={clsx("absolute inset-y-0 left-0 w-1.5", tone.band)} aria-hidden />
-
-      <div className={clsx("flex items-center gap-2 pl-5 pr-4 py-3", tone.head)}>
-        <TicketIcon size={18} strokeWidth={2.25} className={clsx("shrink-0", tone.key)} aria-hidden />
-        <span className={clsx("text-lg font-extrabold tracking-tight tabular-nums", tone.key)}>{t.key}</span>
-        <span
-          className={clsx(
-            "ml-auto shrink-0 text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full",
-            tone.pill
-          )}
-        >
-          {tone.label}
-        </span>
-      </div>
-
-      <div className="flex-1 flex flex-col pl-5 pr-4 pt-3">
-        <div className="flex items-center gap-2 min-w-0">
-          {t.tag && <TagPill tag={t.tag} className="max-w-[45%] shrink-0 font-semibold" />}
-          <span className="inline-flex items-center gap-1 min-w-0 text-xs text-text-tertiary">
-            <Users size={12} className="shrink-0" aria-hidden />
-            <span className="truncate">{t.groupName}</span>
-          </span>
-        </div>
-
-        <div className="mt-3 flex-1 rounded-lg bg-bg-base border border-border-subtle px-3 py-2.5 min-w-0">
-          <div className="flex items-center gap-1.5 text-xs text-text-tertiary mb-1 min-w-0">
-            <MessageSquareQuote size={13} className="shrink-0" aria-hidden />
-            <span className="truncate font-semibold text-text-secondary">{t.sourceSenderName ?? "Client"}</span>
-          </div>
-          <p className="text-[15px] font-medium text-text-primary line-clamp-3 break-words">
-            {t.sourceText || <span className="italic font-normal text-text-tertiary">(no text)</span>}
-          </p>
-        </div>
-
-        {t.category && (
-          <span className="mt-3 self-start text-xs font-semibold px-2 py-0.5 rounded-full bg-bg-elevated text-text-secondary">
-            {t.category}
-          </span>
-        )}
-      </div>
-
-      <div className="relative my-3" aria-hidden>
-        <div className="mx-5 border-t-2 border-dashed border-[color-mix(in_srgb,var(--text-primary)_22%,transparent)]" />
-        <Notches />
-      </div>
-
-      <div className="pl-5 pr-4 pb-3.5 space-y-1.5 text-xs">
-        <div className="flex items-center gap-2 min-w-0">
-          <span
-            className={clsx(
-              "w-6 h-6 shrink-0 rounded-full text-[10px] font-bold inline-flex items-center justify-center",
-              tone.pill
-            )}
-            aria-hidden
-          >
-            {initials(t.openedBy?.name)}
-          </span>
-          <span className="min-w-0 truncate text-text-tertiary">
-            Opened by <span className="text-text-primary font-semibold">{t.openedBy?.name ?? "—"}</span>
-          </span>
-          <span className="ml-auto shrink-0 text-text-tertiary">{ago(t.openedAt)}</span>
-        </div>
-        {t.status === "closed" && t.closedAt != null && (
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="w-6 h-6 shrink-0 inline-flex items-center justify-center" aria-hidden>
-              {notTicket ? (
-                <Ban size={15} className="text-text-tertiary" />
-              ) : (
-                <CheckCircle2 size={15} strokeWidth={2.5} className="text-green-500" />
-              )}
-            </span>
-            <span className="min-w-0 truncate text-text-tertiary">
-              {notTicket ? "Not a ticket, by" : "Done by"}{" "}
-              <span className="text-text-primary font-semibold">{t.closedBy?.name ?? "—"}</span>
-            </span>
-            <span className="ml-auto shrink-0 text-text-tertiary">{ago(t.closedAt)}</span>
-          </div>
-        )}
-      </div>
-    </button>
   );
 }

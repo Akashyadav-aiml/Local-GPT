@@ -2,52 +2,98 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import clsx from "clsx";
-import { Ban, CheckCircle2, RotateCcw, Users, X } from "lucide-react";
+import {
+  AlarmClock,
+  ArrowRight,
+  Ban,
+  CheckCircle2,
+  CircleDot,
+  Flag,
+  FolderOpen,
+  Link2,
+  MessageSquareReply,
+  RotateCcw,
+  StickyNote,
+  Ticket as TicketIcon,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { useAuth } from "@/components/AuthGate";
-import { useConfirm } from "@/components/ConfirmDialog";
+import { useConfirm, type ConfirmOptions } from "@/components/ConfirmDialog";
 import { TagPill } from "@/components/ticketing/TagPill";
-import { StatusPill, ago, fullTime } from "@/components/tickets/TicketBits";
+import { PriorityPill, StatusPill, fmtDuration, fullTime } from "@/components/tickets/TicketBits";
 import { apiFailure } from "@/lib/employees";
 import {
+  CHANNEL_LABEL,
+  CLOSE_REASON_LABEL,
+  EVENT_LABEL,
+  PRIORITIES,
+  PRIORITY_LABEL,
+  STATUS_LABEL,
   addTicketNote,
   announceTicketsChanged,
-  closeTicket,
   getTicket,
-  getTicketSettings,
-  reopenTicket,
-  setTicketCategory,
+  updateTicket,
+  type TicketCloseReason,
   type TicketDetail,
   type TicketEvent,
+  type TicketEventType,
+  type TicketPatch,
+  type TicketPriority,
+  type TicketStatus,
 } from "@/lib/ticketing";
 
-const SECTION = "px-5 py-4 border-b border-border-subtle";
-const LABEL = "text-xs font-semibold uppercase tracking-wide text-text-tertiary mb-2";
+const NOTE_MAX = 2000;
+const LABEL = "text-xs font-semibold uppercase tracking-wide text-text-tertiary";
+const SELECT =
+  "w-full text-sm rounded-md bg-bg-base border border-border-subtle text-text-primary px-2.5 py-2 outline-none focus:border-text-accent disabled:opacity-60";
+const BTN =
+  "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm border border-border-subtle text-text-secondary hover:bg-bg-elevated hover:text-text-primary disabled:opacity-50 transition-colors";
+const BTN_PRIMARY =
+  "inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm disabled:opacity-50";
 
-function eventText(e: TicketEvent): string {
-  const who = e.userName ?? "Someone";
-  switch (e.kind) {
-    case "opened":
-      return e.detail?.source === "manual" ? `${who} opened it by hand` : `${who} replied to the client and opened it`;
-    case "joined":
-      return `${who} replied to the client too`;
-    case "closed":
-      return e.detail?.reason === "not_a_ticket"
-        ? `${who} marked it not a ticket`
-        : e.messageId
-          ? `${who} replied "done" and closed it`
-          : `${who} closed it as done`;
-    case "reopened":
-      return `${who} reopened it`;
-    case "category":
-      return e.detail?.category ? `${who} set the category to ${e.detail.category}` : `${who} cleared the category`;
-    case "note":
-      return `${who} added a note`;
-  }
+const EVENT_ICON: Record<TicketEventType, typeof CircleDot> = {
+  opened: TicketIcon,
+  status_changed: CircleDot,
+  priority_changed: Flag,
+  category_changed: FolderOpen,
+  note_added: StickyNote,
+  closed: CheckCircle2,
+  reopened: RotateCcw,
+  sla_breached: AlarmClock,
+  done_ignored: Ban,
+  message_linked: Link2,
+};
+
+/** A from/to value as a label: status / priority codes, close reasons, or category names. */
+function valueLabel(type: TicketEventType, v: string | null): string {
+  if (v == null || v === "") return type === "category_changed" ? "No category" : "—";
+  if (type === "priority_changed") return PRIORITY_LABEL[v as TicketPriority] ?? v;
+  if (type === "category_changed") return v;
+  // sla_breached stores the deadline (epoch ms) it passed.
+  if (type === "sla_breached") return Number.isFinite(Number(v)) ? `Deadline ${fullTime(Number(v))}` : v;
+  return STATUS_LABEL[v as TicketStatus] ?? CLOSE_REASON_LABEL[v as TicketCloseReason] ?? v;
 }
 
-/** One ticket: the client's message, owner, category, notes, timeline, Done / Not a ticket / Reopen. */
+/** The event's `note` as words: the backend stores codes for system notes. */
+function noteLabel(e: TicketEvent): string | null {
+  if (!e.note) return null;
+  if (e.type === "opened") return e.note === "chat" ? "From a “checking” reply" : e.note === "manual" ? "Opened by hand" : e.note;
+  if (e.type === "closed") return e.note === "done" ? null : CLOSE_REASON_LABEL[e.note as TicketCloseReason] ?? e.note;
+  if (e.type === "done_ignored") return null; // the title already says why
+  return e.note;
+}
+
+function eventTitle(e: TicketEvent): string {
+  const who = e.actorName ?? (e.actorId == null ? "System" : "Someone");
+  if (e.type === "done_ignored") return `${who} replied done — ignored (not the owner)`;
+  return EVENT_LABEL[e.type];
+}
+
+type Tab = "activity" | "chat" | "notes";
+
+/** One ticket in a right-side panel: details, edits, status buttons, activity, linked chat and notes. */
 export function TicketDrawer({
   id,
   canWrite,
@@ -60,11 +106,11 @@ export function TicketDrawer({
   onChanged: () => void;
 }) {
   const [data, setData] = useState<TicketDetail | null>(null);
-  const [categories, setCategories] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const { user } = useAuth();
+  const [tab, setTab] = useState<Tab>("activity");
   const [note, setNote] = useState("");
+  const { user } = useAuth();
   const [confirm, confirmDialog] = useConfirm();
   // While the confirmation is up, Escape belongs to it alone.
   const confirmOpen = useRef(false);
@@ -80,9 +126,6 @@ export function TicketDrawer({
 
   useEffect(() => {
     void load();
-    getTicketSettings()
-      .then((s) => setCategories(s.categories))
-      .catch(() => {});
   }, [load]);
 
   useEffect(() => {
@@ -93,232 +136,379 @@ export function TicketDrawer({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  async function run(action: () => Promise<TicketDetail>, done: string, failed: string) {
-    setBusy(true);
-    try {
-      setData(await action());
-      toast.success(done);
-      announceTicketsChanged();
-      onChanged();
-    } catch (e) {
-      toast.error(apiFailure(e, failed).message);
-      await load();
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function notATicket() {
+  async function ask(opts: ConfirmOptions): Promise<boolean> {
     confirmOpen.current = true;
-    let ok = false;
     try {
-      ok = await confirm({
-        title: "Not a ticket?",
-        body: "It closes and is listed under Done as \"Not a ticket\". You can reopen it.",
-        confirmLabel: "Not a ticket",
-      });
+      return await confirm(opts);
     } finally {
       // After this keydown has finished reaching the window listener.
       setTimeout(() => {
         confirmOpen.current = false;
       }, 0);
     }
-    if (ok) await run(() => closeTicket(id, "not_a_ticket"), "Marked not a ticket", "Couldn't change the ticket.");
+  }
+
+  async function run(action: () => Promise<TicketDetail>, done: string, failed: string): Promise<boolean> {
+    setBusy(true);
+    try {
+      setData(await action());
+      toast.success(done);
+      announceTicketsChanged();
+      onChanged();
+      return true;
+    } catch (e) {
+      toast.error(apiFailure(e, failed).message);
+      await load();
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const patch = (p: TicketPatch, done: string, failed = "Couldn't update the ticket.") =>
+    run(() => updateTicket(id, p), done, failed);
+
+  async function closeAs(reason: TicketCloseReason) {
+    const ok = await ask(
+      reason === "done"
+        ? { title: "Close this ticket?", body: "It moves to Done. You can reopen it later.", confirmLabel: "Close ticket" }
+        : {
+            title: "Not a ticket?",
+            body: "It closes and is listed under Done as \u201cNot a ticket\u201d. You can reopen it.",
+            confirmLabel: "Not a ticket",
+          }
+    );
+    if (ok) await patch({ status: "done", closeReason: reason }, reason === "done" ? "Ticket closed" : "Marked not a ticket");
   }
 
   async function addNote(e: React.FormEvent) {
     e.preventDefault();
-    if (!note.trim()) return;
-    await run(() => addTicketNote(id, note), "Note added", "Couldn't add the note.");
-    setNote("");
+    const body = note.trim();
+    if (!body) return;
+    if (await run(() => addTicketNote(id, body), "Note added", "Couldn't add the note.")) setNote("");
   }
 
   const t = data?.ticket;
+  const isDone = t?.status === "done";
+  const waiting = t?.status === "waiting_client" || t?.status === "waiting_finance";
+  const isOwnerOrAdmin = Boolean(user && t && (user.role === "admin" || t.openedBy?.id === user.id));
+  const canClose = canWrite && isOwnerOrAdmin;
+
+  const tabs: { key: Tab; label: string; count?: number }[] = [
+    { key: "activity", label: "Activity" },
+    { key: "chat", label: "Chat", count: data?.messages.length },
+    { key: "notes", label: "Notes", count: data?.notes.length },
+  ];
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-[var(--scrim)]" role="dialog" aria-modal="true" aria-labelledby="ticket-title" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-[var(--scrim)]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="ticket-title"
+      onClick={onClose}
+    >
       <div
-        className="w-full sm:max-w-lg h-full flex flex-col bg-bg-surface border-l border-border-subtle shadow-2xl"
+        className="w-full sm:max-w-xl h-full flex flex-col bg-bg-surface border-l border-border-subtle shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-2 px-5 py-4 border-b border-border-subtle">
-          <h2 id="ticket-title" className="text-base font-semibold text-text-primary tabular-nums">
-            {t?.key ?? "Ticket"}
+        {/* Header */}
+        <div className="px-4 sm:px-5 pt-4 pb-3 border-b border-border-subtle">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-base font-semibold text-text-primary tabular-nums">{t?.key ?? "Ticket"}</span>
+            {t && <StatusPill ticket={t} />}
+            {t && <PriorityPill priority={t.priority} />}
+            <button
+              type="button"
+              onClick={onClose}
+              className="ml-auto p-1.5 rounded-md text-text-tertiary hover:text-text-primary hover:bg-bg-elevated transition-colors"
+              aria-label="Close"
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <h2 id="ticket-title" className="mt-1.5 text-lg font-semibold text-text-primary leading-snug break-words">
+            {t?.subject ?? (error ? "" : "Loading…")}
           </h2>
-          {t && <StatusPill ticket={t} />}
-          {t?.tag && <TagPill tag={t.tag} className="max-w-[140px]" />}
-          <button
-            type="button"
-            onClick={onClose}
-            className="ml-auto p-1.5 rounded-md text-text-tertiary hover:text-text-primary hover:bg-bg-elevated transition-colors"
-            aria-label="Close"
-          >
-            <X size={16} />
-          </button>
+          {t && (
+            <div className="mt-1 flex items-center gap-x-2 gap-y-1 flex-wrap text-sm text-text-secondary min-w-0">
+              {t.clientName && <span className="font-medium text-text-primary">{t.clientName}</span>}
+              {t.mt5Login && <span className="tabular-nums">MT5 {t.mt5Login}</span>}
+              {t.groupName && <span className="truncate max-w-full">{t.groupName}</span>}
+              {t.tag && t.tag.name !== t.clientName && <TagPill tag={t.tag} className="max-w-[160px]" />}
+              <span className="text-xs text-text-tertiary">
+                {t.source === "chat" ? "From chat" : t.channel ? `Manual · ${CHANNEL_LABEL[t.channel]}` : "Manual"}
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto">
           {error && <div className="m-5 text-sm text-status-offline">{error}</div>}
-          {!t ? (
-            !error && <div className="m-5 h-32 rounded-lg bg-bg-elevated animate-pulse" aria-hidden />
+          {!t || !data ? (
+            !error && (
+              <div className="m-5 space-y-3" aria-hidden>
+                <div className="h-24 rounded-lg bg-bg-elevated animate-pulse" />
+                <div className="h-40 rounded-lg bg-bg-elevated animate-pulse" />
+              </div>
+            )
           ) : (
             <>
-              <section className={SECTION}>
-                <div className={LABEL}>Client message</div>
-                <div className="rounded-lg bg-bg-base border border-border-subtle px-3 py-2.5">
-                  <div className="flex items-center gap-2 text-xs text-text-tertiary mb-1">
-                    <span className="font-medium text-text-secondary">{t.sourceSenderName ?? "Client"}</span>
-                    {t.sourceTs != null && <span>{fullTime(t.sourceTs)}</span>}
-                  </div>
-                  <p className="text-sm text-text-primary whitespace-pre-wrap break-words">
-                    {t.sourceText || <span className="italic text-text-tertiary">(no text)</span>}
-                  </p>
-                </div>
-                <div className="mt-2 flex items-center gap-1.5 text-xs text-text-tertiary min-w-0">
-                  <Users size={12} className="shrink-0" aria-hidden />
-                  <span className="truncate">{t.groupName}</span>
-                </div>
-              </section>
-
-              <section className={clsx(SECTION, "grid grid-cols-2 gap-4 text-sm")}>
+              {/* Editable fields */}
+              <section className="px-4 sm:px-5 py-4 border-b border-border-subtle grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <div className={LABEL}>Opened by</div>
-                  <div className="text-text-primary font-medium">{t.openedBy?.name ?? "—"}</div>
-                  <div className="text-xs text-text-tertiary" title={fullTime(t.openedAt)}>
-                    {ago(t.openedAt)} · {t.source === "manual" ? "by hand" : "from a reply"}
-                  </div>
-                </div>
-                <div>
-                  <div className={LABEL}>{t.status === "open" ? "Status" : t.closeReason === "not_a_ticket" ? "Not a ticket" : "Done by"}</div>
-                  {t.status === "open" ? (
-                    <div className="text-text-primary font-medium">Open</div>
-                  ) : (
-                    <>
-                      <div className="text-text-primary font-medium">{t.closedBy?.name ?? "—"}</div>
-                      {t.closedAt != null && (
-                        <div className="text-xs text-text-tertiary" title={fullTime(t.closedAt)}>
-                          {ago(t.closedAt)}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-                <div className="col-span-2">
-                  <label htmlFor="ticket-category" className={LABEL + " block"}>
-                    Category
+                  <label htmlFor="ticket-status" className={clsx(LABEL, "block mb-1.5")}>
+                    Status
                   </label>
                   <select
-                    id="ticket-category"
-                    value={t.category ?? ""}
-                    disabled={!canWrite || busy}
-                    onChange={(e) =>
-                      void run(
-                        () => setTicketCategory(id, e.target.value || null),
-                        "Category saved",
-                        "Couldn't save the category."
-                      )
-                    }
-                    className="w-full text-sm rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent disabled:opacity-60"
+                    id="ticket-status"
+                    value={t.status}
+                    disabled={!canWrite || busy || isDone}
+                    onChange={(e) => {
+                      const s = e.target.value as TicketStatus;
+                      void patch({ status: s }, `Status: ${STATUS_LABEL[s]}`);
+                    }}
+                    className={SELECT}
                   >
-                    <option value="">No category</option>
-                    {[...new Set([...(t.category ? [t.category] : []), ...categories])].map((c) => (
-                      <option key={c} value={c}>
-                        {c}
+                    {isDone && <option value="done">{STATUS_LABEL.done}</option>}
+                    {(["open", "waiting_client", "waiting_finance"] as const).map((s) => (
+                      <option key={s} value={s}>
+                        {STATUS_LABEL[s]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="ticket-priority" className={clsx(LABEL, "block mb-1.5")}>
+                    Priority
+                  </label>
+                  <select
+                    id="ticket-priority"
+                    value={t.priority}
+                    disabled={!canWrite || busy}
+                    onChange={(e) => {
+                      const p = e.target.value as TicketPriority;
+                      void patch({ priority: p }, `Priority: ${PRIORITY_LABEL[p]}`);
+                    }}
+                    className={SELECT}
+                  >
+                    {PRIORITIES.map((p) => (
+                      <option key={p} value={p}>
+                        {PRIORITY_LABEL[p]}
                       </option>
                     ))}
                   </select>
                 </div>
               </section>
 
-              {canWrite && user && user.role !== "admin" && t.openedBy?.id !== user.id ? (
-                <section className={clsx(SECTION, "text-sm text-text-tertiary")}>
-                  Only {t.openedBy?.name ?? "the employee who opened it"} or an admin can{" "}
-                  {t.status === "open" ? "close" : "reopen"} this ticket.
-                </section>
-              ) : canWrite && (
-                <section className={clsx(SECTION, "flex flex-wrap gap-2")}>
-                  {t.status === "open" ? (
-                    <>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void run(() => closeTicket(id, "done"), "Ticket done", "Couldn't close the ticket.")}
-                        className="inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm disabled:opacity-50"
-                      >
-                        <CheckCircle2 size={15} /> Done
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={notATicket}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm border border-border-subtle text-text-secondary hover:bg-bg-elevated hover:text-text-primary disabled:opacity-50"
-                      >
-                        <Ban size={15} /> Not a ticket
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void run(() => reopenTicket(id), "Ticket reopened", "Couldn't reopen the ticket.")}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm border border-border-subtle text-text-secondary hover:bg-bg-elevated hover:text-text-primary disabled:opacity-50"
-                    >
-                      <RotateCcw size={15} /> Reopen
-                    </button>
+              {/* Actions */}
+              {canWrite && (
+                <section className="px-4 sm:px-5 py-3 border-b border-border-subtle">
+                  <div className="flex flex-wrap gap-2">
+                    {isDone ? (
+                      canClose && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void patch({ status: "open" }, "Ticket reopened", "Couldn't reopen the ticket.")}
+                          className={BTN}
+                        >
+                          <RotateCcw size={15} /> Reopen
+                        </button>
+                      )
+                    ) : (
+                      <>
+                        {canClose && (
+                          <button type="button" disabled={busy} onClick={() => void closeAs("done")} className={BTN_PRIMARY}>
+                            <CheckCircle2 size={15} /> Close ticket
+                          </button>
+                        )}
+                        {t.status !== "waiting_client" && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void patch({ status: "waiting_client" }, "Waiting on client")}
+                            className={BTN}
+                          >
+                            Waiting on client
+                          </button>
+                        )}
+                        {t.status !== "waiting_finance" && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void patch({ status: "waiting_finance" }, "Waiting on finance")}
+                            className={BTN}
+                          >
+                            Waiting on finance
+                          </button>
+                        )}
+                        {waiting && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void patch({ status: "open" }, "Back to open")}
+                            className={BTN}
+                          >
+                            <RotateCcw size={15} /> Back to open
+                          </button>
+                        )}
+                        {canClose && (
+                          <button type="button" disabled={busy} onClick={() => void closeAs("not_a_ticket")} className={BTN}>
+                            <Ban size={15} /> Not a ticket
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  {!canClose && (
+                    <p className="mt-2 text-xs text-text-tertiary">
+                      Only {t.openedBy?.name ?? "the employee who opened it"} or an admin can {isDone ? "reopen" : "close"} this
+                      ticket.
+                    </p>
                   )}
                 </section>
               )}
 
-              <section className={SECTION}>
-                <div className={LABEL}>Notes · only the team sees these</div>
-                {data.notes.length === 0 ? (
-                  <p className="text-sm text-text-tertiary">No notes yet.</p>
-                ) : (
-                  <ul className="space-y-2">
-                    {data.notes.map((n) => (
-                      <li key={n.id} className="rounded-lg bg-bg-base border border-border-subtle px-3 py-2">
-                        <div className="text-xs text-text-tertiary mb-0.5">
-                          <span className="font-medium text-text-secondary">{n.authorName ?? "—"}</span> · {ago(n.at)}
-                        </div>
-                        <p className="text-sm text-text-primary whitespace-pre-wrap break-words">{n.body}</p>
-                      </li>
-                    ))}
-                  </ul>
+              {/* Read-only facts */}
+              <section className="px-4 sm:px-5 py-4 border-b border-border-subtle">
+                <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
+                  <Fact label="Opened by">{t.openedBy?.name ?? "—"}</Fact>
+                  <Fact label="Opened at">{fullTime(t.openedAt)}</Fact>
+                  <Fact label={"Time to reply \u201cchecking\u201d"}>
+                    {t.source === "chat" && t.replyMs != null ? fmtDuration(t.replyMs) : "—"}
+                  </Fact>
+                  {isDone && (
+                    <Fact label={t.closeReason === "not_a_ticket" ? "Marked not a ticket by" : "Closed by"}>
+                      {t.closedBy?.name ?? "—"}
+                      {t.closedAt != null && <div className="text-xs text-text-tertiary">{fullTime(t.closedAt)}</div>}
+                    </Fact>
+                  )}
+                  {t.reopenCount > 0 && (
+                    <Fact label="Reopened">
+                      {t.reopenCount} time{t.reopenCount === 1 ? "" : "s"}
+                    </Fact>
+                  )}
+                </dl>
+
+                {(t.sourceText || t.sourceSenderName) && (
+                  <div className="mt-4">
+                    <div className={clsx(LABEL, "mb-1.5")}>Client&apos;s message</div>
+                    <div className="rounded-lg bg-bg-base border border-border-subtle px-3 py-2.5">
+                      <div className="flex items-center gap-2 text-xs text-text-tertiary mb-1">
+                        <span className="font-medium text-text-secondary">{t.sourceSenderName ?? "Client"}</span>
+                        <span>{fullTime(t.clientMessageAt)}</span>
+                      </div>
+                      <p className="text-sm text-text-primary whitespace-pre-wrap break-words">
+                        {t.sourceText || <span className="italic text-text-tertiary">(media)</span>}
+                      </p>
+                    </div>
+                  </div>
                 )}
-                {canWrite && (
-                  <form onSubmit={addNote} className="mt-3 flex gap-2 items-end">
-                    <textarea
-                      value={note}
-                      onChange={(e) => setNote(e.target.value.slice(0, 2000))}
-                      rows={2}
-                      placeholder="Add an internal note"
-                      aria-label="Internal note"
-                      className="flex-1 resize-none text-sm rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent placeholder:text-text-disabled"
-                    />
-                    <button
-                      type="submit"
-                      disabled={busy || !note.trim()}
-                      className="px-3 py-2 rounded-lg text-sm bg-text-accent hover:opacity-90 text-bg-base font-semibold disabled:opacity-50"
-                    >
-                      Add
-                    </button>
-                  </form>
+                {t.description && (
+                  <div className="mt-4">
+                    <div className={clsx(LABEL, "mb-1.5")}>Details</div>
+                    <p className="text-sm text-text-primary whitespace-pre-wrap break-words">{t.description}</p>
+                  </div>
                 )}
               </section>
 
-              <section className="px-5 py-4">
-                <div className={LABEL}>Timeline</div>
-                <ol className="space-y-2.5">
-                  {data.events.map((e) => (
-                    <li key={e.id} className="flex gap-2.5 text-sm">
-                      <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-text-tertiary shrink-0" aria-hidden />
-                      <span className="min-w-0">
-                        <span className="text-text-primary">{eventText(e)}</span>
-                        <span className="block text-xs text-text-tertiary">{fullTime(e.at)}</span>
-                      </span>
-                    </li>
+              {/* Tabs */}
+              <div role="tablist" aria-label="Ticket history" className="flex gap-1 px-4 sm:px-5 pt-3 border-b border-border-subtle">
+                {tabs.map((x) => (
+                  <button
+                    key={x.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === x.key}
+                    onClick={() => setTab(x.key)}
+                    className={clsx(
+                      "px-3 py-2 -mb-px text-sm font-medium border-b-2 transition-colors inline-flex items-center gap-1.5",
+                      tab === x.key
+                        ? "border-text-accent text-text-primary"
+                        : "border-transparent text-text-tertiary hover:text-text-primary"
+                    )}
+                  >
+                    {x.label}
+                    {x.count != null && x.count > 0 && <span className="text-xs tabular-nums text-text-tertiary">{x.count}</span>}
+                  </button>
+                ))}
+              </div>
+
+              <section className="px-4 sm:px-5 py-4" role="tabpanel">
+                {tab === "activity" && <Activity events={data.events} />}
+                {tab === "chat" &&
+                  (data.messages.length === 0 ? (
+                    <p className="text-sm text-text-tertiary">No chat messages are linked to this ticket.</p>
+                  ) : (
+                    <ol className="space-y-2.5">
+                      {data.messages.map((m) => {
+                        const reply = m.role === "reply";
+                        return (
+                          <li key={m.id} className={clsx("flex", reply ? "justify-end" : "justify-start")}>
+                            <div
+                              className={clsx(
+                                "max-w-[85%] rounded-lg px-3 py-2 border",
+                                reply
+                                  ? "bg-[color-mix(in_srgb,var(--text-accent)_10%,var(--bg-surface))] border-[color-mix(in_srgb,var(--text-accent)_30%,transparent)]"
+                                  : "bg-bg-base border-border-subtle"
+                              )}
+                            >
+                              <div className="flex items-center gap-2 text-xs text-text-tertiary mb-0.5">
+                                <span className="font-medium text-text-secondary truncate">
+                                  {m.senderName ?? (reply ? "Team" : "Client")}
+                                </span>
+                                <span className="shrink-0">{fullTime(m.ts)}</span>
+                              </div>
+                              <p className="text-sm text-text-primary whitespace-pre-wrap break-words">
+                                {m.text || <span className="italic text-text-tertiary">(media)</span>}
+                              </p>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ol>
                   ))}
-                </ol>
+                {tab === "notes" && (
+                  <>
+                    <p className="text-xs text-text-tertiary mb-3">Only the team sees these.</p>
+                    {data.notes.length === 0 ? (
+                      <p className="text-sm text-text-tertiary">No notes yet.</p>
+                    ) : (
+                      <ul className="space-y-2">
+                        {data.notes.map((n) => (
+                          <li key={n.id} className="rounded-lg bg-bg-base border border-border-subtle px-3 py-2">
+                            <div className="text-xs text-text-tertiary mb-0.5">
+                              <span className="font-medium text-text-secondary">{n.authorName ?? "—"}</span> · {fullTime(n.at)}
+                            </div>
+                            <p className="text-sm text-text-primary whitespace-pre-wrap break-words">{n.body}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {canWrite && (
+                      <form onSubmit={addNote} className="mt-3">
+                        <textarea
+                          value={note}
+                          onChange={(e) => setNote(e.target.value.slice(0, NOTE_MAX))}
+                          rows={3}
+                          maxLength={NOTE_MAX}
+                          placeholder="Add an internal note"
+                          aria-label="Internal note"
+                          className="w-full resize-y text-sm rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent placeholder:text-text-disabled"
+                        />
+                        <div className="mt-2 flex items-center justify-between gap-2">
+                          <span className="text-xs tabular-nums text-text-tertiary">
+                            {note.length}/{NOTE_MAX}
+                          </span>
+                          <button type="submit" disabled={busy || !note.trim()} className={BTN_PRIMARY}>
+                            Add note
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </>
+                )}
               </section>
             </>
           )}
@@ -326,5 +516,63 @@ export function TicketDrawer({
         {confirmDialog}
       </div>
     </div>
+  );
+}
+
+function Fact({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <dt className={clsx(LABEL, "mb-0.5")}>{label}</dt>
+      <dd className="text-text-primary break-words">{children}</dd>
+    </div>
+  );
+}
+
+function Activity({ events }: { events: TicketEvent[] }) {
+  if (events.length === 0) return <p className="text-sm text-text-tertiary">No activity yet.</p>;
+  return (
+    <ol className="space-y-3">
+      {events.map((e) => {
+        const Icon = EVENT_ICON[e.type] ?? CircleDot;
+        const showValues = e.fromValue != null || e.toValue != null;
+        const alert = e.type === "sla_breached" || e.type === "done_ignored";
+        return (
+          <li key={e.id} className="flex gap-3 text-sm">
+            <span
+              className={clsx(
+                "mt-0.5 w-7 h-7 shrink-0 rounded-full border flex items-center justify-center",
+                alert
+                  ? "text-[color-mix(in_srgb,var(--status-offline)_80%,var(--text-primary))] border-[color-mix(in_srgb,var(--status-offline)_35%,transparent)] bg-[color-mix(in_srgb,var(--status-offline)_10%,transparent)]"
+                  : "text-text-tertiary border-border-subtle bg-bg-base"
+              )}
+              aria-hidden
+            >
+              <Icon size={14} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-text-primary font-medium">{eventTitle(e)}</div>
+              {showValues && (
+                <div className="mt-0.5 flex items-center gap-1.5 flex-wrap text-text-secondary">
+                  {e.fromValue != null && <span>{valueLabel(e.type, e.fromValue)}</span>}
+                  {e.fromValue != null && <ArrowRight size={12} className="text-text-tertiary" aria-hidden />}
+                  <span>{valueLabel(e.type, e.toValue)}</span>
+                </div>
+              )}
+              {noteLabel(e) && <p className="mt-0.5 text-text-secondary whitespace-pre-wrap break-words">{noteLabel(e)}</p>}
+              <div className="mt-0.5 text-xs text-text-tertiary flex items-center gap-1.5 flex-wrap">
+                {e.type !== "done_ignored" && <span>{e.actorName ?? (e.actorId == null ? "System" : "Someone")}</span>}
+                {e.type !== "done_ignored" && <span aria-hidden>·</span>}
+                <span>{fullTime(e.at)}</span>
+                {e.messageId && e.type !== "message_linked" && (
+                  <span className="inline-flex items-center gap-1">
+                    · <MessageSquareReply size={11} aria-hidden /> from a chat reply
+                  </span>
+                )}
+              </div>
+            </div>
+          </li>
+        );
+      })}
+    </ol>
   );
 }

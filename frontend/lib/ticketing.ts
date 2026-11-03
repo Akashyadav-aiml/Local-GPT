@@ -1,6 +1,6 @@
-// Ticketing API client (backend/src/ticketing): tickets opened and closed by
-// employees' portal replies in tagged groups, plus the admin Group tags and
-// Settings.
+// Ticketing API client (backend/src/ticketing): support tickets (opened by a
+// "checking" reply in a tagged group or by hand), plus the admin Group tags
+// and Settings.
 import { deleteJSON, getJSON, patchJSON, postJSON, putJSON } from "./api";
 import type { EmployeeRoleColor } from "./types";
 
@@ -26,54 +26,179 @@ export type TicketingConfig = { enabled: boolean; canAdmin: boolean; canWrite: b
 
 // ---------- tickets ----------
 
-export type TicketView = "mine" | "open" | "closed";
+export type TicketStatus = "open" | "waiting_client" | "waiting_finance" | "done";
+export type TicketPriority = "urgent" | "high" | "normal" | "low";
+/** How a manual ticket came in; null on chat tickets. */
+export type TicketChannel = "phone" | "email" | "tagged_group" | "internal";
+/** chat = opened by a "checking" reply in a tagged group; manual = New ticket form or the chat menu. */
+export type TicketSource = "chat" | "manual";
+export type TicketCloseReason = "done" | "not_a_ticket";
+export type TicketTab = "mine" | "open" | "waiting" | "overdue" | "done";
+export type TicketEventType =
+  | "opened"
+  | "status_changed"
+  | "priority_changed"
+  | "category_changed"
+  | "note_added"
+  | "closed"
+  | "reopened"
+  | "sla_breached"
+  | "done_ignored"
+  | "message_linked";
 export type TicketPerson = { id: number; name: string };
 
+/** Times are epoch ms. */
 export type Ticket = {
   id: number;
   /** "TKT-12" */
   key: string;
-  chatId: string;
-  groupName: string;
+  source: TicketSource;
+  channel: TicketChannel | null;
+  /** The WhatsApp group; null for phone / email / internal tickets. */
+  chatId: string | null;
+  groupName: string | null;
   tag: { id: number; name: string; color: TagColor } | null;
-  sourceMessageId: string;
-  sourceSender: string | null;
-  /** The client's WhatsApp name when the ticket opened. */
+  clientName: string | null;
+  mt5Login: string | null;
+  subject: string;
+  description: string | null;
+  category: string | null;
+  priority: TicketPriority;
+  status: TicketStatus;
+  closeReason: TicketCloseReason | null;
+  /** The client chat message that triggered it. */
+  sourceMessageId: string | null;
+  /** The client's WhatsApp name. */
   sourceSenderName: string | null;
   /** A copy of the client's message; survives a message purge. */
   sourceText: string | null;
-  sourceTs: number | null;
-  status: "open" | "closed";
-  /** auto = opened by a "checking" reply; manual = New ticket. */
-  source: "auto" | "manual";
-  category: string | null;
+  /** The client's message time (manual without a message: the opened time). */
+  clientMessageAt: number;
+  /** The owner; never changes. */
   openedBy: TicketPerson | null;
   openedAt: number;
   closedBy: TicketPerson | null;
-  closeReason: "done" | "not_a_ticket" | null;
   closedAt: number | null;
+  slaDueAt: number;
+  reopenCount: number;
+  /** Chat tickets: time to reply "checking" (openedAt - clientMessageAt); else null. */
+  replyMs: number | null;
+  createdAt: number;
   updatedAt: number;
 };
 
 export type TicketEvent = {
   id: number;
-  kind: "opened" | "joined" | "closed" | "reopened" | "category" | "note";
-  userId: number | null;
-  userName: string | null;
+  type: TicketEventType;
+  /** null = the system (e.g. sla_breached). */
+  actorId: number | null;
+  actorName: string | null;
+  /** Status / priority codes or category names. */
+  fromValue: string | null;
+  toValue: string | null;
+  note: string | null;
   messageId: string | null;
-  detail: { source?: "auto" | "manual"; reason?: "done" | "not_a_ticket"; category?: string | null } | null;
   at: number;
 };
 
+/** A chat message linked to the ticket; `text` is "" for media. */
+export type TicketMessage = {
+  id: string;
+  chatId: string;
+  text: string;
+  ts: number;
+  fromMe: boolean;
+  senderName: string | null;
+  role: "client" | "reply";
+};
+
 export type TicketNote = { id: number; body: string; authorId: number | null; authorName: string | null; at: number };
-export type TicketDetail = { ticket: Ticket; events: TicketEvent[]; notes: TicketNote[] };
-/** Counts for a range: still-open tickets opened in it (`open`, `mine`), tickets closed in it, and older open ones. */
-export type TicketCounts = { open: number; mine: number; closed: number; openBefore: number };
-/** Epoch ms, `from` inclusive, `to` exclusive; null = open-ended. */
+/** events newest first; messages and notes oldest first. */
+export type TicketDetail = { ticket: Ticket; events: TicketEvent[]; messages: TicketMessage[]; notes: TicketNote[] };
+
+/** Epoch ms, `from` inclusive, `to` exclusive; null = open-ended. Applies to the Done tab only (by closedAt). */
 export type TicketRange = { from: number | null; to: number | null };
+export type TicketFilters = {
+  /** Ticket no, client name, MT5 login or subject. */
+  q?: string;
+  priority?: TicketPriority | null;
+  category?: string | null;
+  /** User id. */
+  openedBy?: number | null;
+} & Partial<TicketRange>;
+export type TicketList = { tickets: Ticket[]; /** Done: more than the latest 200 exist. */ limited: boolean };
+
+export type TicketSummary = {
+  openNow: number;
+  pastSla: number;
+  /** waiting_client + waiting_finance */
+  waiting: number;
+  /** Since dayStart; null when there were none. */
+  avgReplyMs: number | null;
+  closedToday: number;
+  /** My not-done tickets (the sidebar badge). */
+  mine: number;
+  tabs: Record<TicketTab, number>;
+};
+
+export type NewTicketInput = {
+  channel: TicketChannel;
+  subject: string;
+  clientName?: string;
+  mt5Login?: string;
+  /** Required for tagged_group. */
+  chatId?: string;
+  /** Links a client message of that group. */
+  messageId?: string;
+  description?: string;
+  category?: string;
+  priority?: TicketPriority;
+};
+export type TicketPatch = {
+  status?: TicketStatus;
+  /** With status done; default done. */
+  closeReason?: TicketCloseReason;
+  priority?: TicketPriority;
+  /** null clears it. */
+  category?: string | null;
+};
+
 export type PickerGroup = { chatId: string; name: string; tag: { id: number; name: string; color: TagColor } };
-export type PickerMessage = { id: string; text: string; ts: number; senderName: string | null; hasOpenTicket: boolean };
-export type TicketSettings = { open: string[]; close: string[]; ask: string[]; categories: string[] };
+export type PickerMessage = { id: string; text: string; ts: number; senderName: string | null; hasTicket: boolean };
+/** SLA per priority, in minutes (1..43200). */
+export type TicketSla = Record<TicketPriority, number>;
+export type TicketSettings = { open: string[]; close: string[]; ask: string[]; categories: string[]; sla: TicketSla };
+
+// Labels (plain data; components own the styling).
+export const STATUSES: TicketStatus[] = ["open", "waiting_client", "waiting_finance", "done"];
+export const PRIORITIES: TicketPriority[] = ["urgent", "high", "normal", "low"];
+export const CHANNELS: TicketChannel[] = ["phone", "email", "tagged_group", "internal"];
+export const STATUS_LABEL: Record<TicketStatus, string> = {
+  open: "Open",
+  waiting_client: "Waiting on client",
+  waiting_finance: "Waiting on finance",
+  done: "Done",
+};
+export const PRIORITY_LABEL: Record<TicketPriority, string> = { urgent: "Urgent", high: "High", normal: "Normal", low: "Low" };
+export const CHANNEL_LABEL: Record<TicketChannel, string> = {
+  phone: "Phone call",
+  email: "Email",
+  tagged_group: "Tagged group",
+  internal: "Internal request",
+};
+export const CLOSE_REASON_LABEL: Record<TicketCloseReason, string> = { done: "Done", not_a_ticket: "Not a ticket" };
+export const EVENT_LABEL: Record<TicketEventType, string> = {
+  opened: "Opened",
+  status_changed: "Status changed",
+  priority_changed: "Priority changed",
+  category_changed: "Category changed",
+  note_added: "Note added",
+  closed: "Closed",
+  reopened: "Reopened",
+  sla_breached: "SLA deadline passed",
+  done_ignored: "\"Done\" reply ignored",
+  message_linked: "Message linked",
+};
 
 /** Fired in this tab after a ticket change so the sidebar badge refreshes at once. */
 export const TICKETS_CHANGED_EVENT = "ticketing:local-change";
@@ -81,40 +206,58 @@ export function announceTicketsChanged() {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(TICKETS_CHANGED_EVENT));
 }
 
-const rangeQuery = (r?: TicketRange) =>
-  `${r?.from != null ? `&from=${r.from}` : ""}${r?.to != null ? `&to=${r.to}` : ""}`;
-
-/** Open tabs filter on when a ticket opened, Done on when it closed. */
-export async function listTickets(view: TicketView, range?: TicketRange): Promise<Ticket[]> {
-  const path = `/api/ticketing/tickets?view=${view}${rangeQuery(range)}`;
-  return (await getJSON<{ tickets: Ticket[] }>(path, { noStore: true })).tickets;
+function query(params: Record<string, string | number | null | undefined>): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v != null && v !== "") q.set(k, String(v));
+  const s = q.toString();
+  return s ? `?${s}` : "";
 }
 
-/** No range = all time (the sidebar badge). */
-export function getTicketCounts(range?: TicketRange) {
-  return getJSON<TicketCounts>(`/api/ticketing/tickets/counts?${rangeQuery(range).slice(1)}`, { noStore: true });
+/** Server-sorted. `from`/`to` only apply to the Done tab. */
+export function listTickets(tab: TicketTab, filters: TicketFilters = {}) {
+  const path = `/api/ticketing/tickets${query({
+    tab,
+    q: filters.q?.trim(),
+    priority: filters.priority,
+    category: filters.category,
+    openedBy: filters.openedBy,
+    from: tab === "done" ? filters.from : null,
+    to: tab === "done" ? filters.to : null,
+  })}`;
+  return getJSON<TicketList>(path, { noStore: true });
+}
+
+/**
+ * GET /tickets/summary. `dayStart` = the browser's local midnight (avgReplyMs,
+ * closedToday); `from`/`to` only affect `tabs.done`. No args = the sidebar badge (`.mine`).
+ */
+export function getTicketCounts(opts: { dayStart?: number } & Partial<TicketRange> = {}) {
+  const path = `/api/ticketing/tickets/summary${query({ dayStart: opts.dayStart, from: opts.from, to: opts.to })}`;
+  return getJSON<TicketSummary>(path, { noStore: true });
+}
+
+/** Everyone who opened a ticket (the "Opened by" filter). */
+export async function listTicketOpeners(): Promise<TicketPerson[]> {
+  return (await getJSON<{ users: TicketPerson[] }>("/api/ticketing/tickets/openers", { noStore: true })).users;
 }
 
 export function getTicket(id: number) {
   return getJSON<TicketDetail>(`/api/ticketing/tickets/${id}`, { noStore: true });
 }
 
-/** 409 `already_open` when that client message already has an open ticket. */
+/** The New ticket form. 400 with `field` on bad input; 409 `already_open` when the message has a ticket. */
+export function createTicket(input: NewTicketInput) {
+  return postJSON<TicketDetail>("/api/ticketing/tickets", input);
+}
+
+/** The chat menu's "Open ticket". 409 `already_open` when that client message already belongs to a ticket. */
 export function openTicket(input: { chatId: string; messageId: string }) {
   return postJSON<TicketDetail>("/api/ticketing/tickets", input);
 }
 
-export function closeTicket(id: number, reason: "done" | "not_a_ticket") {
-  return postJSON<TicketDetail>(`/api/ticketing/tickets/${id}/close`, { reason });
-}
-
-export function reopenTicket(id: number) {
-  return postJSON<TicketDetail>(`/api/ticketing/tickets/${id}/reopen`, {});
-}
-
-/** null clears it. */
-export function setTicketCategory(id: number, category: string | null) {
-  return patchJSON<TicketDetail>(`/api/ticketing/tickets/${id}`, { category });
+/** Done / reopen: owner or admin only (403 `not_your_ticket`); open ↔ waiting: any writer. */
+export function updateTicket(id: number, patch: TicketPatch) {
+  return patchJSON<TicketDetail>(`/api/ticketing/tickets/${id}`, patch);
 }
 
 export function addTicketNote(id: number, body: string) {
@@ -157,7 +300,7 @@ export function getTicketSettings() {
   return getJSON<TicketSettings>("/api/ticketing/settings", { noStore: true });
 }
 
-/** Admin: replaces any of the four lists. */
+/** Admin: replaces any of the lists and/or SLA minutes. */
 export function saveTicketSettings(input: Partial<TicketSettings>) {
   return putJSON<TicketSettings>("/api/ticketing/settings", input);
 }

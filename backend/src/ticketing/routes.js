@@ -5,21 +5,22 @@
 //   GET    /config                       { enabled, canAdmin, canWrite }
 //
 // Tickets — everyone signed in reads; admin + operator write:
-//   GET    /tickets?view=mine|open|closed&from=&to=   { tickets } — range in epoch
-//          ms (from inclusive, to exclusive): open tabs by opened time, Done by closed time
-//   GET    /tickets/counts?from=&to=     { open, mine, closed, openBefore } — no range = all time (sidebar badge)
-//   GET    /tickets/:id                  { ticket, events, notes }
-//   POST   /tickets                      { chatId, messageId } → manual open
-//   POST   /tickets/:id/close            { reason: done | not_a_ticket }
-//   POST   /tickets/:id/reopen
-//   PATCH  /tickets/:id                  { category }
+//   GET    /tickets?tab=mine|open|waiting|overdue|done&q=&priority=&category=&openedBy=&from=&to=
+//          { tickets, limited } — from/to (epoch ms, from inclusive, to exclusive)
+//          apply to the done tab only (by closed time); open tabs show everything
+//   GET    /tickets/summary?dayStart=&from=&to=   stats row + tab counts (`mine` = sidebar badge)
+//   GET    /tickets/openers              { users } for the "Opened by" filter
+//   GET    /tickets/:id                  { ticket, events, messages, notes }
+//   POST   /tickets                      New ticket form, or { chatId, messageId } (chat menu)
+//   PATCH  /tickets/:id                  { status?, closeReason?, priority?, category? }
+//                                        to / from done: the owner or an admin only
 //   POST   /tickets/:id/notes            { body }
 //   GET    /picker/groups                tagged groups (New ticket)
 //   GET    /picker/messages?chatId=      latest client messages of one
-//   GET    /settings                     { open, close, ask, categories }
+//   GET    /settings                     { open, close, ask, categories, sla }
 //
 // Admin only:
-//   PUT    /settings                     replace any of the four lists
+//   PUT    /settings                     replace any of the lists / SLA minutes
 //   GET    /tags, POST /tags, PATCH /tags/:id, DELETE /tags/:id
 //   GET    /groups/available
 //   POST   /tags/:id/groups              { chatIds[] }; 409 if one is in another tag
@@ -48,24 +49,23 @@ import {
 } from "./db.js";
 import {
   addNote,
-  closeTicketByHand,
+  createTicketByHand,
   getSettings,
+  listOpeners,
   listTickets,
-  openTicketByHand,
   pickerGroups,
   pickerMessages,
-  reopenTicket,
   saveSettings,
-  setCategory,
-  ticketCounts,
   ticketDetail,
+  ticketSummary,
+  updateTicket,
 } from "./tickets.js";
 
 const router = express.Router();
 const adminOnly = requireRole("admin");
 const writer = requireRole("admin", "operator");
-// Who is acting, for the owner-or-admin rule on close / reopen.
-const viewerOf = (req) => ({ id: req.user.id, role: req.user.role });
+// Who is acting, for the owner-or-admin rule on close / reopen. Never from the body.
+const actorOf = (req) => ({ id: req.user.id, role: req.user.role });
 
 function parseId(raw, what) {
   const id = Number(raw);
@@ -110,19 +110,21 @@ router.use(
 
 // ---------- tickets ----------
 
-/** `?from=&to=` (epoch ms, from inclusive, to exclusive; either may be missing). 400 when malformed. */
+/** One optional epoch-ms query value. 400 when malformed. */
+function parseTime(raw, name) {
+  if (raw === undefined || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    const e = new Error(`invalid ${name}`);
+    e.status = 400;
+    throw e;
+  }
+  return n;
+}
+
+/** `?from=&to=` (from inclusive, to exclusive; either may be missing). */
 function parseRange(q) {
-  const one = (raw, name) => {
-    if (raw === undefined || raw === "") return null;
-    const n = Number(raw);
-    if (!Number.isSafeInteger(n) || n < 0) {
-      const e = new Error(`invalid ${name}`);
-      e.status = 400;
-      throw e;
-    }
-    return n;
-  };
-  const range = { from: one(q.from, "from"), to: one(q.to, "to") };
+  const range = { from: parseTime(q.from, "from"), to: parseTime(q.to, "to") };
   if (range.from != null && range.to != null && range.to <= range.from) {
     const e = new Error("the range ends before it starts");
     e.status = 400;
@@ -134,24 +136,34 @@ function parseRange(q) {
 router.get(
   "/tickets",
   asyncRoute(async (req, res) => {
-    const view = String(req.query.view || "open");
-    const range = parseRange(req.query);
-    const tickets =
-      view === "closed"
-        ? await listTickets(req.companySessionId, { status: "closed", ...range })
-        : await listTickets(req.companySessionId, {
-            status: "open",
-            mineUserId: view === "mine" ? req.user.id : null,
-            ...range,
-          });
-    res.json({ tickets });
+    const q = req.query;
+    res.json(
+      await listTickets(req.companySessionId, req.user.id, {
+        tab: q.tab === undefined ? "open" : String(q.tab),
+        q: q.q === undefined ? "" : String(q.q),
+        priority: q.priority === undefined ? null : String(q.priority),
+        category: q.category ? String(q.category) : null,
+        openedBy: q.openedBy ? parseId(q.openedBy, "user") : null,
+        ...parseRange(q),
+      })
+    );
   })
 );
 
 router.get(
-  "/tickets/counts",
+  "/tickets/summary",
   asyncRoute(async (req, res) => {
-    res.json(await ticketCounts(req.companySessionId, req.user.id, parseRange(req.query)));
+    const now = Date.now();
+    // No dayStart (the sidebar badge): the server's own midnight.
+    const dayStart = parseTime(req.query.dayStart, "dayStart") ?? new Date(now).setHours(0, 0, 0, 0);
+    res.json(await ticketSummary(req.companySessionId, req.user.id, { now, dayStart, ...parseRange(req.query) }));
+  })
+);
+
+router.get(
+  "/tickets/openers",
+  asyncRoute(async (req, res) => {
+    res.json({ users: await listOpeners(req.companySessionId) });
   })
 );
 
@@ -169,38 +181,8 @@ router.post(
   writer,
   requireCsrf(),
   asyncRoute(async (req, res) => {
-    const id = await openTicketByHand(req.companySessionId, req.user.id, req.body || {});
+    const id = await createTicketByHand(req.companySessionId, req.user.id, req.body || {});
     res.status(201).json(await ticketDetail(req.companySessionId, id));
-    changed(req, [id]);
-  })
-);
-
-router.post(
-  "/tickets/:id/close",
-  writer,
-  requireCsrf(),
-  asyncRoute(async (req, res) => {
-    const id = parseId(req.params.id, "ticket");
-    const ok = await closeTicketByHand(req.companySessionId, id, viewerOf(req), req.body?.reason);
-    const out = await ticketDetail(req.companySessionId, id);
-    if (!out) return ticketNotFound(res);
-    if (!ok) return res.status(409).json({ error: "This ticket is already closed.", code: "not_open" });
-    res.json(out);
-    changed(req, [id]);
-  })
-);
-
-router.post(
-  "/tickets/:id/reopen",
-  writer,
-  requireCsrf(),
-  asyncRoute(async (req, res) => {
-    const id = parseId(req.params.id, "ticket");
-    const ok = await reopenTicket(req.companySessionId, id, viewerOf(req));
-    const out = await ticketDetail(req.companySessionId, id);
-    if (!out) return ticketNotFound(res);
-    if (!ok) return res.status(409).json({ error: "This ticket is already open.", code: "not_closed" });
-    res.json(out);
     changed(req, [id]);
   })
 );
@@ -211,7 +193,7 @@ router.patch(
   requireCsrf(),
   asyncRoute(async (req, res) => {
     const id = parseId(req.params.id, "ticket");
-    if (!(await setCategory(req.companySessionId, id, req.user.id, req.body?.category))) return ticketNotFound(res);
+    if (!(await updateTicket(req.companySessionId, id, actorOf(req), req.body || {}))) return ticketNotFound(res);
     res.json(await ticketDetail(req.companySessionId, id));
     changed(req, [id]);
   })

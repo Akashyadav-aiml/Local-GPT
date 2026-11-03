@@ -1,6 +1,12 @@
 import clsx from "clsx";
 
-import type { Ticket } from "@/lib/ticketing";
+import {
+  PRIORITY_LABEL,
+  STATUS_LABEL,
+  type Ticket,
+  type TicketPriority,
+  type TicketStatus,
+} from "@/lib/ticketing";
 
 /** "now", "12m ago", "3h ago", "4d ago", then the date. */
 export function ago(ms: number, now = Date.now()): string {
@@ -14,25 +20,84 @@ export function ago(ms: number, now = Date.now()): string {
   return new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 }
 
+/** "3 Nov 2026, 14:05". */
 export function fullTime(ms: number): string {
-  return new Date(ms).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  return new Date(ms).toLocaleString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
-/** Open (green) · Done · Not a ticket. */
-export function StatusPill({ ticket }: { ticket: Pick<Ticket, "status" | "closeReason"> }) {
-  const open = ticket.status === "open";
-  const label = open ? "Open" : ticket.closeReason === "not_a_ticket" ? "Not a ticket" : "Done";
+/** "45s", "12m", "3h 05m", "2d 4h". Negative counts as 0. */
+export function fmtDuration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+/** Local midnight of `now`'s day (epoch ms). */
+export function dayStartOf(now: number): number {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+// One colour meaning everywhere (tokens only; text mixed toward the primary
+// text colour so it stays readable on both themes).
+export const TONE = {
+  accent:
+    "text-text-accent bg-[color-mix(in_srgb,var(--text-accent)_12%,transparent)] border-[color-mix(in_srgb,var(--text-accent)_35%,transparent)]",
+  success:
+    "text-[color-mix(in_srgb,var(--status-online)_70%,var(--text-primary))] bg-[color-mix(in_srgb,var(--status-online)_12%,transparent)] border-[color-mix(in_srgb,var(--status-online)_35%,transparent)]",
+  danger:
+    "text-[color-mix(in_srgb,var(--status-offline)_80%,var(--text-primary))] bg-[color-mix(in_srgb,var(--status-offline)_12%,transparent)] border-[color-mix(in_srgb,var(--status-offline)_35%,transparent)]",
+  away: "text-text-tertiary bg-[color-mix(in_srgb,var(--status-away)_14%,transparent)] border-[color-mix(in_srgb,var(--status-away)_40%,transparent)]",
+  secondary: "text-text-secondary bg-bg-elevated border-border-subtle",
+  tertiary: "text-text-tertiary bg-bg-elevated border-border-subtle",
+} as const;
+export type Tone = keyof typeof TONE;
+
+export const STATUS_TONE: Record<TicketStatus, Tone> = {
+  open: "accent",
+  waiting_client: "away",
+  waiting_finance: "away",
+  done: "success",
+};
+export const PRIORITY_TONE: Record<TicketPriority, Tone> = {
+  urgent: "danger",
+  high: "accent",
+  normal: "secondary",
+  low: "tertiary",
+};
+
+const PILL = "inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap text-xs font-semibold px-2 py-0.5 rounded-full border";
+
+export function Pill({ tone, children, className }: { tone: Tone; children: React.ReactNode; className?: string }) {
   return (
-    <span
-      className={clsx(
-        "inline-flex items-center gap-1.5 shrink-0 text-xs font-semibold px-2 py-0.5 rounded-full border",
-        open
-          ? "bg-green-500/15 text-green-500 border-green-500/40"
-          : "bg-bg-elevated text-text-tertiary border-border-subtle"
-      )}
-    >
-      <span className={clsx("w-1.5 h-1.5 rounded-full", open ? "bg-green-500" : "bg-text-tertiary")} aria-hidden />
-      {label}
+    <span className={clsx(PILL, TONE[tone], className)}>
+      <span className="w-1.5 h-1.5 rounded-full bg-current" aria-hidden />
+      {children}
     </span>
   );
+}
+
+/** Open · Waiting on client · Waiting on finance · Done (or "Not a ticket"). */
+export function StatusPill({ ticket }: { ticket: Pick<Ticket, "status" | "closeReason"> }) {
+  const notTicket = ticket.status === "done" && ticket.closeReason === "not_a_ticket";
+  return (
+    <Pill tone={notTicket ? "tertiary" : STATUS_TONE[ticket.status]}>
+      {notTicket ? "Not a ticket" : STATUS_LABEL[ticket.status]}
+    </Pill>
+  );
+}
+
+export function PriorityPill({ priority }: { priority: TicketPriority }) {
+  return <Pill tone={PRIORITY_TONE[priority]}>{PRIORITY_LABEL[priority]}</Pill>;
 }

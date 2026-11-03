@@ -1,6 +1,6 @@
 # Ticketing — design and rollout plan
 
-Status: written 2026-10-27 as a proposal; **superseded in part by what was built on 2026-10-30** (ARCHITECTURE.md §14.1, the source of truth). Built: Group tags (§3.1 steps 1–2, delete instead of archive) and tickets driven by **employees' portal replies**, not by client messages: a reply to a client message with an open phrase ("checking") opens a ticket owned by that employee, a close phrase ("done") closes it, an ask phrase or a trailing "?" does nothing; one open ticket per client message (not per group); statuses open / closed with close reasons done / not a ticket; tickets live at `/tickets` (tabs Open · Mine / Open · All / Done), admin pages at `/ticketing/tags` and `/ticketing/settings`; `GET /api/ticketing/...` routes as documented there. Not built: priorities, SLA, assignment rules, tag members, activity reports. The data model and API below are the original proposal; where they differ, ARCHITECTURE.md wins.
+Status: written 2026-10-27 as a proposal; **superseded by what was built** (ARCHITECTURE.md §14.1, the source of truth). Built on 2026-10-30 (v1): Group tags (§3.1 steps 1–2, delete instead of archive) and tickets driven by **employees' portal replies**, not by client messages: a reply to a client message with an open phrase ("checking") opens a ticket owned by that employee, a close phrase ("done") closes it, an ask phrase or a trailing "?" does nothing. Built on 2026-11-03 (v2): statuses Open / Waiting on client / Waiting on finance / Done, priorities with SLA deadlines (minutes per priority in Ticketing → Settings, a minute job writes one `sla_breached` event), manual tickets by channel (phone, email, tagged group, internal) with client name and MT5 login, one ticket per client message ever, the same client's later messages linked to their open ticket, a "done" from someone else logged as `done_ignored`, reopen count, a table UI with stats, tabs (My open / All open / Waiting / Overdue / Done) and filters. **No assigning:** the employee who opened a ticket owns it. Not built: assignment rules, tag members, round robin, activity reports. The data model and API below are the original proposal; where they differ, ARCHITECTURE.md wins.
 
 ## 1. What we are building
 
@@ -333,7 +333,7 @@ Each phase ships behind `TICKETING_ENABLED`, and auto-ticketing is also off per 
 
 - **Deploy (VPS):** pull, `npm --prefix frontend run build && pm2 restart portal-frontend`, set `TICKETING_ENABLED=1` in `backend/.env`, `pm2 restart whatsapp-backend` (drops and auto-resumes the WA socket, so pick a quiet time), check `boot_ticketing_schema_ready` in `pm2 logs`.
 - **Safe start:** create tags with auto off, use manual tickets for a few days, run **Test on last 7 days**, then enable auto on one tag.
-- **Rollback:** unset `TICKETING_ENABLED` and restart; the router, job and sidebar item disappear and chat is unaffected. To remove the data: `psql "$DATABASE_URL" -f backend/src/ticketing/down.sql`.
+- **Rollback:** unset `TICKETING_ENABLED` and restart; the router, jobs and sidebar items disappear and chat is unaffected. To go back to the v1 code after the v2 upgrade ran: stop the backend, `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/src/ticketing/down.sql`, then deploy the old code (Waiting statuses become open; linked messages and SLA settings are dropped).
 
 ## 14. Risks
 

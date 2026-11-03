@@ -16,7 +16,8 @@
 // Tags are business data: a re-pair keeps them, like chat tags.
 
 import { pool } from "../../db.js";
-import { clientError, initTicketsTables } from "./tickets.js";
+import { initTicketsTables } from "./schema.js";
+import { clientError } from "./tickets.js";
 
 const SKIP_DB = process.env.SKIP_DB === "1";
 
@@ -55,7 +56,7 @@ export async function initTicketingSchema() {
       CONSTRAINT ticket_tag_groups_one_tag UNIQUE (session_id, chat_id)
     );
   `);
-  // The tickets themselves (./tickets.js); ticket_tags must exist first.
+  // The tickets themselves (./schema.js); ticket_tags must exist first.
   await initTicketsTables();
 }
 
