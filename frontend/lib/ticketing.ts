@@ -256,6 +256,34 @@ export function getTicketFilterOptions() {
   return getJSON<TicketFilterOptions>("/api/ticketing/tickets/filter-options", { noStore: true });
 }
 
+/** Per ticket owner ("Opened by"): done = the Done tab over the given closed range, pending = the All open tab (any date). */
+export type EmployeeTicketCounts = { userId: number; done: number; pending: number };
+
+export async function getEmployeeTicketCounts(range: TicketRange): Promise<EmployeeTicketCounts[]> {
+  const path = `/api/ticketing/tickets/by-employee${query({ from: range.from, to: range.to })}`;
+  return (await getJSON<{ counts: EmployeeTicketCounts[] }>(path, { noStore: true })).counts;
+}
+
+/**
+ * /tickets filtered to one owner, on All open or on Done over a closed-date
+ * range (TicketsPage reads these params). `preset` is a TicketDateRange preset;
+ * `from`/`to` are its Custom days ("YYYY-MM-DD") and only sent for "custom".
+ */
+export function employeeTicketsHref(
+  userId: number,
+  tab: "open" | "done",
+  done?: { preset: string; from: string; to: string }
+): string {
+  const custom = tab === "done" && done?.preset === "custom";
+  return `/tickets${query({
+    openedBy: userId,
+    tab,
+    range: tab === "done" ? done?.preset : null,
+    from: custom ? done?.from : null,
+    to: custom ? done?.to : null,
+  })}`;
+}
+
 export function getTicket(id: number) {
   return getJSON<TicketDetail>(`/api/ticketing/tickets/${id}`, { noStore: true });
 }

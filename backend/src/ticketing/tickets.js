@@ -309,6 +309,27 @@ export async function ticketSummary(sessionId, userId, { now = Date.now(), daySt
   };
 }
 
+/**
+ * Per owner (`opened_by`, the "Opened by" filter): tickets done, by closed
+ * date in `from`..`to` (epoch ms, from inclusive, to exclusive, either open),
+ * and tickets pending right now (open or waiting, any date). The Employees
+ * page shows these and links each number to the matching /tickets view, so
+ * they use the same rules as the Done tab and the All open tab.
+ */
+export async function employeeTicketCounts(sessionId, { from = null, to = null } = {}) {
+  const { rows } = await pool.query(
+    `SELECT opened_by_user_id AS user_id,
+            COUNT(*) FILTER (WHERE status = 'done' AND ($2::bigint IS NULL OR closed_at >= $2)
+                                                   AND ($3::bigint IS NULL OR closed_at < $3)) AS done,
+            COUNT(*) FILTER (WHERE status <> 'done') AS pending
+       FROM tickets
+      WHERE session_id = $1 AND opened_by_user_id IS NOT NULL
+      GROUP BY opened_by_user_id`,
+    [sessionId, from, to]
+  );
+  return rows.map((r) => ({ userId: Number(r.user_id), done: Number(r.done), pending: Number(r.pending) }));
+}
+
 /** Choices for the list filters: everyone who opened a ticket, and the session's Group tags. */
 export async function filterOptions(sessionId) {
   const [users, tags] = await Promise.all([

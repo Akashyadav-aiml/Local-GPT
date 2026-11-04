@@ -1,10 +1,11 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import clsx from "clsx";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/AuthGate";
 import { deleteJSON, getJSON, postJSON } from "@/lib/api";
-import type { Employee, EmployeePage, Department, EmployeeRole } from "@/lib/types";
+import type { Employee, EmployeePage, EmployeeRole } from "@/lib/types";
 import { Search, Plus, MessageSquare, UserX, Trash2, Pencil, Tags, Ticket } from "lucide-react";
 import { listRoles } from "@/lib/employees";
 import { RolePill } from "@/components/employees/RolePill";
@@ -16,6 +17,14 @@ import {
   PresenceBroadcast,
 } from "@/lib/presence";
 import { getSocket } from "@/lib/socket";
+import {
+  employeeTicketsHref,
+  getEmployeeTicketCounts,
+  getTicketingConfig,
+  type EmployeeTicketCounts,
+} from "@/lib/ticketing";
+import { TONE, dayStartOf } from "@/components/tickets/TicketBits";
+import { TicketDateRange, dayKey, rangeFor, type CustomDays, type RangePreset } from "@/components/tickets/TicketDateRange";
 import { SkeletonRow } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
 
@@ -26,7 +35,7 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 // "away" is written by the idle tracker (backend/src/presence/idle.js): the
-// toggle is on but nobody touched the portal for PRESENCE_IDLE_MS (30 min).
+// toggle is on but nobody touched the portal for PRESENCE_IDLE_MS (60 min).
 // Toggle off or no open tab is "offline".
 const PRESENCE_LABEL: Record<PresenceStatus, string> = {
   online: "Online",
@@ -38,6 +47,13 @@ const PRESENCE_DOT: Record<PresenceStatus, string> = {
   online: "bg-status-online",
   away: "bg-status-away",
   offline: "bg-status-offline",
+};
+
+// Pill tint per presence, the same tokens as the ticket pills.
+const PRESENCE_TONE: Record<PresenceStatus, string> = {
+  online: TONE.success,
+  away: TONE.away,
+  offline: TONE.danger,
 };
 
 function relativeTime(ms: number | null) {
@@ -54,13 +70,18 @@ function relativeTime(ms: number | null) {
   return new Date(ms).toLocaleDateString();
 }
 
+// userId → that person's tickets ("Opened by"); null while Ticketing is off,
+// which hides the column.
+type TicketCountMap = Map<number, EmployeeTicketCounts> | null;
+
+/** One person's Tickets cell: the counts plus the closed range the Done button opens on. */
+type TicketCell = { done: number; pending: number; doneLink: { preset: RangePreset; from: string; to: string } };
+
 export default function EmployeesPage() {
   const { user } = useAuth();
   const [data, setData] = useState<EmployeePage | null>(null);
-  const [depts, setDepts] = useState<Department[]>([]);
   const [presence, setPresence] = useState<Map<number, PresenceRow>>(new Map());
   const [filter, setFilter] = useState("");
-  const [deptId, setDeptId] = useState<number | "">("");
   // A role id, "none" (Unassigned) or "" (all roles).
   const [roleFilter, setRoleFilter] = useState<number | "none" | "">("");
   const [roles, setRoles] = useState<EmployeeRole[]>([]);
@@ -68,6 +89,21 @@ export default function EmployeesPage() {
   const [showTerminated, setShowTerminated] = useState(false);
   const [page, setPage] = useState(1);
   const [err, setErr] = useState<string | null>(null);
+  const [ticketCounts, setTicketCounts] = useState<TicketCountMap>(null);
+  const [ticketingOn, setTicketingOn] = useState(false);
+  // Closed-date range for the "done" counts: Today by default, the same
+  // presets (and Custom days) as the Tickets page's Done tab.
+  const [ticketPreset, setTicketPreset] = useState<RangePreset>("today");
+  const [ticketCustom, setTicketCustom] = useState<CustomDays>(() => {
+    const to = new Date();
+    const from = new Date(to);
+    from.setDate(from.getDate() - 6);
+    return { from: dayKey(from), to: dayKey(to) };
+  });
+  const [now, setNow] = useState(() => Date.now());
+  // Rolls over at local midnight (the minute tick updates `now`).
+  const dayStart = dayStartOf(now);
+  const ticketRange = useMemo(() => rangeFor(ticketPreset, dayStart, ticketCustom), [ticketPreset, dayStart, ticketCustom]);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   // Employee pending removal — drives the "Remove Employee" confirmation modal.
   const [confirmEmp, setConfirmEmp] = useState<Employee | null>(null);
@@ -91,7 +127,6 @@ export default function EmployeesPage() {
     try {
       const qs = new URLSearchParams();
       if (filter) qs.set("q", filter);
-      if (deptId !== "") qs.set("department_id", String(deptId));
       if (roleFilter !== "") qs.set("role_id", String(roleFilter));
       qs.set("page", String(page));
       qs.set("page_size", "25");
@@ -104,9 +139,6 @@ export default function EmployeesPage() {
   }
 
   useEffect(() => {
-    getJSON<Department[]>("/api/departments")
-      .then(setDepts)
-      .catch(() => {});
     reloadRoles();
   }, []);
 
@@ -170,9 +202,54 @@ export default function EmployeesPage() {
   }, [user?.id]);
 
   useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // The Tickets column exists only while Ticketing is on.
+  useEffect(() => {
+    if (!user) return;
+    let alive = true;
+    getTicketingConfig()
+      .then((c) => {
+        if (alive) setTicketingOn(c.enabled);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [user?.id]);
+
+  // Tickets done (in the chosen closed range) / pending per employee;
+  // refreshed whenever any ticket changes (the event the Tickets page uses).
+  useEffect(() => {
+    if (!ticketingOn) return;
+    let alive = true;
+    let timer: number | undefined;
+    const loadCounts = () =>
+      getEmployeeTicketCounts(ticketRange)
+        .then((rows) => {
+          if (alive) setTicketCounts(new Map(rows.map((r) => [r.userId, r])));
+        })
+        .catch(() => {});
+    void loadCounts();
+    const s = getSocket();
+    const onChanged = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(loadCounts, 300);
+    };
+    s.on("ticketing:changed", onChanged);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      s.off("ticketing:changed", onChanged);
+    };
+  }, [ticketingOn, ticketRange]);
+
+  useEffect(() => {
     const id = setTimeout(reload, 200);
     return () => clearTimeout(id);
-  }, [filter, deptId, roleFilter, showTerminated, page]);
+  }, [filter, roleFilter, showTerminated, page]);
 
   const totalPages = useMemo(
     () => (data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1),
@@ -206,6 +283,8 @@ export default function EmployeesPage() {
   }
 
   const isAdmin = user?.role === "admin";
+  const tableCols = 3 + (ticketCounts ? 1 : 0) + (isAdmin ? 1 : 0);
+  const doneLink = { preset: ticketPreset, from: ticketCustom.from, to: ticketCustom.to };
 
   return (
     <div className="max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 md:py-8">
@@ -263,21 +342,6 @@ export default function EmployeesPage() {
           />
         </div>
         <select
-          value={deptId}
-          onChange={(e) => {
-            setPage(1);
-            setDeptId(e.target.value === "" ? "" : Number(e.target.value));
-          }}
-          className="px-3 py-1.5 border border-border-subtle rounded-md text-sm text-text-secondary bg-bg-base"
-        >
-          <option value="">All departments</option>
-          {depts.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name}
-            </option>
-          ))}
-        </select>
-        <select
           value={roleFilter}
           onChange={(e) => {
             const v = e.target.value;
@@ -309,24 +373,36 @@ export default function EmployeesPage() {
             Show terminated
           </label>
         )}
+        {ticketingOn && (
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
+            <span className="text-xs font-medium text-text-tertiary">Tickets done</span>
+            <TicketDateRange
+              value={ticketPreset}
+              onChange={setTicketPreset}
+              custom={ticketCustom}
+              onCustom={setTicketCustom}
+              now={now}
+            />
+          </div>
+        )}
       </div>
 
       {err && <div className="text-sm text-text-accent bg-[var(--gold-hover)] border border-border-subtle rounded-md p-3 mb-4">{err}</div>}
 
       {/* Desktop / tablet: table view. Hidden below md so it never forces
           horizontal scrolling on phones (the card list below takes over).
-          Everyone sees the same columns (what the admin set: role,
-          department, manager); only admins get the Actions column. */}
+          Everyone sees the same columns (what the admin set: role);
+          only admins get the Actions column. */}
       <div className="hidden md:block bg-bg-surface rounded-lg border border-border-subtle overflow-x-auto">
-        <table className={`w-full text-sm ${isAdmin ? "min-w-[800px]" : "min-w-[680px]"}`}>
+        <table className={`w-full text-sm ${isAdmin ? "min-w-[720px]" : "min-w-[600px]"}`}>
           <thead className="bg-bg-elevated">
             <tr>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Name</th>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Role</th>
-              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Department</th>
-              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Manager</th>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Status</th>
-              <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Presence</th>
+              {ticketCounts && (
+                <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Tickets</th>
+              )}
               {isAdmin && (
                 <th className="text-right px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Actions</th>
               )}
@@ -337,8 +413,8 @@ export default function EmployeesPage() {
               <>
                 {[0, 1, 2, 3, 4].map((i) => (
                   <tr key={i}>
-                    <td colSpan={isAdmin ? 7 : 6}>
-                      <SkeletonRow cols={isAdmin ? 7 : 6} />
+                    <td colSpan={tableCols}>
+                      <SkeletonRow cols={tableCols} />
                     </td>
                   </tr>
                 ))}
@@ -349,7 +425,7 @@ export default function EmployeesPage() {
                 key={e.id}
                 e={e}
                 presence={presence.get(e.user_id) || null}
-                showPresence
+                tickets={ticketCounts && { ...(ticketCounts.get(e.user_id) ?? ZERO_TICKETS), doneLink }}
                 isAdmin={isAdmin}
                 onOpen={isAdmin ? openEmployee : undefined}
                 onEdit={isAdmin ? editEmployee : undefined}
@@ -381,6 +457,7 @@ export default function EmployeesPage() {
             e={e}
             presence={presence.get(e.user_id) || null}
             isAdmin={isAdmin}
+            tickets={ticketCounts && { ...(ticketCounts.get(e.user_id) ?? ZERO_TICKETS), doneLink }}
             onOpen={isAdmin ? openEmployee : undefined}
             onEdit={isAdmin ? editEmployee : undefined}
             onDelete={isAdmin ? handleDelete : undefined}
@@ -397,12 +474,12 @@ export default function EmployeesPage() {
             icon={UserX}
             title="No employees match"
             description={
-              filter || deptId !== "" || roleFilter !== ""
-                ? "Try clearing the search or changing the department or role filter."
+              filter || roleFilter !== ""
+                ? "Try clearing the search or changing the role filter."
                 : "Add the first employee to populate the directory."
             }
             action={
-              user?.role === "admin" && !filter && deptId === "" && roleFilter === "" ? (
+              user?.role === "admin" && !filter && roleFilter === "" ? (
                 <Link
                   href="/employees/new"
                   className="inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm transition-opacity"
@@ -503,10 +580,46 @@ export default function EmployeesPage() {
 const ROW_ACTION_CLASS =
   "inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-text-secondary hover:text-text-accent hover:bg-bg-base border border-transparent hover:border-border-subtle transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-text-secondary disabled:hover:bg-transparent disabled:hover:border-transparent";
 
+const ZERO_TICKETS = { done: 0, pending: 0 };
+
+// Count buttons: tone border + tint, the same tokens as the ticket pills.
+const COUNT_BUTTON =
+  "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium whitespace-nowrap transition-opacity";
+
+// "[1 done] [0 pending]" as buttons. Done opens /tickets on the Done tab over
+// the same closed range; pending opens All open. A zero is a dimmed,
+// unclickable chip. stopPropagation: on phones the whole card is the admin's
+// open-details tap target.
+function TicketCounts({ userId, cell }: { userId: number; cell: TicketCell }) {
+  const button = (n: number, label: string, href: string, tone: string, title: string) =>
+    n ? (
+      <Link
+        href={href}
+        onClick={(ev) => ev.stopPropagation()}
+        title={title}
+        className={clsx(COUNT_BUTTON, tone, "hover:opacity-80")}
+      >
+        <span className="font-semibold tabular-nums">{n}</span>
+        {label}
+      </Link>
+    ) : (
+      <span className={clsx(COUNT_BUTTON, "border-border-subtle text-text-disabled")}>
+        <span className="font-semibold tabular-nums">0</span>
+        {label}
+      </span>
+    );
+  return (
+    <div className="flex items-center gap-2">
+      {button(cell.done, "done", employeeTicketsHref(userId, "done", cell.doneLink), TONE.success, "See the tickets they closed in this range")}
+      {button(cell.pending, "pending", employeeTicketsHref(userId, "open"), TONE.accent, "See their open tickets")}
+    </div>
+  );
+}
+
 function EmployeeRow({
   e,
   presence,
-  showPresence,
+  tickets,
   isAdmin,
   onOpen,
   onEdit,
@@ -515,7 +628,8 @@ function EmployeeRow({
 }: {
   e: Employee;
   presence: PresenceRow | null;
-  showPresence: boolean;
+  /** null while Ticketing is off: no Tickets cell. */
+  tickets: TicketCell | null;
   isAdmin: boolean;
   onOpen?: (e: Employee) => void;
   onEdit?: (e: Employee) => void;
@@ -543,20 +657,12 @@ function EmployeeRow({
       <td className="px-4 py-2.5">
         <RolePill name={e.role_name} color={e.role_color} />
       </td>
-      <td className="px-4 py-2.5 text-text-secondary font-medium">{e.department_name || <span className="text-text-disabled">—</span>}</td>
-      <td className="px-4 py-2.5 text-text-secondary font-medium">{e.manager_name || <span className="text-text-disabled">—</span>}</td>
       <td className="px-4 py-2.5">
-        <StatusPill status={e.employment_status} />
+        <EmployeeStatus e={e} status={status} lastSeen={presence?.last_seen ?? null} />
       </td>
-      {showPresence && (
+      {tickets && (
         <td className="px-4 py-2.5">
-          <div className="flex items-center gap-2 text-xs">
-            <span className={`w-2 h-2 rounded-full ${PRESENCE_DOT[status]}`} />
-            <span className="text-text-secondary font-medium">{PRESENCE_LABEL[status]}</span>
-            <span className="text-text-tertiary">
-              {status === "online" ? "now" : relativeTime(presence?.last_seen ?? null)}
-            </span>
-          </div>
+          <TicketCounts userId={e.user_id} cell={tickets} />
         </td>
       )}
       {isAdmin && (
@@ -591,13 +697,14 @@ function EmployeeRow({
 
 // Mobile counterpart to EmployeeRow. Same data, presence and handlers — only
 // the presentation differs (card instead of a table row) so phones never need
-// horizontal scrolling. Everyone sees the role / title / department line;
+// horizontal scrolling. Everyone sees the role line;
 // admins also get the tap-to-detail link and the Edit / Delete actions,
 // mirroring the desktop table.
 function EmployeeCard({
   e,
   presence,
   isAdmin,
+  tickets,
   onOpen,
   onEdit,
   onDelete,
@@ -606,6 +713,8 @@ function EmployeeCard({
   e: Employee;
   presence: PresenceRow | null;
   isAdmin: boolean;
+  /** null while Ticketing is off: no tickets line. */
+  tickets: TicketCell | null;
   onOpen?: (e: Employee) => void;
   onEdit?: (e: Employee) => void;
   onDelete?: (e: Employee) => void;
@@ -641,27 +750,24 @@ function EmployeeCard({
           <div className="text-xs text-text-tertiary mt-0.5 break-all">{e.email}</div>
         </div>
         <div className="shrink-0">
-          <StatusPill status={e.employment_status} />
+          <EmployeeStatus e={e} status={status} lastSeen={presence?.last_seen ?? null} />
         </div>
       </div>
 
-      {(e.department_name || e.role_name) && (
+      {e.role_name && (
         <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-secondary">
-          {e.role_name && <RolePill name={e.role_name} color={e.role_color} />}
-          {e.department_name && <span className="break-words">{e.department_name}</span>}
+          <RolePill name={e.role_name} color={e.role_color} />
         </div>
       )}
 
-      <div className="mt-3 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs min-w-0">
-          <span className={`w-2 h-2 rounded-full shrink-0 ${PRESENCE_DOT[status]}`} />
-          <span className="text-text-secondary font-medium">{PRESENCE_LABEL[status]}</span>
-          <span className="text-text-tertiary truncate">
-            {status === "online" ? "now" : relativeTime(presence?.last_seen ?? null)}
-          </span>
+      {tickets && (
+        <div className="mt-2">
+          <TicketCounts userId={e.user_id} cell={tickets} />
         </div>
-        {isAdmin && (
-          <div className="flex items-center gap-1 shrink-0">
+      )}
+
+      {isAdmin && (
+          <div className="mt-3 flex items-center justify-end gap-1">
             <button
               type="button"
               onClick={(ev) => {
@@ -691,17 +797,37 @@ function EmployeeCard({
               {deleting ? "Deleting…" : "Delete"}
             </button>
           </div>
-        )}
-      </div>
+      )}
     </div>
   );
 }
 
-function StatusPill({ status }: { status: "active" | "on_leave" | "terminated" }) {
+// Status = presence (Online / Inactive / Offline) with when they were last
+// seen. "Active" employment is the normal case and isn't shown; On leave and
+// Terminated still get their own pill next to it.
+function EmployeeStatus({ e, status, lastSeen }: { e: Employee; status: PresenceStatus; lastSeen: number | null }) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      <span
+        className={clsx(
+          "inline-flex items-center gap-1.5 text-xs font-medium px-2 py-0.5 rounded-full border whitespace-nowrap",
+          PRESENCE_TONE[status]
+        )}
+      >
+        <span className={`w-1.5 h-1.5 rounded-full ${PRESENCE_DOT[status]}`} aria-hidden />
+        {PRESENCE_LABEL[status]}
+      </span>
+      <span className="text-xs text-text-tertiary whitespace-nowrap">
+        {status === "online" ? "now" : relativeTime(lastSeen)}
+      </span>
+      {e.employment_status !== "active" && <StatusPill status={e.employment_status} />}
+    </div>
+  );
+}
+
+function StatusPill({ status }: { status: "on_leave" | "terminated" }) {
   const cls =
-    status === "active"
-      ? "bg-[var(--gold-hover)] text-text-accent border-border-subtle"
-      : status === "on_leave"
+    status === "on_leave"
       ? "bg-bg-elevated text-text-secondary border-border-subtle"
       : "bg-bg-surface text-text-disabled border-border-subtle";
   return (

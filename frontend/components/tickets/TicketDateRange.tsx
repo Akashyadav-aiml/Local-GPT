@@ -89,7 +89,7 @@ export function TicketDateRange({
   const today = dayKey(new Date(now));
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <div role="group" aria-label="Closed" className="inline-flex p-1 rounded-lg bg-bg-surface border border-border-subtle">
+      <div role="group" aria-label="Closed" className="flex flex-wrap items-center gap-1.5">
         {PRESETS.map((p) => (
           <button
             key={p.value}
@@ -97,8 +97,10 @@ export function TicketDateRange({
             aria-pressed={value === p.value}
             onClick={() => onChange(p.value)}
             className={clsx(
-              "px-2.5 py-1 rounded-md text-xs font-medium transition-colors",
-              value === p.value ? "bg-bg-elevated text-text-primary" : "text-text-tertiary hover:text-text-primary"
+              "px-3 py-1.5 rounded-md border text-xs font-medium transition-colors",
+              value === p.value
+                ? "text-text-accent bg-[color-mix(in_srgb,var(--text-accent)_12%,transparent)] border-[color-mix(in_srgb,var(--text-accent)_45%,transparent)] font-semibold"
+                : "bg-bg-surface border-border-subtle text-text-secondary hover:bg-bg-elevated hover:text-text-primary"
             )}
           >
             {p.label}

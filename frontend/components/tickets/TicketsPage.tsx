@@ -93,6 +93,37 @@ export default function TicketsPage() {
     return () => window.clearTimeout(id);
   }, [search]);
 
+  // Deep link from the Employees page:
+  // `?openedBy=<userId>&tab=open|done[&range=today|7d|30d|all|custom[&from=&to=]]`.
+  // Done opens on the range that was clicked (All when none), so the list
+  // matches the count. Read once on mount (before the config fetch enables
+  // loading), then stripped so a refresh shows the page's normal defaults.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const owner = Number(params.get("openedBy"));
+    if (!Number.isInteger(owner) || owner <= 0) return;
+    setOpenedBy(owner);
+    const linkTab = params.get("tab");
+    if (linkTab === "done") {
+      setTab("done");
+      const linkRange = params.get("range");
+      const from = params.get("from") ?? "";
+      const to = params.get("to") ?? "";
+      const day = /^\d{4}-\d{2}-\d{2}$/;
+      if (linkRange === "custom" && day.test(from) && day.test(to)) {
+        setCustom({ from, to });
+        setPreset("custom");
+      } else if (linkRange === "today" || linkRange === "7d" || linkRange === "30d") {
+        setPreset(linkRange);
+      } else {
+        setPreset("all");
+      }
+    } else if (linkTab === "open") {
+      setTab("open");
+    }
+    window.history.replaceState(null, "", window.location.pathname);
+  }, []);
+
   const seq = useRef(0);
   const load = useCallback(async () => {
     const mySeq = ++seq.current;

@@ -10,6 +10,8 @@
 //          apply to the done tab only (by closed time); open tabs show everything
 //   GET    /tickets/summary?dayStart=&from=&to=   stats row + tab counts (`mine` = sidebar badge)
 //   GET    /tickets/filter-options       { users, tags } for the "Opened by" and "Tag" filters
+//   GET    /tickets/by-employee?from=&to=   { counts: [{ userId, done, pending }] } per owner;
+//          from/to (epoch ms) bound done by closed time, pending is everything not done
 //   GET    /tickets/:id                  { ticket, events, messages, notes }
 //   POST   /tickets                      New ticket form, or { chatId, messageId } (chat menu)
 //   PATCH  /tickets/:id                  { status?, closeReason?, priority?, category? }
@@ -50,6 +52,7 @@ import {
 import {
   addNote,
   createTicketByHand,
+  employeeTicketCounts,
   filterOptions,
   getSettings,
   listTickets,
@@ -166,6 +169,14 @@ router.get(
   "/tickets/filter-options",
   asyncRoute(async (req, res) => {
     res.json(await filterOptions(req.companySessionId));
+  })
+);
+
+// Before /tickets/:id, which would read "by-employee" as an id.
+router.get(
+  "/tickets/by-employee",
+  asyncRoute(async (req, res) => {
+    res.json({ counts: await employeeTicketCounts(req.companySessionId, parseRange(req.query)) });
   })
 );
 
