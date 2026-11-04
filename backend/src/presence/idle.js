@@ -23,7 +23,7 @@
 // Everything is in memory: a restart puts everyone offline (initPresenceSchema)
 // and connects rebuild the state.
 
-const DEFAULT_IDLE_MS = 30 * 60_000;
+const DEFAULT_IDLE_MS = 60 * 60_000;
 const MIN_IDLE_MS = 60_000;
 
 export function idleMsFromEnv(env = process.env) {

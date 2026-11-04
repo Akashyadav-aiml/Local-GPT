@@ -276,7 +276,7 @@ function emitPresenceUpdate(row) {
 
 // What coworkers see while the Online/Offline toggle stays put: online while
 // the person uses the portal, away ("Inactive") after PRESENCE_IDLE_MS
-// (default 30 min) without input, online again on the next input, offline
+// (default 60 min) without input, online again on the next input, offline
 // when the toggle is off or the last tab closes. See src/presence/idle.js.
 const idlePresence = createIdleTracker({
   idleMs: idleMsFromEnv(),

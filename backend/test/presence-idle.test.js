@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 
 import { createIdleTracker, idleMsFromEnv } from "../src/presence/idle.js";
 
-const IDLE = 30 * 60_000;
+const IDLE = 60 * 60_000;
 const MIN = 60_000;
 
 let clock;
@@ -156,7 +156,7 @@ describe("idle presence", () => {
     assert.equal(tracker.isIdle(2), false);
   });
 
-  test("the idle time comes from PRESENCE_IDLE_MS, at least one minute, default 30", () => {
+  test("the idle time comes from PRESENCE_IDLE_MS, at least one minute, default 60", () => {
     assert.equal(idleMsFromEnv({}), IDLE);
     assert.equal(idleMsFromEnv({ PRESENCE_IDLE_MS: "600000" }), 600_000);
     assert.equal(idleMsFromEnv({ PRESENCE_IDLE_MS: "1000" }), IDLE);
