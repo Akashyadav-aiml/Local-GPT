@@ -10,18 +10,17 @@ import { RolePill } from "@/components/employees/RolePill";
 import { API, getJSON, patchJSON, postJSON } from "@/lib/api";
 import { apiFailure, createRole, listRoles, passwordPolicyError, updateRole } from "@/lib/employees";
 import { SelectWithCreate } from "@/components/employees/SelectWithCreate";
-import type { Department, Employee, EmployeePage, EmployeeRole } from "@/lib/types";
+import type { Employee, EmployeeRole } from "@/lib/types";
 import { Skeleton } from "@/components/ui/Skeleton";
 
 // Fields the server can blame in a `{ error, field }` answer, shown inline.
 // Job title and bio are not on this form: Role covers what a title said, and
-// each employee writes their own bio on My profile (/me).
+// each employee writes their own bio on My profile (/me). Department and
+// manager are not shown either; the PATCH omits them, so stored values stay.
 type FormField =
   | "name"
   | "email"
   | "phone"
-  | "department_id"
-  | "manager_id"
   | "role_id"
   | "employment_status"
   | "password"
@@ -30,8 +29,6 @@ const FORM_FIELDS: readonly string[] = [
   "name",
   "email",
   "phone",
-  "department_id",
-  "manager_id",
   "role_id",
   "employment_status",
   "password",
@@ -48,7 +45,7 @@ function isFormField(f: string | null): f is FormField {
  * design language (Full Name, Email, Password [masked], Phone, Role) with an
  * avatar / name / status header. Admins get an "Edit" button (also reachable
  * from the Employees list's Edit action as `?edit=1`) that reveals the full
- * editable form (name/email/phone/department/manager/role/status), a
+ * editable form (name/email/phone/role/status), a
  * separate Reset password section, and Archive.
  *
  * Password: employee passwords are bcrypt-hashed and never returned by the API,
@@ -65,9 +62,7 @@ export default function EmployeeDetailPage() {
   const fromListEdit = useSearchParams().get("edit") === "1";
   const { user } = useAuth();
   const [emp, setEmp] = useState<Employee | null>(null);
-  const [depts, setDepts] = useState<Department[]>([]);
   const [roles, setRoles] = useState<EmployeeRole[]>([]);
-  const [people, setPeople] = useState<Employee[]>([]);
   const [edit, setEdit] = useState(false);
   const [draft, setDraft] = useState<Partial<Employee>>({});
   const [pw, setPw] = useState({ next: "", confirm: "" });
@@ -87,8 +82,6 @@ export default function EmployeeDetailPage() {
         name: r.name,
         email: r.email,
         phone: r.phone,
-        department_id: r.department_id,
-        manager_id: r.manager_id,
         role_id: r.role_id,
         employment_status: r.employment_status === "terminated" ? "active" : r.employment_status,
       });
@@ -101,18 +94,14 @@ export default function EmployeeDetailPage() {
 
   useEffect(() => {
     load();
-    getJSON<Department[]>("/api/departments").then(setDepts).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
   const isAdminUser = user?.role === "admin";
-  // Role and manager pickers: admins only (they're the only ones who edit).
+  // Role picker: admins only (they're the only ones who edit).
   useEffect(() => {
     if (!isAdminUser) return;
     listRoles().then(setRoles).catch(() => {});
-    getJSON<EmployeePage>("/api/employees?page_size=100")
-      .then((r) => setPeople(r.items))
-      .catch(() => {});
   }, [isAdminUser]);
 
   useEffect(() => {
@@ -171,14 +160,12 @@ export default function EmployeeDetailPage() {
 
     setBusy(true);
     try {
-      // Only the fields on this form; anything else (job title, bio) is left
-      // as it is on the server.
+      // Only the fields on this form; anything else (job title, bio,
+      // department, manager) is left as it is on the server.
       const payload: Record<string, string | number | null> = {
         name: (draft.name || "").trim(),
         email: (draft.email || "").trim(),
         phone: draft.phone ?? null,
-        department_id: draft.department_id ?? null,
-        manager_id: draft.manager_id ?? null,
         role_id: draft.role_id ?? null,
         employment_status: draft.employment_status || "active",
       };
@@ -347,45 +334,6 @@ export default function EmployeeDetailPage() {
           </Field>
           <Field label="Phone" error={fieldErr.phone}>
             <input value={draft.phone || ""} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} className="input" />
-          </Field>
-          <Field label="Department" error={fieldErr.department_id}>
-            <SelectWithCreate
-              value={draft.department_id ?? null}
-              options={depts.filter((d) => !d.archived)}
-              emptyLabel="—"
-              newLabel="department"
-              onChange={(department_id) => setDraft({ ...draft, department_id })}
-              onCreate={async (name) => {
-                const d = await postJSON<Department>("/api/departments", { name });
-                setDepts((cur) => [...cur, d].sort((a, b) => a.name.localeCompare(b.name)));
-                return d;
-              }}
-              onRename={async (id, name) => {
-                const d = await patchJSON<Department>(`/api/departments/${id}`, { name });
-                setDepts((cur) => cur.map((x) => (x.id === id ? d : x)).sort((a, b) => a.name.localeCompare(b.name)));
-                return d;
-              }}
-              invalid={!!fieldErr.department_id}
-            />
-          </Field>
-          <Field label="Manager" error={fieldErr.manager_id}>
-            <select
-              value={draft.manager_id == null ? "" : draft.manager_id}
-              onChange={(e) => setDraft({ ...draft, manager_id: e.target.value === "" ? null : Number(e.target.value) })}
-              aria-invalid={!!fieldErr.manager_id}
-              className="input"
-            >
-              <option value="">—</option>
-              {/* The current manager stays listed even if not on the first page. */}
-              {draft.manager_id != null && !people.some((p) => p.id === draft.manager_id) && (
-                <option value={draft.manager_id}>{emp.manager_name || `#${draft.manager_id}`}</option>
-              )}
-              {people
-                .filter((p) => p.id !== emp.id)
-                .map((p) => (
-                  <option key={p.id} value={p.id}>{p.name}</option>
-                ))}
-            </select>
           </Field>
           <Field label="Role" error={fieldErr.role_id}>
             <SelectWithCreate

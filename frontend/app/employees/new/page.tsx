@@ -77,8 +77,8 @@ export default function NewEmployeePage() {
         New Employee
       </h1>
       <p className="text-sm text-text-tertiary mb-6">
-        Enter the essentials — you can add department, manager, job title and more
-        from their profile afterwards.
+        Enter the essentials — you can change their role and status from their
+        profile afterwards.
       </p>
       <form
         onSubmit={submit}
