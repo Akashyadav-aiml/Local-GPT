@@ -415,6 +415,36 @@ router.get(
   })
 );
 
+// ---------------- GET /api/wa/company/messages/:chatId/:msgId/locate -------
+//
+// Which chat holds message :msgId, preferring :chatId. Tapping a quote uses it
+// when the original isn't in the open thread: "Reply privately" rows stored
+// before quoted_chat_id honoured contextInfo.remoteJid point at the 1:1 chat
+// while the original lives in the group. Read-only, same audience as
+// GET /messages/:chatId. No (session_id, id) index exists, so this scans the
+// session's messages; it only runs on a tap, never on render.
+router.get(
+  "/messages/:chatId/:msgId/locate",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess || !pool) return res.status(404).json({ error: "message not found" });
+    const { chatId, msgId } = req.params;
+    const { rows } = await pool.query(
+      `SELECT chat_id FROM messages
+        WHERE session_id = $1 AND id = $2
+        ORDER BY (chat_id = $3) DESC
+        LIMIT 1`,
+      [sess.id, msgId, chatId]
+    );
+    if (!rows[0] || isStatusJid(rows[0].chat_id)) {
+      return res.status(404).json({ error: "message not found" });
+    }
+    res.json({ chatId: rows[0].chat_id });
+  })
+);
+
 // ---------------- GET /api/wa/company/messages/:chatId/:msgId/info ---------
 //
 // WhatsApp-style "Message info" for an OUTGOING message: who it was delivered

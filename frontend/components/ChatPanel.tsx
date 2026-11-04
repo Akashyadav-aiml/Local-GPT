@@ -175,6 +175,7 @@ export default function ChatPanel({
   jumpRef,
   focusMessageId = null,
   onFocusHandled,
+  onOpenChatAt,
 }: {
   sessionId: string;
   chat: Chat;
@@ -194,6 +195,12 @@ export default function ChatPanel({
    */
   focusMessageId?: string | null;
   onFocusHandled?: () => void;
+  /**
+   * Open another chat scrolled to one message. Tapping a quote whose original
+   * lives in a different chat ("Reply privately" from a group) goes there,
+   * like WhatsApp. Without it, quote taps stay inside this thread.
+   */
+  onOpenChatAt?: (chatId: string, messageId: string) => void;
 }) {
   const {
     messages,
@@ -1347,6 +1354,43 @@ export default function ChatPanel({
     };
   }, [jumpRef, jumpToMessage]);
 
+  // Tap on a reply's quote. The original can live in another chat: a "Reply
+  // privately" quotes a group message from the 1:1 chat. `quoted.chatId` names
+  // that group on rows stored since it honoured contextInfo.remoteJid; older
+  // rows carry this chat's id, so when the original isn't in this thread the
+  // server is asked where it is. Anything else keeps the in-thread jump (and
+  // its "isn't loaded yet" toast).
+  const onOpenChatAtRef = useRef(onOpenChatAt);
+  onOpenChatAtRef.current = onOpenChatAt;
+  const jumpToQuoted = useCallback(
+    async (quoted: NonNullable<Message["quoted"]>) => {
+      const id = quoted.id;
+      if (!id) return;
+      const openAt = onOpenChatAtRef.current;
+      if (openAt && quoted.chatId && quoted.chatId !== chat.id) {
+        openAt(quoted.chatId, id);
+        return;
+      }
+      const rendered = scrollRef.current?.querySelector(`[data-msg-id="${CSS.escape(id)}"]`);
+      if (openAt && !rendered) {
+        try {
+          const { chatId: holder } = await getJSON<{ chatId: string }>(
+            `/api/wa/company/messages/${encodeURIComponent(chat.id)}/${encodeURIComponent(id)}/locate`,
+            { noStore: true }
+          );
+          if (holder && holder !== chat.id) {
+            openAt(holder, id);
+            return;
+          }
+        } catch {
+          // 404 / network: fall through to the in-thread jump and its toast.
+        }
+      }
+      jumpToMessage(id);
+    },
+    [chat.id, jumpToMessage]
+  );
+
   // Deep link to one message. Waits for the first load (and the panel's own
   // follow-up refetch) so the initial snap-to-bottom doesn't undo the jump,
   // then pages older rows from Postgres only — never the WhatsApp history
@@ -1928,7 +1972,7 @@ export default function ChatPanel({
                   }
                   onForward={() => setForwardTarget(m)}
                   onRetry={() => retryMessage(m)}
-                  onJumpToMessage={jumpToMessage}
+                  onJumpToQuoted={jumpToQuoted}
                   upload={uploads[m.id]}
                   onCancelUpload={() => cancelUpload(m.id)}
                   onEdit={
@@ -3303,7 +3347,7 @@ function Bubble({
   onInfo,
   onOpenTicket,
   onRetry,
-  onJumpToMessage,
+  onJumpToQuoted,
   upload,
   onCancelUpload,
   teamNames,
@@ -3327,8 +3371,8 @@ function Bubble({
   /** Client message in a tagged group: open a ticket owned by whoever clicks. */
   onOpenTicket?: () => void;
   onRetry?: () => void;
-  /** Jump to a quoted message's original (tap-to-jump on the reply preview). */
-  onJumpToMessage?: (messageId: string) => void;
+  /** Tap on the reply preview: go to the quoted original, in this chat or the one it lives in. */
+  onJumpToQuoted?: (quoted: NonNullable<Message["quoted"]>) => void;
   /** Live transfer state while this outgoing attachment uploads. */
   upload?: { pct: number; size: number; abort?: () => void };
   onCancelUpload?: () => void;
@@ -3476,7 +3520,7 @@ function Bubble({
           <QuotedBlock
             quoted={m.quoted}
             me={me}
-            onJump={onJumpToMessage}
+            onJump={onJumpToQuoted}
             senderNameByDigits={senderNameByDigits}
           />
         )}
@@ -4039,8 +4083,8 @@ function QuotedBlock({
 }: {
   quoted: NonNullable<Message["quoted"]>;
   me: boolean;
-  /** Scroll to the quoted original and flash it (WhatsApp tap-to-jump). */
-  onJump?: (messageId: string) => void;
+  /** Go to the quoted original and flash it (WhatsApp tap-to-jump). */
+  onJump?: (quoted: NonNullable<Message["quoted"]>) => void;
   /** digits -> display name, harvested from the thread (see ChatPanel). */
   senderNameByDigits?: Map<string, string>;
 }) {
@@ -4083,7 +4127,7 @@ function QuotedBlock({
               // The bubble itself has click handlers (touch action menu) —
               // jumping must not also toggle those.
               e.stopPropagation();
-              onJump!(quoted.id!);
+              onJump!(quoted);
             },
             title: "Go to the replied message",
           }

@@ -731,6 +731,11 @@ export default function WhatsAppWidget() {
                       jumpRef={searchJumpRef}
                       focusMessageId={focusMessage?.chatId === activeChat.id ? focusMessage.messageId : null}
                       onFocusHandled={() => setFocusMessage(null)}
+                      onOpenChatAt={(chatId, messageId) => {
+                        // Same path as a ticket's "Open in chat" deep link.
+                        setActiveChatId(chatId);
+                        setFocusMessage({ chatId, messageId });
+                      }}
                     />
                     {searchOpen ? (
                       <MessageSearchPanel

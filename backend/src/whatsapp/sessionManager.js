@@ -3730,7 +3730,16 @@ class WhatsAppSession {
     let forwardingScore = Number(ctx?.forwardingScore) || 0;
     if (ctx?.stanzaId && ctx?.quotedMessage) {
       quotedId = ctx.stanzaId;
-      quotedChatId = chatId;
+      // "Reply privately" quotes a GROUP message from a 1:1 chat; WhatsApp
+      // names that group in contextInfo.remoteJid. Only a group JID is taken:
+      // a 1:1 remoteJid can be a LID / device form of this same chat, and a
+      // status reply names status@broadcast, neither of which is a chat.
+      quotedChatId =
+        typeof ctx.remoteJid === "string" &&
+        ctx.remoteJid.endsWith("@g.us") &&
+        ctx.remoteJid !== chatId
+          ? ctx.remoteJid
+          : chatId;
       quotedSender = ctx.participant || null;
       const q = ctx.quotedMessage;
       if (q.conversation) {
