@@ -1,7 +1,6 @@
 "use client";
 
 import clsx from "clsx";
-import { MessageSquarePlus, MessagesSquare } from "lucide-react";
 
 import { TagPill } from "@/components/ticketing/TagPill";
 import { PriorityPill, StatusPill } from "@/components/tickets/TicketBits";
@@ -26,36 +25,6 @@ function ClientLine({ t }: { t: Ticket }) {
   );
 }
 
-/**
- * "+2 more · <newest one>" under the subject when messages were added to the
- * ticket after the first (Attach to ticket, or the client writing again), so
- * the list shows the issue came back without opening it.
- */
-function AddedLine({ t, text }: { t: Ticket; text: string }) {
-  if (!t.added) return null;
-  const more = `+${t.added.count} more message${t.added.count === 1 ? "" : "s"}`;
-  return (
-    <div className="mt-0.5 flex items-center gap-1.5 text-xs text-text-secondary min-w-0" title={text || more}>
-      <MessageSquarePlus size={13} className="shrink-0 text-text-accent" aria-hidden />
-      <span className="shrink-0 font-medium text-text-accent">{more}</span>
-      {text && <span className="truncate">· {text}</span>}
-    </div>
-  );
-}
-
-/** "2 from team chat" when the team's own group messages were tagged onto the ticket. */
-function TeamLine({ t }: { t: Ticket }) {
-  if (!t.teamCount) return null;
-  return (
-    <div className="mt-0.5 flex items-center gap-1.5 text-xs text-text-tertiary min-w-0">
-      <MessagesSquare size={13} className="shrink-0" aria-hidden />
-      <span className="truncate">
-        {t.teamCount} from team chat
-      </span>
-    </div>
-  );
-}
-
 const TH = "px-3 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-text-tertiary whitespace-nowrap";
 const TD = "px-3 py-3 align-middle";
 
@@ -67,7 +36,6 @@ export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (i
   // WhatsApp "@<digits>" tags read "@Name" (or "@You"), as in the chat.
   const selfDigits = useSelfDigits();
   const subjectOf = (t: Ticket) => prettifyMediaMarker(renderMentionedText(t.subject, t.mentions, selfDigits));
-  const addedOf = (t: Ticket) => prettifyMediaMarker(renderMentionedText(t.added?.latestText, t.mentions, selfDigits));
   return (
     <>
       <div className="hidden md:block rounded-xl bg-bg-surface border border-border-subtle overflow-hidden">
@@ -114,8 +82,6 @@ export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (i
                   <div className="text-text-primary font-medium truncate" title={subjectOf(t)}>
                     {subjectOf(t)}
                   </div>
-                  <AddedLine t={t} text={addedOf(t)} />
-                  <TeamLine t={t} />
                   <ClientLine t={t} />
                 </td>
                 <td className={TD}>
@@ -152,8 +118,6 @@ export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (i
                 <span className="text-xs text-text-tertiary truncate">{sourceText(t)}</span>
               </div>
               <div className="mt-1 text-sm font-medium text-text-primary line-clamp-2 break-words">{subjectOf(t)}</div>
-              <AddedLine t={t} text={addedOf(t)} />
-              <TeamLine t={t} />
               <ClientLine t={t} />
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                 <StatusPill ticket={t} />

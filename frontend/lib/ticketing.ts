@@ -92,15 +92,7 @@ export type Ticket = {
   replyMs: number | null;
   createdAt: number;
   updatedAt: number;
-  /**
-   * Client messages put on the ticket after the one it started from (Attach
-   * to ticket, or the same client's follow-ups); null when none.
-   * `latestText` is the newest one's ("" for media or a purged message).
-   */
-  added: { count: number; latestText: string; latestAt: number | null } | null;
-  /** Messages from the team's own groups tagged onto it (Attach to ticket in a team group). */
-  teamCount: number;
-  /** Tags in `subject` / `sourceText` / `added.latestText`. */
+  /** Tags in `subject` / `sourceText`. */
   mentions: TicketMention[];
 };
 

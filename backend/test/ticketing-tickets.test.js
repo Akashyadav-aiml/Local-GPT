@@ -761,9 +761,6 @@ describe("ticket API", () => {
     const linked = r.json.events.find((e) => e.type === "message_linked");
     assert.deepEqual([linked.actorName, linked.messageId], ["Maya Iyer", again]);
     assert.equal((await pick("maya")).onTicketId, tid);
-    // The list shows the ticket was added to: "+1 more" with the newest message.
-    const row = (await call("maya", "GET", "/tickets?tab=done")).json.tickets.find((t) => t.id === tid);
-    assert.deepEqual([row.subject, row.added?.count, row.added?.latestText], ["Withdrawal stuck", 1, "Withdrawal stuck again"]);
     r = await attach("maya", tid, { messageId: again });
     assert.deepEqual([r.status, r.json.code], [409, "already_attached"]);
 
@@ -849,9 +846,6 @@ describe("ticket API", () => {
     const linked = r.json.events.find((e) => e.type === "message_linked");
     assert.deepEqual([linked.actorName, linked.note], ["Maya Iyer", "internal"]);
     assert.deepEqual(await links(tid), [[q, "client"], [asked, "internal"], [mine, "internal"]]);
-    // The list counts them apart from the client's own messages.
-    const row = (await call("maya", "GET", "/tickets?tab=open")).json.tickets.find((t) => t.id === tid);
-    assert.deepEqual([row.teamCount, row.added], [2, null]);
     r = await attach("maya", tid, { messageId: mine });
     assert.deepEqual([r.status, r.json.code], [409, "already_attached"]);
 

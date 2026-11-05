@@ -187,19 +187,13 @@ export const MESSAGE_BY_ID = `
     FROM messages m ${SENDER_JOINS}
    WHERE m.session_id = $1 AND m.chat_id = $2 AND m.id = $3`;
 
-// `added_*`: the client messages put on the ticket after the one it started
-// from (Attach to ticket, or the same client's follow-ups), for the list's
-// "+N more" line. Purged messages count, with no text. `team_count`: messages
-// from the team's own groups tagged onto it (role 'internal').
 const SELECT = `
   SELECT t.*,
          CASE WHEN t.chat_id IS NULL THEN NULL
               ELSE COALESCE(NULLIF(c.name, ''), NULLIF(gm.name, ''), t.chat_id) END AS group_name,
          tg.name AS tag_name, tg.color AS tag_color,
          ${NAME("ou", "oe")} AS opened_by_name,
-         ${NAME("cu", "ce")} AS closed_by_name,
-         added.n AS added_count, added.latest_text AS added_latest_text, added.latest_at AS added_latest_at,
-         (SELECT COUNT(*)::int FROM ticket_messages ti WHERE ti.ticket_id = t.id AND ti.role = 'internal') AS team_count
+         ${NAME("cu", "ce")} AS closed_by_name
     FROM tickets t
     LEFT JOIN chats c ON c.session_id = t.session_id AND c.id = t.chat_id
     LEFT JOIN group_metadata gm ON gm.session_id = t.session_id AND gm.group_id = t.chat_id
@@ -208,15 +202,6 @@ const SELECT = `
     LEFT JOIN hr_employees oe ON oe.user_id = t.opened_by_user_id
     LEFT JOIN auth_users cu ON cu.id = t.closed_by_user_id
     LEFT JOIN hr_employees ce ON ce.user_id = t.closed_by_user_id
-    LEFT JOIN LATERAL (
-      SELECT COUNT(*)::int AS n,
-             (ARRAY_AGG(COALESCE(NULLIF(m.text, ''), m.preview, '')
-                        ORDER BY COALESCE(m.ts, tm.linked_at) DESC, tm.message_id DESC))[1] AS latest_text,
-             MAX(COALESCE(m.ts, tm.linked_at)) AS latest_at
-        FROM ticket_messages tm
-        LEFT JOIN messages m ON m.session_id = tm.session_id AND m.chat_id = tm.chat_id AND m.id = tm.message_id
-       WHERE tm.ticket_id = t.id AND tm.role = 'client' AND tm.message_id IS DISTINCT FROM t.source_message_id
-    ) added ON TRUE
 `;
 
 const num = (v) => (v == null ? null : Number(v));
@@ -253,12 +238,6 @@ function toTicket(r) {
     replyMs: r.source === "chat" && r.source_ts != null ? Math.max(0, openedAt - clientAt) : null,
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
-    // Client messages added after the first one (null when none): count, and the newest one's text.
-    added: r.added_count
-      ? { count: r.added_count, latestText: r.added_latest_text || "", latestAt: num(r.added_latest_at) }
-      : null,
-    // Messages from the team's own groups tagged onto it.
-    teamCount: r.team_count ?? 0,
   };
 }
 
@@ -356,7 +335,7 @@ export async function listTickets(sessionId, userId, input = {}) {
   const { rows } = await pool.query(`${SELECT} WHERE ${where.join(" AND ")} ORDER BY ${order}`, params);
   const limited = tab === "done" && rows.length > doneLimit;
   const tickets = (limited ? rows.slice(0, doneLimit) : rows).map(toTicket);
-  await attachMentions(sessionId, tickets, (t) => [t.subject, t.sourceText, t.added?.latestText]);
+  await attachMentions(sessionId, tickets, (t) => [t.subject, t.sourceText]);
   return { tickets, limited };
 }
 

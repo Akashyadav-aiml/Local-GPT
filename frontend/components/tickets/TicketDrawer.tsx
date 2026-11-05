@@ -455,7 +455,9 @@ export function TicketDrawer({
                 {(t.sourceText || t.sourceSenderName) && (
                   <div className="mt-4">
                     <div className={clsx(LABEL, "mb-1.5")}>
-                      {t.added ? "Client's first message" : "Client's message"}
+                      {data.messages.some((m) => m.role === "client" && m.id !== t.sourceMessageId)
+                        ? "Client's first message"
+                        : "Client's message"}
                     </div>
                     <ChatMessageLink
                       chatId={t.chatId}
