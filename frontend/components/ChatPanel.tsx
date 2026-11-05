@@ -86,8 +86,14 @@ const SUPPORTED_TYPES = new Set(["text", "image", "document"]);
 
 // Shared typography/box metrics for the composer textarea AND its mention
 // highlight overlay. They MUST be byte-identical or the highlighted text drifts
-// out of alignment with the caret.
-const COMPOSER_TYPO = "px-2 py-3 text-base md:text-[15px] leading-5";
+// out of alignment with the caret. `scrollbar-gutter: stable` makes both boxes
+// reserve the scrollbar's width: once a long message scrolls, the textarea's
+// scrollbar would otherwise narrow only the textarea, the two would wrap at
+// different places and the caret would sit away from the visible text.
+// `text-rendering` is pinned because the overlay inherits optimizeLegibility
+// (kerning) from the page while a textarea does not, which shifts glyphs.
+const COMPOSER_TYPO =
+  "px-2 py-3 text-base md:text-[15px] leading-5 [scrollbar-gutter:stable] [text-rendering:optimizeLegibility]";
 const COMPOSER_MENTION_LISTBOX = "composer-mentions";
 
 // Attach menu splits the picker in two (WhatsApp parity). "Photos & videos"
