@@ -3,17 +3,19 @@
 // A ticket is a piece of client work one employee took on. It opens from a
 // "checking" reply in a tagged group (./engine.js, source 'chat') or from the
 // New ticket form / the chat menu (source 'manual'). The employee who opened
-// it owns it for good (opened_by never changes); any writer may close it when
-// done (the ticket records who closed it), but only they or an admin may
-// reopen it. Statuses: open → waiting_client / waiting_finance →
-// done; a done ticket can be reopened (reopen_count + 1).
+// it owns it for good (opened_by never changes); any writer may close it by
+// hand when done (never a "done" chat reply; the ticket records who closed
+// it), but only the opener, whoever closed it, or an admin may reopen it.
+// Statuses: open → waiting_client / waiting_finance → done; a done ticket
+// reopens as the same ticket (reopen_count + 1).
 //
 // Every change writes exactly one ticket_events row per changed field, in the
 // same transaction as the change.
 // Boundary: reads chats / messages / contacts / group_metadata, writes only
 // ticket tables, sends nothing.
 
-import { pool } from "../../db.js";
+import { pool, resolveMentionsForText } from "../../db.js";
+import { logger } from "../util/logger.js";
 import { KEYWORD_KINDS, cleanPhrases } from "./rules.js";
 import { CHANNELS, CLOSE_REASONS, PRIORITIES, SOURCES, STATUSES } from "./schema.js";
 
@@ -62,12 +64,6 @@ export async function userName(db, userId) {
     [userId]
   );
   return rows[0]?.name ?? null;
-}
-
-export async function isAdmin(db, userId) {
-  if (!userId) return false;
-  const { rowCount } = await db.query(`SELECT 1 FROM auth_users WHERE id = $1 AND role = 'admin'`, [userId]);
-  return rowCount > 0;
 }
 
 /** Writes one timeline row (inside the caller's transaction). userId null = the system. */
@@ -223,6 +219,40 @@ function toTicket(r) {
   };
 }
 
+// "@<digits>", as resolveMentionsForText (../../db.js) matches it.
+const MENTION_TOKEN = /@\d{8,15}\b/;
+
+/**
+ * Gives each item a `mentions` list, so the UI can show a WhatsApp tag
+ * ("@<digits>", often a LID) as "@Name" the way the chat bubble does. Same
+ * resolver as the chat's live emits and alerts, one lookup per chat
+ * (`item.chatId`; a group's member list resolves LID tags). `textsOf(item)`
+ * lists the item's texts. A failed lookup leaves the digits (`mentions: []`).
+ */
+async function attachMentions(sessionId, items, textsOf) {
+  const byChat = new Map();
+  for (const item of items) {
+    item.mentions = [];
+    const texts = textsOf(item).filter((s) => s && MENTION_TOKEN.test(s));
+    if (!texts.length) continue;
+    const group = byChat.get(item.chatId ?? "") ?? { texts: [], items: [] };
+    group.texts.push(...texts);
+    group.items.push(item);
+    byChat.set(item.chatId ?? "", group);
+  }
+  await Promise.all(
+    [...byChat].map(async ([chatId, group]) => {
+      try {
+        const mentions = await resolveMentionsForText(sessionId, group.texts.join("\n"), chatId || null);
+        for (const item of group.items) item.mentions = mentions;
+      } catch (e) {
+        logger.warn({ err: e?.message, chatId }, "ticket_mentions_resolve_failed");
+      }
+    })
+  );
+  return items;
+}
+
 const PRIORITY_RANK = `CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END`;
 
 function oneOf(raw, allowed, field, label) {
@@ -265,6 +295,7 @@ export async function listTickets(sessionId, userId, input = {}) {
   if (priority) where.push(`t.priority = ${p(priority)}`);
   if (input.category) where.push(`t.category = ${p(String(input.category))}`);
   if (input.openedBy != null) where.push(`t.opened_by_user_id = ${p(input.openedBy)}`);
+  if (input.closedBy != null) where.push(`t.closed_by_user_id = ${p(input.closedBy)}`);
   if (input.tagId != null) where.push(`t.tag_id = ${p(input.tagId)}`);
   const source = oneOf(input.source, SOURCES, "source", "source");
   if (source) where.push(`t.source = ${p(source)}`);
@@ -275,7 +306,9 @@ export async function listTickets(sessionId, userId, input = {}) {
       : `(t.sla_due_at < ${p(now)}) DESC, ${PRIORITY_RANK}, t.sla_due_at ASC, t.id ASC`;
   const { rows } = await pool.query(`${SELECT} WHERE ${where.join(" AND ")} ORDER BY ${order}`, params);
   const limited = tab === "done" && rows.length > DONE_LIMIT;
-  return { tickets: (limited ? rows.slice(0, DONE_LIMIT) : rows).map(toTicket), limited };
+  const tickets = (limited ? rows.slice(0, DONE_LIMIT) : rows).map(toTicket);
+  await attachMentions(sessionId, tickets, (t) => [t.subject, t.sourceText]);
+  return { tickets, limited };
 }
 
 /**
@@ -310,42 +343,56 @@ export async function ticketSummary(sessionId, userId, { now = Date.now(), daySt
 }
 
 /**
- * Per owner (`opened_by`, the "Opened by" filter): tickets done, by closed
- * date in `from`..`to` (epoch ms, from inclusive, to exclusive, either open),
- * and tickets pending right now (open or waiting, any date). The Employees
- * page shows these and links each number to the matching /tickets view, so
- * they use the same rules as the Done tab and the All open tab.
+ * Per employee: tickets done = the ones they CLOSED (`closed_by_user_id`,
+ * whoever opened them), by closed date in `from`..`to` (epoch ms, from
+ * inclusive, to exclusive, either open); tickets pending = the ones they own
+ * (`opened_by_user_id`) that are still open or waiting, any date. The
+ * Employees page links done to the Done tab filtered by "Closed by" over the
+ * same range, and pending to All open filtered by "Opened by".
  */
 export async function employeeTicketCounts(sessionId, { from = null, to = null } = {}) {
   const { rows } = await pool.query(
-    `SELECT opened_by_user_id AS user_id,
-            COUNT(*) FILTER (WHERE status = 'done' AND ($2::bigint IS NULL OR closed_at >= $2)
-                                                   AND ($3::bigint IS NULL OR closed_at < $3)) AS done,
-            COUNT(*) FILTER (WHERE status <> 'done') AS pending
-       FROM tickets
-      WHERE session_id = $1 AND opened_by_user_id IS NOT NULL
-      GROUP BY opened_by_user_id`,
+    `SELECT user_id, SUM(done) AS done, SUM(pending) AS pending
+       FROM (
+         SELECT closed_by_user_id AS user_id, 1 AS done, 0 AS pending
+           FROM tickets
+          WHERE session_id = $1 AND status = 'done' AND closed_by_user_id IS NOT NULL
+            AND ($2::bigint IS NULL OR closed_at >= $2)
+            AND ($3::bigint IS NULL OR closed_at < $3)
+         UNION ALL
+         SELECT opened_by_user_id, 0, 1
+           FROM tickets
+          WHERE session_id = $1 AND status <> 'done' AND opened_by_user_id IS NOT NULL
+       ) c
+      GROUP BY user_id`,
     [sessionId, from, to]
   );
   return rows.map((r) => ({ userId: Number(r.user_id), done: Number(r.done), pending: Number(r.pending) }));
 }
 
-/** Choices for the list filters: everyone who opened a ticket, and the session's Group tags. */
+/**
+ * Choices for the list filters: everyone who opened a ticket, everyone who
+ * closed one, and the session's Group tags.
+ */
 export async function filterOptions(sessionId) {
-  const [users, tags] = await Promise.all([
+  const people = (column) =>
     pool.query(
-      `SELECT DISTINCT t.opened_by_user_id AS id, ${NAME("u", "e")} AS name
+      `SELECT DISTINCT t.${column} AS id, ${NAME("u", "e")} AS name
          FROM tickets t
-         JOIN auth_users u ON u.id = t.opened_by_user_id
-         LEFT JOIN hr_employees e ON e.user_id = t.opened_by_user_id
+         JOIN auth_users u ON u.id = t.${column}
+         LEFT JOIN hr_employees e ON e.user_id = t.${column}
         WHERE t.session_id = $1
         ORDER BY name`,
       [sessionId]
-    ),
+    );
+  const [users, closers, tags] = await Promise.all([
+    people("opened_by_user_id"),
+    people("closed_by_user_id"),
     pool.query(`SELECT id, name, color FROM ticket_tags WHERE session_id = $1 ORDER BY lower(name)`, [sessionId]),
   ]);
   return {
     users: users.rows.map((r) => ({ id: r.id, name: r.name })),
+    closers: closers.rows.map((r) => ({ id: r.id, name: r.name })),
     tags: tags.rows.map((r) => ({ id: r.id, name: r.name, color: r.color })),
   };
 }
@@ -391,6 +438,23 @@ export async function ticketDetail(sessionId, id) {
       [id]
     ),
   ]);
+  const linked = messages.rows.map((r) => {
+    // A purged message still shows the ticket's copy of the client's text.
+    const purged = r.ts == null;
+    const fromMe = purged ? r.role === "reply" : r.from_me;
+    return {
+      id: r.message_id,
+      chatId: r.chat_id,
+      text: purged && r.message_id === ticket.sourceMessageId ? ticket.sourceText || "" : r.text || "",
+      ts: Number(purged ? r.linked_at : r.ts),
+      fromMe,
+      senderName: fromMe ? r.replied_by_name : r.sender_display || (purged ? ticket.sourceSenderName : null),
+      role: r.role,
+      // "text", "image", "video", "sticker", … (null once the message is purged).
+      type: purged ? null : r.type,
+    };
+  });
+  await attachMentions(sessionId, [ticket, ...linked], (x) => [x.subject, x.sourceText, x.text]);
   return {
     ticket,
     events: events.rows.map((r) => ({
@@ -404,22 +468,7 @@ export async function ticketDetail(sessionId, id) {
       messageId: r.message_id,
       at: Number(r.created_at),
     })),
-    messages: messages.rows.map((r) => {
-      // A purged message still shows the ticket's copy of the client's text.
-      const purged = r.ts == null;
-      const fromMe = purged ? r.role === "reply" : r.from_me;
-      return {
-        id: r.message_id,
-        chatId: r.chat_id,
-        text: purged && r.message_id === ticket.sourceMessageId ? ticket.sourceText || "" : r.text || "",
-        ts: Number(purged ? r.linked_at : r.ts),
-        fromMe,
-        senderName: fromMe ? r.replied_by_name : r.sender_display || (purged ? ticket.sourceSenderName : null),
-        role: r.role,
-        // "text", "image", "video", "sticker", … (null once the message is purged).
-        type: purged ? null : r.type,
-      };
-    }),
+    messages: linked,
     notes: notes.rows.map((r) => ({
       id: r.id,
       body: r.body,
@@ -587,13 +636,16 @@ export async function createTicketByHand(sessionId, userId, input = {}) {
 
 // ---------- changing ----------
 
-/** done → status. Inside the caller's transaction; `t` is the locked row. */
-export async function closeTicket(db, t, { userId, reason = "done", messageId = null, at }) {
+/**
+ * Closes a ticket (→ done) by hand: the Tickets page, any writer. Inside the
+ * caller's transaction; `t` is the locked row. Chat replies such as "done"
+ * never close tickets.
+ */
+export async function closeTicket(db, t, { userId, reason = "done", at }) {
   await db.query(
-    `UPDATE tickets SET status = 'done', closed_by_user_id = $2, close_reason = $3, closed_message_id = $4,
-                        closed_at = $5, updated_at = $5
+    `UPDATE tickets SET status = 'done', closed_by_user_id = $2, close_reason = $3, closed_at = $4, updated_at = $4
       WHERE id = $1`,
-    [t.id, userId, reason, messageId, at]
+    [t.id, userId, reason, at]
   );
   await addEvent(db, {
     ticketId: t.id,
@@ -603,22 +655,46 @@ export async function closeTicket(db, t, { userId, reason = "done", messageId = 
     fromValue: t.status,
     toValue: "done",
     note: reason,
-    messageId,
     at,
   });
 }
 
-/** Only the employee who opened a ticket, or an admin, may reopen it. */
-async function assertOwnerOrAdmin(db, t, user) {
-  if (user.role === "admin" || t.opened_by_user_id === user.id) return;
+/** The reopen rule: the employee who opened it, whoever closed it (undoing their own close), or an admin. */
+function mayReopen(openedById, closedById, user) {
+  return user.role === "admin" || openedById === user.id || (closedById != null && closedById === user.id);
+}
+
+async function assertCanReopen(db, t, user) {
+  if (mayReopen(t.opened_by_user_id, t.closed_by_user_id, user)) return;
   const owner = (await userName(db, t.opened_by_user_id)) ?? "the employee who opened it";
-  throw clientError(403, `Only ${owner} or an admin can reopen this ticket.`, { code: "not_your_ticket" });
+  const closer =
+    t.closed_by_user_id != null && t.closed_by_user_id !== t.opened_by_user_id
+      ? await userName(db, t.closed_by_user_id)
+      : null;
+  const who = closer ? `${owner}, ${closer}` : owner;
+  throw clientError(403, `Only ${who} or an admin can reopen this ticket.`, { code: "not_your_ticket" });
+}
+
+/**
+ * done → `status`, as the same ticket (reopen_count + 1, the close cleared).
+ * Inside the caller's transaction; `t` is the locked row. 403 unless `user`
+ * may reopen it.
+ */
+async function reopenTicket(db, t, user, status, at) {
+  await assertCanReopen(db, t, user);
+  await db.query(
+    `UPDATE tickets SET status = $2, closed_by_user_id = NULL, close_reason = NULL, closed_message_id = NULL,
+                        closed_at = NULL, reopen_count = reopen_count + 1, updated_at = $3
+      WHERE id = $1`,
+    [t.id, status, at]
+  );
+  await addEvent(db, { ticketId: t.id, sessionId: t.session_id, userId: user.id, type: "reopened", fromValue: "done", toValue: status, at });
 }
 
 /**
  * Changes any of status / priority / category; each changed field writes one
  * event. Closing (→ done) is allowed for any writer and records who closed it;
- * reopening (done → open) needs the owner or an admin. A priority change
+ * reopening (done → open) needs the owner, whoever closed it, or an admin. A priority change
  * moves the SLA deadline unless the ticket is done. null when not found.
  */
 export async function updateTicket(sessionId, id, user, patch = {}) {
@@ -659,15 +735,7 @@ export async function updateTicket(sessionId, id, user, patch = {}) {
         // closed_by_user_id so the UI and the event log show who closed it.
         await closeTicket(db, t, { userId: user.id, reason, at });
       } else if (t.status === "done") {
-        // Reopening undoes someone's completion — still the opener or an admin only.
-        await assertOwnerOrAdmin(db, t, user);
-        await db.query(
-          `UPDATE tickets SET status = $2, closed_by_user_id = NULL, close_reason = NULL, closed_message_id = NULL,
-                              closed_at = NULL, reopen_count = reopen_count + 1, updated_at = $3
-            WHERE id = $1`,
-          [id, status, at]
-        );
-        await ev("reopened", "done", status);
+        await reopenTicket(db, t, user, status, at);
       } else {
         await db.query(`UPDATE tickets SET status = $2, updated_at = $3 WHERE id = $1`, [id, status, at]);
         await ev("status_changed", t.status, status);
@@ -696,6 +764,87 @@ export async function addNote(sessionId, id, userId, raw) {
     await addEvent(db, { ticketId: id, sessionId, userId, type: "note_added", at });
     return true;
   });
+}
+
+// ---------- attaching a chat message ----------
+
+const PICKER_DONE_MAX = 30;
+
+/** The ticket a chat message is linked to now (as a client message or a reply), or null. */
+async function ticketHolding(db, sessionId, chatId, messageId) {
+  const { rows } = await db.query(
+    `SELECT ticket_id FROM ticket_messages WHERE session_id = $1 AND chat_id = $2 AND message_id = $3`,
+    [sessionId, chatId, messageId]
+  );
+  return rows[0]?.ticket_id ?? null;
+}
+
+/**
+ * "Attach to ticket" (chat menu): puts a client message of a tagged group on
+ * an existing ticket of the same client (Group tag), open or done. A message
+ * only linked to another ticket moves here (`message_moved` there); one that
+ * OPENED a ticket never moves (409). With `reopen: true` a done ticket also
+ * reopens, by the reopen rule (403 otherwise, and nothing changes). Writes
+ * `message_linked` with the actor. null when the ticket doesn't exist.
+ */
+export async function attachMessage(sessionId, id, user, input = {}) {
+  const chatId = trimmed(input.chatId);
+  const messageId = trimmed(input.messageId);
+  if (!chatId) throw clientError(400, "Pick the tagged group.", { field: "chatId" });
+  if (!messageId) throw clientError(400, "Pick a client message.", { field: "messageId" });
+  const reopen = input.reopen === true;
+
+  return withTx(async (db) => {
+    const { rows } = await db.query(`SELECT * FROM tickets WHERE session_id = $1 AND id = $2 FOR UPDATE`, [sessionId, id]);
+    const t = rows[0];
+    if (!t) return null;
+    const group = await taggedGroup(db, sessionId, chatId);
+    if (!group) throw clientError(400, "That group is not in a Group tag.", { code: "group_not_tagged", field: "chatId" });
+    if (t.tag_id !== group.tagId) {
+      throw clientError(400, `${t.ticket_no} is not a ${group.tagName} ticket.`, { code: "other_client" });
+    }
+    const msg = (await db.query(MESSAGE_BY_ID, [sessionId, chatId, messageId])).rows[0];
+    if (!msg) throw clientError(400, "That message is not in the chat history.", { code: "unknown_message", field: "messageId" });
+    if (msg.from_me) throw clientError(400, "Pick a message the client sent.", { code: "not_a_client_message", field: "messageId" });
+    const started = await ticketStartedBy(db, sessionId, chatId, messageId);
+    if (started === id) throw clientError(409, `This message opened ${t.ticket_no}.`, { code: "already_attached" });
+    if (started) {
+      throw clientError(409, `TKT-${started} was opened on this message, so it stays there.`, { code: "message_has_ticket" });
+    }
+    if ((await ticketHolding(db, sessionId, chatId, messageId)) === id) {
+      throw clientError(409, `This message is already on ${t.ticket_no}.`, { code: "already_attached" });
+    }
+
+    const at = Date.now();
+    if (reopen && t.status === "done") await reopenTicket(db, t, user, "open", at);
+    const movedFrom = await claimMessage(db, { sessionId, chatId, messageId, ticketId: id, userId: user.id, at });
+    await addEvent(db, { ticketId: id, sessionId, userId: user.id, type: "message_linked", messageId, at });
+    await db.query(`UPDATE tickets SET updated_at = GREATEST(updated_at, $2) WHERE id = $1`, [id, at]);
+    return { movedFrom };
+  });
+}
+
+/**
+ * Choices for "Attach to ticket": the client's tickets (the group's Group
+ * tag), not-done first in list order, then the latest done ones, each with
+ * `canReopen` for `user`; plus where the message is now (`startedTicketId` =
+ * the ticket it opened, which it can't leave; `onTicketId` = the ticket
+ * holding it). `q` searches like the Tickets page.
+ */
+export async function pickerTickets(sessionId, user, { chatId, messageId = "", q = "" }) {
+  const group = await taggedGroup(pool, sessionId, chatId);
+  if (!group) throw clientError(400, "That group is not in a Group tag.", { code: "group_not_tagged", field: "chatId" });
+  const [open, done, startedTicketId, onTicketId] = await Promise.all([
+    listTickets(sessionId, user.id, { tab: "open", tagId: group.tagId, q }),
+    listTickets(sessionId, user.id, { tab: "done", tagId: group.tagId, q }),
+    messageId ? ticketStartedBy(pool, sessionId, chatId, messageId) : null,
+    messageId ? ticketHolding(pool, sessionId, chatId, messageId) : null,
+  ]);
+  const tickets = [...open.tickets, ...done.tickets.slice(0, PICKER_DONE_MAX)].map((t) => ({
+    ...t,
+    canReopen: t.status === "done" && mayReopen(t.openedBy?.id ?? null, t.closedBy?.id ?? null, user),
+  }));
+  return { tag: { id: group.tagId, name: group.tagName }, startedTicketId, onTicketId, tickets };
 }
 
 // ---------- New ticket pickers ----------
@@ -733,13 +882,15 @@ export async function pickerMessages(sessionId, chatId) {
       LIMIT 40`,
     [sessionId, chatId]
   );
-  return rows.map((r) => ({
+  const messages = rows.map((r) => ({
     id: r.id,
+    chatId,
     text: r.text || "",
     ts: Number(r.ts),
     senderName: r.sender_display || null,
     hasTicket: r.has_ticket,
   }));
+  return attachMentions(sessionId, messages, (m) => [m.text]);
 }
 
 // ---------- settings ----------

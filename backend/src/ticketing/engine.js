@@ -11,12 +11,9 @@
 //     → otherwise                                     open a ticket (source chat);
 //       if the message was only linked to another ticket (a follow-up sent
 //       while that one was open), it moves to the new one ('message_moved')
-//   "close" phrase, as a reply   → the not-done ticket whose client message,
-//                                  opening reply or a linked/later message was
-//                                  quoted
-//   "close" phrase, not a reply  → this employee's newest not-done ticket here
-//     either way: closed when the sender opened it or is an admin, otherwise
-//     a 'done_ignored' event; no ticket → nothing
+//   "close" phrase ("done")       → nothing: closing is manual (Close ticket on
+//                                   the Tickets page); the phrase only stops a
+//                                   reply such as "done, noted" from opening one
 //   "ask" phrase or ending in "?" → nothing (asking for information)
 //
 // The same pass links new client messages to that client's not-done ticket in
@@ -41,9 +38,7 @@ import { runSlaTick } from "./sla.js";
 import {
   MESSAGE_BY_ID,
   addEvent,
-  closeTicket,
   insertTicket,
-  isAdmin,
   keywordLists,
   linkMessage,
   subjectFrom,
@@ -92,51 +87,6 @@ async function onOpenReply(db, sessionId, m, at) {
   return id;
 }
 
-/** "done". Returns the changed ticket id, or null. */
-async function onCloseReply(db, sessionId, m, at) {
-  const userId = m.replied_by_user_id;
-  const q = m.quoted_message_id;
-  const { rows } = q
-    ? await db.query(
-        `SELECT * FROM tickets t
-          WHERE t.session_id = $1 AND t.chat_id = $2 AND t.status <> 'done'
-            AND (t.source_message_id = $3 OR t.opened_message_id = $3
-                 OR t.id IN (SELECT ticket_id FROM ticket_messages WHERE session_id = $1 AND chat_id = $2 AND message_id = $3)
-                 OR t.id IN (SELECT ticket_id FROM ticket_events WHERE session_id = $1 AND message_id = $3))
-          ORDER BY t.opened_at DESC, t.id DESC LIMIT 1
-          FOR UPDATE`,
-        [sessionId, m.chat_id, q]
-      )
-    : await db.query(
-        `SELECT * FROM tickets
-          WHERE session_id = $1 AND chat_id = $2 AND status <> 'done' AND opened_by_user_id = $3
-          ORDER BY opened_at DESC, id DESC LIMIT 1
-          FOR UPDATE`,
-        [sessionId, m.chat_id, userId]
-      );
-  const t = rows[0];
-  if (!t) return null;
-
-  if (t.opened_by_user_id === userId || (await isAdmin(db, userId))) {
-    await closeTicket(db, t, { userId, reason: "done", messageId: m.id, at });
-    await linkMessage(db, { sessionId, chatId: m.chat_id, messageId: m.id, ticketId: t.id, role: "reply", at });
-    logger.info({ ticketId: t.id, userId }, "ticket_auto_closed");
-  } else {
-    await addEvent(db, {
-      ticketId: t.id,
-      sessionId,
-      userId,
-      type: "done_ignored",
-      note: "not_owner",
-      messageId: m.id,
-      at,
-    });
-    await touch(db, t.id, at);
-    logger.info({ ticketId: t.id, userId }, "ticket_done_ignored");
-  }
-  return t.id;
-}
-
 /** Handles one portal message inside a transaction. Returns the changed ticket id, or null. */
 async function handleMessage(db, sessionId, m, lists, now) {
   const seen = await db.query(
@@ -148,9 +98,8 @@ async function handleMessage(db, sessionId, m, lists, now) {
 
   const kind = classifyReply(m.text, lists);
   const at = Number(m.ts);
-  if (kind === "open") return onOpenReply(db, sessionId, m, at);
-  if (kind === "close") return onCloseReply(db, sessionId, m, at);
-  return null;
+  // "close" (e.g. "done") and "ask" replies change nothing: tickets close by hand.
+  return kind === "open" ? onOpenReply(db, sessionId, m, at) : null;
 }
 
 /**

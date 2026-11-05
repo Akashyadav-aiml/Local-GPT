@@ -19,13 +19,13 @@ describe("classifyReply", () => {
     }
   });
 
-  test("finished work closes", () => {
+  test("finished work is a close phrase (it never opens a ticket; closing is by hand)", () => {
     for (const t of ["done", "Done ✅", "It's resolved now", "Your account is completed", "ho gaya"]) {
       assert.equal(kind(t), "close", t);
     }
   });
 
-  test("asking for information never opens or closes", () => {
+  test("asking for information is an ask, whatever else it says", () => {
     for (const t of [
       "Please share your MT5 ID",
       "checking, please share your email",
@@ -44,7 +44,7 @@ describe("classifyReply", () => {
     }
   });
 
-  test("close beats open in one message", () => {
+  test("close beats open in one message, so \"checked and done\" opens nothing", () => {
     assert.equal(kind("checked and done"), "close");
   });
 

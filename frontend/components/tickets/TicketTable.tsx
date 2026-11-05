@@ -4,6 +4,8 @@ import clsx from "clsx";
 
 import { TagPill } from "@/components/ticketing/TagPill";
 import { PriorityPill, StatusPill } from "@/components/tickets/TicketBits";
+import { useSelfDigits } from "@/lib/company-session";
+import { renderMentionedText } from "@/lib/sender";
 import { CHANNEL_LABEL, type Ticket } from "@/lib/ticketing";
 
 function sourceText(t: Ticket): string {
@@ -31,6 +33,9 @@ const TD = "px-3 py-3 align-middle";
  * server's order. A click anywhere on a row (or its key button) opens it.
  */
 export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (id: number) => void }) {
+  // WhatsApp "@<digits>" tags read "@Name" (or "@You"), as in the chat.
+  const selfDigits = useSelfDigits();
+  const subjectOf = (t: Ticket) => renderMentionedText(t.subject, t.mentions, selfDigits);
   return (
     <>
       <div className="hidden md:block rounded-xl bg-bg-surface border border-border-subtle overflow-hidden">
@@ -74,8 +79,8 @@ export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (i
                   <div className="text-xs text-text-tertiary">{sourceText(t)}</div>
                 </td>
                 <td className={TD}>
-                  <div className="text-text-primary font-medium truncate" title={t.subject}>
-                    {t.subject}
+                  <div className="text-text-primary font-medium truncate" title={subjectOf(t)}>
+                    {subjectOf(t)}
                   </div>
                   <ClientLine t={t} />
                 </td>
@@ -112,7 +117,7 @@ export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (i
                 <span className="font-semibold tabular-nums text-text-primary">{t.key}</span>
                 <span className="text-xs text-text-tertiary truncate">{sourceText(t)}</span>
               </div>
-              <div className="mt-1 text-sm font-medium text-text-primary line-clamp-2 break-words">{t.subject}</div>
+              <div className="mt-1 text-sm font-medium text-text-primary line-clamp-2 break-words">{subjectOf(t)}</div>
               <ClientLine t={t} />
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                 <StatusPill ticket={t} />

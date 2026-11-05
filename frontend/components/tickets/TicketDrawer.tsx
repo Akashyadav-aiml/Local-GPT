@@ -22,6 +22,8 @@ import {
 import { toast } from "sonner";
 
 import { useAuth } from "@/components/AuthGate";
+import { useSelfDigits } from "@/lib/company-session";
+import { renderMentionedText } from "@/lib/sender";
 import { useConfirm, type ConfirmOptions } from "@/components/ConfirmDialog";
 import { TagPill } from "@/components/ticketing/TagPill";
 import {
@@ -131,6 +133,8 @@ export function TicketDrawer({
   const [tab, setTab] = useState<Tab>("activity");
   const [note, setNote] = useState("");
   const { user } = useAuth();
+  // WhatsApp "@<digits>" tags read "@Name" (or "@You"), as in the chat.
+  const selfDigits = useSelfDigits();
   const [confirm, confirmDialog] = useConfirm();
   // While the confirmation is up, Escape belongs to it alone.
   const confirmOpen = useRef(false);
@@ -211,10 +215,13 @@ export function TicketDrawer({
   const t = data?.ticket;
   const isDone = t?.status === "done";
   const waiting = t?.status === "waiting_client" || t?.status === "waiting_finance";
-  const isOwnerOrAdmin = Boolean(user && t && (user.role === "admin" || t.openedBy?.id === user.id));
-  // Any writer may close a ticket when it's done; only the opener or an admin may reopen it.
+  // Any writer may close a ticket when it's done; the opener, whoever closed it,
+  // or an admin may reopen it (same rule as the backend's assertCanReopen).
+  const mayReopen = Boolean(
+    user && t && (user.role === "admin" || t.openedBy?.id === user.id || t.closedBy?.id === user.id)
+  );
   const canClose = canWrite;
-  const canReopen = canWrite && isOwnerOrAdmin;
+  const canReopen = canWrite && mayReopen;
 
   const tabs: { key: Tab; label: string; count?: number }[] = [
     { key: "activity", label: "Activity" },
@@ -250,7 +257,7 @@ export function TicketDrawer({
             </button>
           </div>
           <h2 id="ticket-title" className="mt-1.5 text-lg font-semibold text-text-primary leading-snug break-words">
-            {t?.subject ?? (error ? "" : "Loading…")}
+            {t ? renderMentionedText(t.subject, t.mentions, selfDigits) : error ? "" : "Loading…"}
           </h2>
           {t && (
             <div className="mt-1.5 flex flex-col gap-1 min-w-0">
@@ -398,7 +405,9 @@ export function TicketDrawer({
                   </div>
                   {isDone && !canReopen && (
                     <p className="mt-2 text-xs text-text-tertiary">
-                      Only {t.openedBy?.name ?? "the employee who opened it"} or an admin can reopen this ticket.
+                      Only {t.openedBy?.name ?? "the employee who opened it"}
+                      {t.closedBy && t.closedBy.id !== t.openedBy?.id ? `, ${t.closedBy.name}` : ""} or an admin can reopen
+                      this ticket.
                     </p>
                   )}
                 </section>
@@ -440,7 +449,7 @@ export function TicketDrawer({
                       <MessageBody
                         chatId={t.chatId}
                         message={data.messages.find((m) => m.id === t.sourceMessageId) ?? null}
-                        text={t.sourceText}
+                        text={renderMentionedText(t.sourceText, t.mentions, selfDigits)}
                       />
                     </ChatMessageLink>
                   </div>
@@ -502,7 +511,7 @@ export function TicketDrawer({
                                 </span>
                                 <span className="shrink-0">{fullTime(m.ts)}</span>
                               </div>
-                              <MessageBody chatId={m.chatId} message={m} text={m.text} />
+                              <MessageBody chatId={m.chatId} message={m} text={renderMentionedText(m.text, m.mentions, selfDigits)} />
                             </ChatMessageLink>
                           </li>
                         );

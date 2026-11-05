@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import clsx from "clsx";
 import {
   Ticket,
+  TicketPlus,
   Paperclip,
   Send,
   FileText,
@@ -49,6 +50,7 @@ import { notify } from "@/lib/notify";
 import { aiConfig, improveDraft, type AiStyle, type ImproveMode } from "@/lib/ai";
 import { useMessages } from "@/lib/hooks/useMessages";
 import { announceTicketsChanged, openTicket, ticketableChats } from "@/lib/ticketing";
+import { AttachTicketDialog } from "@/components/tickets/AttachTicketDialog";
 import { apiFailure } from "@/lib/employees";
 import {
   formatTypingLabel,
@@ -113,6 +115,12 @@ function delay(ms: number): Promise<void> {
   setTimeout(resolve, ms);
   return promise;
 }
+
+// Jumping to an older message pages the thread out of Postgres in pages of
+// REVEAL_PAGE rows (the server's max), at most REVEAL_MAX_PAGES of them:
+// 10,000 rows is about as much as one rendered thread stays smooth with.
+const REVEAL_PAGE = 500;
+const REVEAL_MAX_PAGES = 20;
 
 // Human-readable size for the pasted-attachment preview chip.
 function formatBytes(n: number): string {
@@ -216,6 +224,20 @@ export default function ChatPanel({
   const { typingUsers, notifyTyping } = useTypingIndicator(chat.id);
   // The CONTACT typing on WhatsApp (distinct from a teammate typing here).
   const waTyping = useWaTyping();
+  // Message id -> its author's display name, as their own bubble shows it.
+  // A quote names its original by id, so a quote whose original is loaded
+  // takes the name from there: renaming a contact then renames their quotes
+  // too, even when the quote identifies them by a LID alias the rename
+  // wasn't saved under. Client-side twin of the backend's `qm` join.
+  const authorNameById = useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const msg of messages) {
+      if (!msg.id || msg.fromMe) continue;
+      const n = (msg.senderName || msg.pushName || "").trim();
+      if (n && !String(msg.sender || "").endsWith("@g.us")) byId.set(msg.id, n);
+    }
+    return byId;
+  }, [messages]);
   // digits -> display name, harvested from the messages already on screen.
   // The group-participant roster (memberByDigits) keys off `mentionJid`, which
   // misses a participant whose presence arrives under a different JID form
@@ -236,17 +258,9 @@ export default function ChatPanel({
       if (!digits || !clean || digits === selfDigits) return;
       if (!m.has(digits)) m.set(digits, clean);
     };
-    // Pass 1: message id -> its author's display name. A quote names its
-    // original by id, so this is the client-side twin of the backend's
-    // `qm.push_name` join — and it is the only bridge from a participant's
-    // LID alias (how quotes identify people) to the phone-number JID the
-    // original row was stored under (how bubbles identify them).
-    const nameById = new Map<string, string>();
-    for (const msg of messages) {
-      if (!msg.id || msg.fromMe) continue;
-      const n = (msg.senderName || msg.pushName || "").trim();
-      if (n && !String(msg.sender || "").endsWith("@g.us")) nameById.set(msg.id, n);
-    }
+    // Pass 1 is `authorNameById`: the only bridge from a participant's LID
+    // alias (how quotes identify people) to the phone-number JID the original
+    // row was stored under (how bubbles identify them).
     for (const msg of messages) {
       // A resolved quote is often the ONLY place a LID-aliased participant's
       // name is available: REST getMessages resolves quoted.senderName via the
@@ -255,12 +269,12 @@ export default function ChatPanel({
       // socket-delivered quote borrow the name a REST-loaded sibling already
       // resolved, instead of falling back to a raw "+<lid digits>" label.
       const q = msg.quoted;
-      if (q) learn(q.sender, q.senderName || (q.id ? nameById.get(q.id) : null));
+      if (q) learn(q.sender, (q.id ? authorNameById.get(q.id) : null) || q.senderName);
       if (msg.fromMe) continue;
       learn(msg.sender, msg.senderName);
     }
     return m;
-  }, [messages, chat.id]);
+  }, [messages, chat.id, authorNameById]);
   const { lock, mine: lockMine, heldByOther, acquire: takeOverLock } =
     useChatLock(chat.id);
   // Reply state — `replyTo` is the message being replied to. Set via the
@@ -350,6 +364,9 @@ export default function ChatPanel({
     },
     [chat.id]
   );
+  // "Attach to ticket" on the same client messages: adds one to an earlier
+  // ticket of that client (open or done, optionally reopening it).
+  const [attachTarget, setAttachTarget] = useState<Message | null>(null);
   // Voice recording state (Phase 3A). MediaRecorder owns the actual
   // capture; we just track UI flags here. Recorder is started on
   // mic-click and stopped on click again (or auto-stop on tab hide).
@@ -1326,44 +1343,114 @@ export default function ChatPanel({
   const [flash, setFlash] = useState<{ id: string; nonce: number } | null>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const jumpToMessage = useCallback((messageId: string) => {
-    const el = scrollRef.current?.querySelector<HTMLElement>(
-      `[data-msg-id="${CSS.escape(messageId)}"]`
-    );
-    if (!el) {
-      // Not rendered yet — the target is older than the loaded window. Common
-      // when tapping a reply to an old message, so this must stay a quiet
-      // toast: a blocking alert() on every such tap would be worse than the
-      // missing jump.
-      toast("That message isn't loaded yet", {
-        description: "Use Re-sync Recent History to pull in older messages.",
-      });
-      return;
-    }
+  /**
+   * Scrolls to a rendered message and flashes it; false when it isn't
+   * rendered. The anchor is its own wrapper, or the album grid that draws it
+   * (only an album's lead row gets a wrapper of its own).
+   */
+  const scrollToRendered = useCallback((messageId: string): boolean => {
+    const id = CSS.escape(messageId);
+    const el = scrollRef.current?.querySelector<HTMLElement>(`[data-msg-id="${id}"], [data-album-ids~="${id}"]`);
+    if (!el) return false;
     el.scrollIntoView({ behavior: "smooth", block: "center" });
-    setFlash({ id: messageId, nonce: Date.now() });
-    if (flashTimer.current) clearTimeout(flashTimer.current);
+    setFlash({ id: el.dataset.msgId ?? messageId, nonce: Date.now() });
+    clearTimeout(flashTimer.current ?? undefined);
     flashTimer.current = setTimeout(() => setFlash(null), 1600);
+    return true;
   }, []);
 
+  // Jump to a message that may be older than the loaded window (a quoted
+  // reply, a search hit, a deep link). Asks the server where and when it was
+  // sent (`/locate`), then pages this thread out of POSTGRES only (never the
+  // anti-ban-sensitive WhatsApp history fetch) until it is loaded, then
+  // scrolls to it. A newer jump, or switching chats, cancels an older one.
+  // `openElsewhere` (quote taps) opens the chat that really holds it.
+  const revealSeqRef = useRef(0);
+  const revealMessage = useCallback(
+    async (messageId: string, openElsewhere?: (chatId: string, messageId: string) => void) => {
+      if (scrollToRendered(messageId)) return;
+      const seq = ++revealSeqRef.current;
+      const startChat = chatIdRef.current;
+      const stale = () => seq !== revealSeqRef.current || chatIdRef.current !== startChat;
+      const isLoaded = () => messagesRef.current.some((m) => m.id === messageId);
+      const loading = toast.loading("Loading the message…");
+      let ts: number | null = null;
+      let stored = true;
+      try {
+        if (!isLoaded()) {
+          try {
+            const at = await getJSON<{ chatId: string; ts: number }>(
+              `/api/wa/company/messages/${encodeURIComponent(startChat)}/${encodeURIComponent(messageId)}/locate`,
+              { noStore: true }
+            );
+            if (stale()) return;
+            if (at.chatId !== startChat) {
+              if (openElsewhere) {
+                openElsewhere(at.chatId, messageId);
+                return;
+              }
+              stored = false;
+            } else {
+              ts = Number(at.ts) || null;
+            }
+          } catch {
+            stored = false; // 404: the portal never stored it
+          }
+        }
+        // Stops once it is loaded, the DB has nothing older, or the thread
+        // reaches back past its time (stored, but not a row this thread shows).
+        const pagedPast = () => ts != null && messagesRef.current.length > 0 && Number(messagesRef.current[0].ts) < ts;
+        for (let page = 0; stored && page < REVEAL_MAX_PAGES; page++) {
+          if (stale()) return;
+          if (isLoaded() || dbExhaustedRef.current || pagedPast()) break;
+          const oldestBefore = messagesRef.current[0]?.id;
+          const added = await pageOlderFromDb(REVEAL_PAGE);
+          if (added === 0) {
+            await delay(300); // a scroll-triggered page was in flight (or the DB ran out): look again
+            continue;
+          }
+          // Wait for the prepend to render, so the next page keys off the new oldest row.
+          for (let i = 0; i < 40 && messagesRef.current[0]?.id === oldestBefore; i++) await delay(25);
+        }
+        if (stale()) return;
+        const { promise: painted, resolve } = Promise.withResolvers<void>();
+        requestAnimationFrame(() => resolve());
+        await painted;
+        if (stale() || scrollToRendered(messageId)) return;
+        if (!stored) {
+          toast("That message isn't saved in the portal", {
+            description: "It was sent before this chat's history was synced, so there is nothing to open.",
+          });
+        } else if (isLoaded() || dbExhaustedRef.current || pagedPast()) {
+          toast("That message can't be shown here");
+        } else {
+          toast("That message is too far back to open", {
+            description: `It is more than ${(REVEAL_PAGE * REVEAL_MAX_PAGES).toLocaleString()} messages up.`,
+          });
+        }
+      } finally {
+        toast.dismiss(loading);
+      }
+    },
+    [scrollToRendered, pageOlderFromDb]
+  );
+
   useEffect(() => {
-    if (jumpRef) jumpRef.current = jumpToMessage;
+    if (jumpRef) jumpRef.current = (messageId) => void revealMessage(messageId);
     return () => {
       if (jumpRef) jumpRef.current = null;
-      if (flashTimer.current) clearTimeout(flashTimer.current);
+      clearTimeout(flashTimer.current ?? undefined);
     };
-  }, [jumpRef, jumpToMessage]);
+  }, [jumpRef, revealMessage]);
 
   // Tap on a reply's quote. The original can live in another chat: a "Reply
   // privately" quotes a group message from the 1:1 chat. `quoted.chatId` names
   // that group on rows stored since it honoured contextInfo.remoteJid; older
-  // rows carry this chat's id, so when the original isn't in this thread the
-  // server is asked where it is. Anything else keeps the in-thread jump (and
-  // its "isn't loaded yet" toast).
+  // rows carry this chat's id, so revealMessage asks the server where it is.
   const onOpenChatAtRef = useRef(onOpenChatAt);
   onOpenChatAtRef.current = onOpenChatAt;
   const jumpToQuoted = useCallback(
-    async (quoted: NonNullable<Message["quoted"]>) => {
+    (quoted: NonNullable<Message["quoted"]>) => {
       const id = quoted.id;
       if (!id) return;
       const openAt = onOpenChatAtRef.current;
@@ -1371,33 +1458,15 @@ export default function ChatPanel({
         openAt(quoted.chatId, id);
         return;
       }
-      const rendered = scrollRef.current?.querySelector(`[data-msg-id="${CSS.escape(id)}"]`);
-      if (openAt && !rendered) {
-        try {
-          const { chatId: holder } = await getJSON<{ chatId: string }>(
-            `/api/wa/company/messages/${encodeURIComponent(chat.id)}/${encodeURIComponent(id)}/locate`,
-            { noStore: true }
-          );
-          if (holder && holder !== chat.id) {
-            openAt(holder, id);
-            return;
-          }
-        } catch {
-          // 404 / network: fall through to the in-thread jump and its toast.
-        }
-      }
-      jumpToMessage(id);
+      void revealMessage(id, openAt ? (c, m) => onOpenChatAtRef.current?.(c, m) : undefined);
     },
-    [chat.id, jumpToMessage]
+    [chat.id, revealMessage]
   );
 
-  // Deep link to one message. Waits for the first load (and the panel's own
-  // follow-up refetch) so the initial snap-to-bottom doesn't undo the jump,
-  // then pages older rows from Postgres only — never the WhatsApp history
-  // fetch — until the target is loaded or the DB has nothing older.
-  // `handledRef` marks a target done only once the jump ran, so a re-run of
-  // the effect (a dependency changing mid-paging) restarts the search instead
-  // of dropping it.
+  // Deep link to one message (`/whatsapp?chat=&msg=`, a ticket's "Open in
+  // chat", a quote held by another chat). Waits for the first load (and the
+  // panel's own follow-up refetch) so the initial snap-to-bottom doesn't undo
+  // the jump, then reveals it like any other jump.
   const handledRef = useRef<string | null>(null);
   const onFocusHandledRef = useRef(onFocusHandled);
   onFocusHandledRef.current = onFocusHandled;
@@ -1413,24 +1482,15 @@ export default function ChatPanel({
     let live = true;
     void (async () => {
       await delay(900);
-      for (let page = 0; page < 15 && live; page++) {
-        if (messagesRef.current.some((m) => m.id === focusMessageId)) break;
-        if (dbExhaustedRef.current) break;
-        // 0 also means "a scroll-triggered page is already in flight": retry.
-        if ((await pageOlderFromDb(200)) === 0) await delay(300);
-        else await delay(60); // let the prepend render before checking again
-      }
       if (!live) return;
       handledRef.current = key;
-      requestAnimationFrame(() => {
-        jumpToMessage(focusMessageId);
-        onFocusHandledRef.current?.();
-      });
+      await revealMessage(focusMessageId);
+      onFocusHandledRef.current?.();
     })();
     return () => {
       live = false;
     };
-  }, [chat.id, focusMessageId, hasMessages, pageOlderFromDb, jumpToMessage]);
+  }, [chat.id, focusMessageId, hasMessages, revealMessage]);
 
   /**
    * Insert an emoji at the CURRENT caret position rather than appending to the
@@ -1908,6 +1968,8 @@ export default function ChatPanel({
                     search. */}
                 <div
                   data-msg-id={m.id}
+                  // An album draws its other members inside this one wrapper.
+                  data-album-ids={albumRun ? albumRun.map((x) => x.id).join(" ") : undefined}
                   // key changes with the nonce, so React remounts this wrapper
                   // and the animation restarts from 0% on every jump.
                   key={flash?.id === m.id ? `flash-${flash.nonce}` : undefined}
@@ -1935,6 +1997,7 @@ export default function ChatPanel({
                   teamNames={teamNameSet}
                   memberByDigits={memberByDigits}
                   senderNameByDigits={senderNameByDigits}
+                  authorNameById={authorNameById}
                   onReply={() => startReply(m)}
                   onReact={(emoji) =>
                     postJSON(
@@ -1988,6 +2051,11 @@ export default function ChatPanel({
                   onOpenTicket={
                     canTicket && !m.fromMe && !m.id.startsWith("local-") && !m.deletedForEveryoneAt
                       ? () => void openTicketFor(m)
+                      : undefined
+                  }
+                  onAttachTicket={
+                    canTicket && !m.fromMe && !m.id.startsWith("local-") && !m.deletedForEveryoneAt
+                      ? () => setAttachTarget(m)
                       : undefined
                   }
                 />
@@ -2607,6 +2675,24 @@ export default function ChatPanel({
           source={forwardTarget}
           excludeChatId={chat.id}
           onClose={() => setForwardTarget(null)}
+        />
+      )}
+      {attachTarget && (
+        <AttachTicketDialog
+          chatId={chat.id}
+          message={{
+            id: attachTarget.id,
+            text: attachTarget.text || attachTarget.preview || "",
+            senderName: attachTarget.senderName || attachTarget.pushName || null,
+            mentions: attachTarget.mentions,
+          }}
+          onClose={() => setAttachTarget(null)}
+          onAttached={(out, reopened) => {
+            setAttachTarget(null);
+            toast.success(reopened ? `Added to ${out.ticket.key} and reopened it.` : `Added to ${out.ticket.key}.`, {
+              action: { label: "View", onClick: () => window.location.assign("/tickets") },
+            });
+          }}
         />
       )}
       {editTarget && (
@@ -3346,6 +3432,7 @@ function Bubble({
   onEdit,
   onInfo,
   onOpenTicket,
+  onAttachTicket,
   onRetry,
   onJumpToQuoted,
   upload,
@@ -3353,6 +3440,7 @@ function Bubble({
   teamNames,
   memberByDigits,
   senderNameByDigits,
+  authorNameById,
 }: {
   sessionId: string;
   m: Message;
@@ -3370,6 +3458,8 @@ function Bubble({
   onInfo?: () => void;
   /** Client message in a tagged group: open a ticket owned by whoever clicks. */
   onOpenTicket?: () => void;
+  /** Same client messages: add it to an earlier ticket of that client. */
+  onAttachTicket?: () => void;
   onRetry?: () => void;
   /** Tap on the reply preview: go to the quoted original, in this chat or the one it lives in. */
   onJumpToQuoted?: (quoted: NonNullable<Message["quoted"]>) => void;
@@ -3381,6 +3471,8 @@ function Bubble({
   /** Names WhatsApp already resolved on visible messages, keyed by bare
       digits — the second lookup for naming a reactor. */
   senderNameByDigits?: Map<string, string>;
+  /** Message id -> its author's display name (see ChatPanel), for quotes. */
+  authorNameById?: Map<string, string>;
 }) {
   const me = m.fromMe;
   const time = formatMessageTime(m.ts);
@@ -3522,6 +3614,7 @@ function Bubble({
             me={me}
             onJump={onJumpToQuoted}
             senderNameByDigits={senderNameByDigits}
+            authorNameById={authorNameById}
           />
         )}
         {isTouch && touchActionsOpen && (
@@ -3542,7 +3635,7 @@ function Bubble({
             handlers verbatim — only the access pattern changed, no business
             logic. Stays visible while the dropdown or the reaction picker is
             open so neither vanishes mid-interaction. */}
-        {(onReply || onReact || onForward || onInfo || onOpenTicket || onDelete) && (
+        {(onReply || onReact || onForward || onInfo || onOpenTicket || onAttachTicket || onDelete) && (
           <div
             className={clsx(
               "absolute top-0.5 right-0.5 z-30 transition-opacity duration-150",
@@ -3652,6 +3745,20 @@ function Bubble({
                 >
                   <Ticket size={16} className="opacity-80" />
                   Open ticket
+                </button>
+              )}
+              {onAttachTicket && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onAttachTicket();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                >
+                  <TicketPlus size={16} className="opacity-80" />
+                  Attach to ticket
                 </button>
               )}
               {onInfo && (
@@ -4080,6 +4187,7 @@ function QuotedBlock({
   me,
   onJump,
   senderNameByDigits,
+  authorNameById,
 }: {
   quoted: NonNullable<Message["quoted"]>;
   me: boolean;
@@ -4087,6 +4195,8 @@ function QuotedBlock({
   onJump?: (quoted: NonNullable<Message["quoted"]>) => void;
   /** digits -> display name, harvested from the thread (see ChatPanel). */
   senderNameByDigits?: Map<string, string>;
+  /** Message id -> its author's display name, from the loaded thread (see ChatPanel). */
+  authorNameById?: Map<string, string>;
 }) {
   const selfDigits = useSelfDigits();
   const previewText = renderMentionedText(quoted.preview, quoted.mentions, selfDigits);
@@ -4097,18 +4207,23 @@ function QuotedBlock({
   // like a duplicate label stacked above the portal-sender badge.
   if (!body) return null;
   // Quoted-author resolution, in WhatsApp's own precedence:
-  //   1. the name the server resolved (REST getMessages fills this in)
-  //   2. the same participant's name harvested elsewhere in the thread —
+  //   1. the original's author as their own bubble shows them, when the
+  //      original is loaded — so a contact rename renames their quotes too,
+  //      even when the quote identifies them by a LID alias the rename
+  //      wasn't saved under (it would otherwise keep their old WhatsApp name)
+  //   2. the name the server resolved (REST getMessages fills this in)
+  //   3. the same participant's name harvested elsewhere in the thread —
   //      covers rows delivered over the socket / "Load earlier", where
   //      _normalize emits the quote with no senderName at all
-  //   3. the existing label fallback ("+<digits>", never a raw JID)
-  // Without step 2 a LID-aliased participant renders as "+40476191260926"
+  //   4. the existing label fallback ("+<digits>", never a raw JID)
+  // Without step 3 a LID-aliased participant renders as "+40476191260926"
   // on socket-delivered rows and as "Iram Mushtaq" after a REST refetch —
   // the same message, two different authors, depending on how it arrived.
   const quotedDigits = quoted.sender
     ? String(quoted.sender).split("@")[0].split(":")[0]
     : "";
   const quotedAuthor =
+    (quoted.id ? authorNameById?.get(quoted.id) : "") ||
     quoted.senderName?.trim() ||
     (quotedDigits ? senderNameByDigits?.get(quotedDigits)?.trim() : "") ||
     (quoted.sender ? senderSingleLine(quoted.sender, null, null) : "Message");

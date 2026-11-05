@@ -47,6 +47,12 @@ export type TicketEventType =
   | "message_linked"
   | "message_moved";
 export type TicketPerson = { id: number; name: string };
+/**
+ * A WhatsApp "@<digits>" tag resolved by the server (the chat's resolver).
+ * Show texts through `renderMentionedText(text, mentions, selfDigits)` so a
+ * tag reads "@Name" (or "@You") as in the chat.
+ */
+export type TicketMention = { digits: string; name: string | null; phone: string | null };
 
 /** Times are epoch ms. */
 export type Ticket = {
@@ -86,6 +92,8 @@ export type Ticket = {
   replyMs: number | null;
   createdAt: number;
   updatedAt: number;
+  /** Tags in `subject` / `sourceText`. */
+  mentions: TicketMention[];
 };
 
 export type TicketEvent = {
@@ -113,6 +121,7 @@ export type TicketMessage = {
   role: "client" | "reply";
   /** "text", "image", "video", "sticker", …; null once the message was purged. */
   type: string | null;
+  mentions: TicketMention[];
 };
 
 /** The inbox opened on `chatId`, scrolled to `messageId` (WhatsAppWidget reads `?chat=&msg=`). */
@@ -133,12 +142,18 @@ export type TicketFilters = {
   category?: string | null;
   /** User id. */
   openedBy?: number | null;
+  /** User id of whoever closed it (only done tickets have one). */
+  closedBy?: number | null;
   /** Group tag id (the client). */
   tagId?: number | null;
   source?: TicketSource | null;
 } & Partial<TicketRange>;
-/** Choices for the "Opened by" and "Tag" filters. */
-export type TicketFilterOptions = { users: TicketPerson[]; tags: { id: number; name: string; color: TagColor }[] };
+/** Choices for the "Opened by", "Closed by" and "Tag" filters. */
+export type TicketFilterOptions = {
+  users: TicketPerson[];
+  closers: TicketPerson[];
+  tags: { id: number; name: string; color: TagColor }[];
+};
 export type TicketList = { tickets: Ticket[]; /** Done: more than the latest 200 exist. */ limited: boolean };
 
 export type TicketSummary = {
@@ -177,7 +192,25 @@ export type TicketPatch = {
 };
 
 export type PickerGroup = { chatId: string; name: string; tag: { id: number; name: string; color: TagColor } };
-export type PickerMessage = { id: string; text: string; ts: number; senderName: string | null; hasTicket: boolean };
+export type PickerMessage = {
+  id: string;
+  chatId: string;
+  text: string;
+  ts: number;
+  senderName: string | null;
+  hasTicket: boolean;
+  mentions: TicketMention[];
+};
+/** "Attach to ticket" choices: the client's (Group tag's) tickets, not-done first, then the latest done. */
+export type AttachPicker = {
+  tag: { id: number; name: string };
+  /** The ticket this message opened; it can't move off it. */
+  startedTicketId: number | null;
+  /** The ticket holding the message now (linked or opened by it). */
+  onTicketId: number | null;
+  /** `canReopen`: done, and you opened or closed it, or you are an admin. */
+  tickets: (Ticket & { canReopen: boolean })[];
+};
 /** SLA per priority, in minutes (1..43200). */
 export type TicketSla = Record<TicketPriority, number>;
 export type TicketSettings = { open: string[]; close: string[]; ask: string[]; categories: string[]; sla: TicketSla };
@@ -211,7 +244,7 @@ export const EVENT_LABEL: Record<TicketEventType, string> = {
   sla_breached: "SLA deadline passed",
   done_ignored: "\"Done\" reply ignored",
   message_linked: "Message linked",
-  message_moved: "Message moved to its own ticket",
+  message_moved: "Message moved to another ticket",
 };
 
 /** Fired in this tab after a ticket change so the sidebar badge refreshes at once. */
@@ -235,6 +268,7 @@ export function listTickets(tab: TicketTab, filters: TicketFilters = {}) {
     priority: filters.priority,
     category: filters.category,
     openedBy: filters.openedBy,
+    closedBy: filters.closedBy,
     tagId: filters.tagId,
     source: filters.source,
     from: tab === "done" ? filters.from : null,
@@ -256,7 +290,7 @@ export function getTicketFilterOptions() {
   return getJSON<TicketFilterOptions>("/api/ticketing/tickets/filter-options", { noStore: true });
 }
 
-/** Per ticket owner ("Opened by"): done = the Done tab over the given closed range, pending = the All open tab (any date). */
+/** Per employee: done = tickets they closed in the given range (whoever opened them), pending = their own open tickets (any date). */
 export type EmployeeTicketCounts = { userId: number; done: number; pending: number };
 
 export async function getEmployeeTicketCounts(range: TicketRange): Promise<EmployeeTicketCounts[]> {
@@ -265,9 +299,10 @@ export async function getEmployeeTicketCounts(range: TicketRange): Promise<Emplo
 }
 
 /**
- * /tickets filtered to one owner, on All open or on Done over a closed-date
- * range (TicketsPage reads these params). `preset` is a TicketDateRange preset;
- * `from`/`to` are its Custom days ("YYYY-MM-DD") and only sent for "custom".
+ * /tickets for one person (TicketsPage reads these params): their own open
+ * tickets on All open ("Opened by"), or the tickets they closed on Done
+ * ("Closed by") over a closed-date range. `preset` is a TicketDateRange
+ * preset; `from`/`to` are its Custom days ("YYYY-MM-DD"), sent for "custom" only.
  */
 export function employeeTicketsHref(
   userId: number,
@@ -276,7 +311,8 @@ export function employeeTicketsHref(
 ): string {
   const custom = tab === "done" && done?.preset === "custom";
   return `/tickets${query({
-    openedBy: userId,
+    openedBy: tab === "open" ? userId : null,
+    closedBy: tab === "done" ? userId : null,
     tab,
     range: tab === "done" ? done?.preset : null,
     from: custom ? done?.from : null,
@@ -298,7 +334,22 @@ export function openTicket(input: { chatId: string; messageId: string }) {
   return postJSON<TicketDetail>("/api/ticketing/tickets", input);
 }
 
-/** Close (→ done): any writer, and the ticket records who closed it. Reopen (done → open): owner or admin only (403 `not_your_ticket`). open ↔ waiting: any writer. */
+/** "Attach to ticket" choices for a client message of a tagged group. `q` searches like the Tickets page. */
+export function getAttachPicker(chatId: string, messageId: string, q = "") {
+  return getJSON<AttachPicker>(`/api/ticketing/picker/tickets${query({ chatId, messageId, q: q.trim() })}`, { noStore: true });
+}
+
+/**
+ * "Attach to ticket": puts a client message on a ticket of the same client,
+ * open or done; `reopen` also reopens a done one (same reopen rule as the
+ * drawer, else 403 `not_your_ticket` and nothing changes). 409
+ * `already_attached` / `message_has_ticket` (the message opened another ticket).
+ */
+export function attachMessageToTicket(ticketId: number, input: { chatId: string; messageId: string; reopen?: boolean }) {
+  return postJSON<TicketDetail>(`/api/ticketing/tickets/${ticketId}/messages`, input);
+}
+
+/** Close (→ done): any writer, and the ticket records who closed it. Reopen (done → open, same ticket): the opener, whoever closed it, or an admin (else 403 `not_your_ticket`). open ↔ waiting: any writer. */
 export function updateTicket(id: number, patch: TicketPatch) {
   return patchJSON<TicketDetail>(`/api/ticketing/tickets/${id}`, patch);
 }

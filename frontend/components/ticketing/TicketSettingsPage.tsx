@@ -28,13 +28,13 @@ const FIELDS: { key: Field; title: string; help: string }[] = [
   },
   {
     key: "close",
-    title: "Closes a ticket",
-    help: "As a reply to the client's message (or to the \"checking\"), closes that ticket; as a plain message, closes the sender's newest open ticket in that group.",
+    title: "Work finished (never opens)",
+    help: "Replies like \"done\" never close a ticket: close it by hand with Close ticket on the Tickets page. A reply with one of these words never opens a ticket either, even with an open word in it (\"done, noted\").",
   },
   {
     key: "ask",
     title: "Asking for information",
-    help: "Never opens or closes anything, even with an open or close word in it. Any message ending in \"?\" counts too.",
+    help: "Never opens anything, even with an open word in it. Any message ending in \"?\" counts too.",
   },
 ];
 

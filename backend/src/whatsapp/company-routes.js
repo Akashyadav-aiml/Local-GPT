@@ -417,12 +417,14 @@ router.get(
 
 // ---------------- GET /api/wa/company/messages/:chatId/:msgId/locate -------
 //
-// Which chat holds message :msgId, preferring :chatId. Tapping a quote uses it
-// when the original isn't in the open thread: "Reply privately" rows stored
-// before quoted_chat_id honoured contextInfo.remoteJid point at the 1:1 chat
-// while the original lives in the group. Read-only, same audience as
-// GET /messages/:chatId. No (session_id, id) index exists, so this scans the
-// session's messages; it only runs on a tap, never on render.
+// Which chat holds message :msgId (preferring :chatId), and when it was sent:
+// `{ chatId, ts }`. Tapping a quote uses `chatId` when the original isn't in
+// the open thread: "Reply privately" rows stored before quoted_chat_id
+// honoured contextInfo.remoteJid point at the 1:1 chat while the original
+// lives in the group. `ts` tells a jump how far back to page the thread out of
+// Postgres; 404 means the portal never stored the message. Read-only, same
+// audience as GET /messages/:chatId. No (session_id, id) index exists, so this
+// scans the session's messages; it only runs on a tap, never on render.
 router.get(
   "/messages/:chatId/:msgId/locate",
   requireAuth(),
@@ -432,7 +434,7 @@ router.get(
     if (!sess || !pool) return res.status(404).json({ error: "message not found" });
     const { chatId, msgId } = req.params;
     const { rows } = await pool.query(
-      `SELECT chat_id FROM messages
+      `SELECT chat_id, ts FROM messages
         WHERE session_id = $1 AND id = $2
         ORDER BY (chat_id = $3) DESC
         LIMIT 1`,
@@ -441,7 +443,7 @@ router.get(
     if (!rows[0] || isStatusJid(rows[0].chat_id)) {
       return res.status(404).json({ error: "message not found" });
     }
-    res.json({ chatId: rows[0].chat_id });
+    res.json({ chatId: rows[0].chat_id, ts: Number(rows[0].ts) });
   })
 );
 

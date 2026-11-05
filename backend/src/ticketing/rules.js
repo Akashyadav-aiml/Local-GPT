@@ -4,10 +4,12 @@
 //
 // Three admin-editable phrase lists (ticket_keywords, Ticketing → Settings):
 //   ask    the employee is asking the client for information — never opens
-//          or closes anything ("please share your MT5 ID", "which account?")
-//   close  the work is finished ("done", "resolved")
+//          anything ("please share your MT5 ID", "which account?")
+//   close  the work is finished ("done", "resolved") — never opens anything
+//          either; tickets are closed by hand, never by a chat reply
 //   open   the employee took the request on ("checking", "on it")
-// Precedence: ask > close > open. A message that ends with "?" is an ask.
+// Precedence: ask > close > open, so "done, noted" opens nothing. A message
+// that ends with "?" is an ask.
 // Matching is case-insensitive, on whole words: "done" matches "Done ✅" but
 // not "undone"; a phrase matches only as the same words in the same order.
 

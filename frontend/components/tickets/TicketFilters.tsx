@@ -14,9 +14,10 @@ const SELECT =
   "min-w-0 text-sm rounded-md bg-bg-surface border border-border-subtle text-text-primary px-2.5 py-2 outline-none focus:border-text-accent";
 
 /**
- * Search + priority / tag (client) / source / opened-by filters. The search box
- * is controlled; the page debounces it. `onClear` (shown while any filter is
- * set) resets them all.
+ * Search + priority / tag (client) / source / opened-by filters, plus
+ * closed-by while `closedBy` is given (the page passes it on the Done tab
+ * only). The search box is controlled; the page debounces it. `onClear`
+ * (shown while any filter is set) resets them all.
  */
 export function TicketFilters({
   search,
@@ -25,6 +26,8 @@ export function TicketFilters({
   onPriority,
   openedBy,
   onOpenedBy,
+  closedBy,
+  onClosedBy,
   tagId,
   onTagId,
   source,
@@ -38,6 +41,9 @@ export function TicketFilters({
   onPriority: (v: TicketPriority | "") => void;
   openedBy: number | null;
   onOpenedBy: (v: number | null) => void;
+  /** undefined = hide the "Closed by" select. */
+  closedBy?: number | null;
+  onClosedBy: (v: number | null) => void;
   tagId: number | null;
   onTagId: (v: number | null) => void;
   source: TicketSource | "";
@@ -118,6 +124,21 @@ export function TicketFilters({
             </option>
           ))}
         </select>
+        {closedBy !== undefined && (
+          <select
+            value={closedBy ?? ""}
+            onChange={(e) => onClosedBy(e.target.value ? Number(e.target.value) : null)}
+            aria-label="Closed by"
+            className={SELECT}
+          >
+            <option value="">Closed by anyone</option>
+            {options.closers.map((u) => (
+              <option key={u.id} value={u.id}>
+                {u.name}
+              </option>
+            ))}
+          </select>
+        )}
         {onClear && (
           <button
             type="button"

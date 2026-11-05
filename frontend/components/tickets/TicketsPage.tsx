@@ -71,6 +71,8 @@ export default function TicketsPage() {
   const [q, setQ] = useState("");
   const [priority, setPriority] = useState<TicketPriority | "">("");
   const [openedBy, setOpenedBy] = useState<number | null>(null);
+  // Only done tickets have a closer, so this filter shows and applies on Done only.
+  const [closedBy, setClosedBy] = useState<number | null>(null);
   const [tagId, setTagId] = useState<number | null>(null);
   const [source, setSource] = useState<TicketSource | "">("");
   const [preset, setPreset] = useState<RangePreset>("today");
@@ -81,7 +83,7 @@ export default function TicketsPage() {
     from.setDate(from.getDate() - 6);
     return { from: dayKey(from), to: dayKey(to) };
   });
-  const [options, setOptions] = useState<TicketFilterOptions>({ users: [], tags: [] });
+  const [options, setOptions] = useState<TicketFilterOptions>({ users: [], closers: [], tags: [] });
 
   // Rolls over at local midnight (the minute tick updates `now`).
   const dayStart = dayStartOf(now);
@@ -93,16 +95,23 @@ export default function TicketsPage() {
     return () => window.clearTimeout(id);
   }, [search]);
 
-  // Deep link from the Employees page:
-  // `?openedBy=<userId>&tab=open|done[&range=today|7d|30d|all|custom[&from=&to=]]`.
-  // Done opens on the range that was clicked (All when none), so the list
-  // matches the count. Read once on mount (before the config fetch enables
-  // loading), then stripped so a refresh shows the page's normal defaults.
+  // Deep link from the Employees page: `?openedBy=<userId>&tab=open` (their
+  // pending tickets) or `?closedBy=<userId>&tab=done[&range=today|7d|30d|all|custom[&from=&to=]]`
+  // (the tickets they closed). Done opens on the range that was clicked (All
+  // when none), so the list matches the count. Read once on mount (before the
+  // config fetch enables loading), then stripped so a refresh shows the
+  // page's normal defaults.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const owner = Number(params.get("openedBy"));
-    if (!Number.isInteger(owner) || owner <= 0) return;
+    const person = (key: string) => {
+      const id = Number(params.get(key));
+      return Number.isInteger(id) && id > 0 ? id : null;
+    };
+    const owner = person("openedBy");
+    const closer = person("closedBy");
+    if (owner == null && closer == null) return;
     setOpenedBy(owner);
+    setClosedBy(closer);
     const linkTab = params.get("tab");
     if (linkTab === "done") {
       setTab("done");
@@ -129,7 +138,15 @@ export default function TicketsPage() {
     const mySeq = ++seq.current;
     try {
       const [list, s] = await Promise.all([
-        listTickets(tab, { q, priority: priority || null, openedBy, tagId, source: source || null, ...range }),
+        listTickets(tab, {
+          q,
+          priority: priority || null,
+          openedBy,
+          closedBy: tab === "done" ? closedBy : null,
+          tagId,
+          source: source || null,
+          ...range,
+        }),
         getTicketCounts({ dayStart, ...range }),
       ]);
       if (mySeq !== seq.current) return;
@@ -141,7 +158,7 @@ export default function TicketsPage() {
       if (mySeq !== seq.current) return;
       setError(apiFailure(e, "Couldn't load the tickets.").message);
     }
-  }, [tab, q, priority, openedBy, tagId, source, range, dayStart]);
+  }, [tab, q, priority, openedBy, closedBy, tagId, source, range, dayStart]);
 
   const loadOptions = useCallback(() => {
     getTicketFilterOptions()
@@ -207,12 +224,13 @@ export default function TicketsPage() {
     );
   }
 
-  const filtered = Boolean(q || priority || openedBy != null || tagId != null || source);
+  const filtered = Boolean(q || priority || openedBy != null || (tab === "done" && closedBy != null) || tagId != null || source);
   function clearFilters() {
     setSearch("");
     setQ("");
     setPriority("");
     setOpenedBy(null);
+    setClosedBy(null);
     setTagId(null);
     setSource("");
   }
@@ -288,6 +306,8 @@ export default function TicketsPage() {
           onPriority={setPriority}
           openedBy={openedBy}
           onOpenedBy={setOpenedBy}
+          closedBy={tab === "done" ? closedBy : undefined}
+          onClosedBy={setClosedBy}
           tagId={tagId}
           onTagId={setTagId}
           source={source}

@@ -5,20 +5,23 @@
 //   GET    /config                       { enabled, canAdmin, canWrite }
 //
 // Tickets — everyone signed in reads; admin + operator write:
-//   GET    /tickets?tab=mine|open|waiting|overdue|done&q=&priority=&category=&openedBy=&tagId=&source=&from=&to=
+//   GET    /tickets?tab=mine|open|waiting|overdue|done&q=&priority=&category=&openedBy=&closedBy=&tagId=&source=&from=&to=
 //          { tickets, limited } — from/to (epoch ms, from inclusive, to exclusive)
 //          apply to the done tab only (by closed time); open tabs show everything
 //   GET    /tickets/summary?dayStart=&from=&to=   stats row + tab counts (`mine` = sidebar badge)
-//   GET    /tickets/filter-options       { users, tags } for the "Opened by" and "Tag" filters
-//   GET    /tickets/by-employee?from=&to=   { counts: [{ userId, done, pending }] } per owner;
-//          from/to (epoch ms) bound done by closed time, pending is everything not done
+//   GET    /tickets/filter-options       { users, closers, tags } for the "Opened by", "Closed by" and "Tag" filters
+//   GET    /tickets/by-employee?from=&to=   { counts: [{ userId, done, pending }] }: done = tickets the
+//          person closed (closed time in from/to, epoch ms), pending = their own tickets not done
 //   GET    /tickets/:id                  { ticket, events, messages, notes }
 //   POST   /tickets                      New ticket form, or { chatId, messageId } (chat menu)
 //   PATCH  /tickets/:id                  { status?, closeReason?, priority?, category? }
-//                                        to / from done: the owner or an admin only
+//                                        closing: any writer; reopening: the owner, whoever closed it, or an admin
 //   POST   /tickets/:id/notes            { body }
+//   POST   /tickets/:id/messages         { chatId, messageId, reopen? } "Attach to ticket" (chat menu):
+//                                        a client message onto a ticket of the same Group tag
 //   GET    /picker/groups                tagged groups (New ticket)
 //   GET    /picker/messages?chatId=      latest client messages of one
+//   GET    /picker/tickets?chatId=&messageId=&q=   the group's client's tickets, for "Attach to ticket"
 //   GET    /settings                     { open, close, ask, categories, sla }
 //
 // Admin only:
@@ -51,6 +54,7 @@ import {
 } from "./db.js";
 import {
   addNote,
+  attachMessage,
   createTicketByHand,
   employeeTicketCounts,
   filterOptions,
@@ -58,6 +62,7 @@ import {
   listTickets,
   pickerGroups,
   pickerMessages,
+  pickerTickets,
   saveSettings,
   ticketDetail,
   ticketSummary,
@@ -147,6 +152,7 @@ router.get(
         priority: q.priority === undefined ? null : String(q.priority),
         category: q.category ? String(q.category) : null,
         openedBy: q.openedBy ? parseId(q.openedBy, "user") : null,
+        closedBy: q.closedBy ? parseId(q.closedBy, "user") : null,
         tagId: q.tagId ? parseId(q.tagId, "tag") : null,
         source: q.source === undefined ? null : String(q.source),
         ...parseRange(q),
@@ -224,6 +230,19 @@ router.post(
   })
 );
 
+router.post(
+  "/tickets/:id/messages",
+  writer,
+  requireCsrf(),
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.id, "ticket");
+    const out = await attachMessage(req.companySessionId, id, actorOf(req), req.body || {});
+    if (!out) return ticketNotFound(res);
+    res.json(await ticketDetail(req.companySessionId, id));
+    changed(req, out.movedFrom ? [id, out.movedFrom] : [id]);
+  })
+);
+
 router.get(
   "/picker/groups",
   writer,
@@ -237,6 +256,21 @@ router.get(
   writer,
   asyncRoute(async (req, res) => {
     res.json({ messages: await pickerMessages(req.companySessionId, String(req.query.chatId || "")) });
+  })
+);
+
+router.get(
+  "/picker/tickets",
+  writer,
+  asyncRoute(async (req, res) => {
+    const q = req.query;
+    res.json(
+      await pickerTickets(req.companySessionId, actorOf(req), {
+        chatId: String(q.chatId || ""),
+        messageId: String(q.messageId || ""),
+        q: String(q.q || ""),
+      })
+    );
   })
 );
 
