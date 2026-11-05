@@ -7,10 +7,13 @@
 // edited-message rendering are all left exactly as they were.
 //
 // Web  : <a target="_blank" rel="noopener noreferrer"> → opens a new tab.
-// Native (Capacitor Android): the tap is routed to the device's default browser
-//        via Capacitor's onCreateWindow (Android Intent). The chat WebView is
-//        never navigated away, so the chat screen stays open. No native plugin
-//        is required — the existing APK picks this up from server.url, no rebuild.
+// Native (Capacitor Android): the tap calls window.open, which reaches
+//        MainActivity's onCreateWindow (APK 1.0.4+) and opens the phone's
+//        default browser; the chat WebView is never navigated away. Older APKs
+//        have no new-window handler, so the link may not open there.
+// Windows app (Tauri): the anchor's target="_blank" reaches the shell's
+//        new-window handler, which opens the default browser (desktop 1.0.2+;
+//        older shells open nothing).
 
 import { type MouseEvent, type ReactNode } from "react";
 import { isNativeApp } from "@/lib/native/capacitor";

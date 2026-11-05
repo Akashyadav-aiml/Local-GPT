@@ -8,9 +8,12 @@
 //
 //   reply to a client message, "open" phrase
 //     → a ticket was already opened on that message   nothing (no duplicates)
+//     → the message is a follow-up linked to ANOTHER  nothing: that query is
+//       employee's not-done ticket                    theirs ('ticket_open_taken')
 //     → otherwise                                     open a ticket (source chat);
-//       if the message was only linked to another ticket (a follow-up sent
-//       while that one was open), it moves to the new one ('message_moved')
+//       if the message was linked to the replier's own open ticket (a
+//       follow-up sent while it was open), it moves to the new one
+//       ('message_moved'), so they can split a separate query off
 //   "close" phrase ("done")       → nothing: closing is manual (Close ticket on
 //                                   the Tickets page); the phrase only stops a
 //                                   reply such as "done, noted" from opening one
@@ -19,7 +22,8 @@
 // The same pass links new client messages to that client's not-done ticket in
 // the group (so its Chat tab shows them), and every minute ./sla.js marks
 // tickets past their deadline. Several queries sent at once each still get
-// their own ticket as soon as someone replies "checking" to them.
+// their own ticket as soon as someone replies "checking" to them, unless a
+// query is already part of another employee's open ticket.
 //
 // Why a poll and not a hook: the message pipeline (_persistIncomingMessage) is
 // off limits, and Postgres is the truth. Messages typed on the company phone
@@ -43,6 +47,7 @@ import {
   linkMessage,
   subjectFrom,
   taggedGroup,
+  heldByAnotherEmployee,
   ticketStartedBy,
   withTx,
 } from "./tickets.js";
@@ -67,6 +72,12 @@ async function onOpenReply(db, sessionId, m, at) {
   if (await ticketStartedBy(db, sessionId, m.chat_id, client.id)) return null;
 
   const userId = m.replied_by_user_id;
+  // A follow-up linked to another employee's open ticket is their query: no second ticket.
+  const held = await heldByAnotherEmployee(db, sessionId, m.chat_id, client.id, userId);
+  if (held) {
+    logger.info({ ticketId: held.id, userId, messageId: client.id }, "ticket_open_taken");
+    return null;
+  }
 
   const group = await taggedGroup(db, sessionId, m.chat_id);
   const id = await insertTicket(db, {
@@ -103,8 +114,10 @@ async function handleMessage(db, sessionId, m, lists, now) {
 }
 
 /**
- * New client messages from a client who has a not-done ticket in that group
- * get linked to it (the newest one). Returns the changed ticket ids.
+ * Client messages a client sends AFTER they have a not-done ticket in that
+ * group (sent once it was opened, not merely after their first question) get
+ * linked to it (the newest one). Questions sent before anyone replied stay
+ * free, so another employee can take each one. Returns the changed ticket ids.
  */
 async function linkClientMessages(sessionId, since) {
   const { rows } = await pool.query(
@@ -113,7 +126,7 @@ async function linkClientMessages(sessionId, since) {
        JOIN ticket_tag_groups g ON g.session_id = t.session_id AND g.chat_id = t.chat_id
        JOIN messages m ON m.session_id = t.session_id AND m.chat_id = t.chat_id AND m.sender = t.source_sender
       WHERE t.session_id = $1 AND t.status <> 'done' AND t.source_sender IS NOT NULL
-        AND m.from_me = FALSE AND m.ts > t.source_ts AND m.ts >= $2
+        AND m.from_me = FALSE AND m.ts > t.opened_at AND m.ts >= $2
         AND NOT EXISTS (SELECT 1 FROM ticket_messages tm
                          WHERE tm.session_id = m.session_id AND tm.chat_id = m.chat_id AND tm.message_id = m.id)
         AND NOT EXISTS (SELECT 1 FROM tickets t2
@@ -127,6 +140,9 @@ async function linkClientMessages(sessionId, since) {
     try {
       const linked = await withTx(async (db) => {
         const at = Number(r.ts);
+        // Picked outside this transaction: the ticket may have been closed since.
+        const t = await db.query(`SELECT status FROM tickets WHERE id = $1 FOR UPDATE`, [r.ticket_id]);
+        if (!t.rows[0] || t.rows[0].status === "done") return false;
         if (!(await linkMessage(db, { sessionId, chatId: r.chat_id, messageId: r.id, ticketId: r.ticket_id, role: "client", at }))) {
           return false;
         }

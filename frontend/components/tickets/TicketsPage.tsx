@@ -204,8 +204,10 @@ export default function TicketsPage() {
     timer.current = window.setTimeout(() => {
       setNow(Date.now());
       void load();
+      // A first ticket opened or closed by someone adds them to "Opened by" / "Closed by".
+      loadOptions();
     }, 300);
-  }, [load]);
+  }, [load, loadOptions]);
   useEffect(() => () => {
     if (timer.current) window.clearTimeout(timer.current);
   }, []);

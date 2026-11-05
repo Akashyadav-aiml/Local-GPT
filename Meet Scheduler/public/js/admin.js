@@ -226,7 +226,7 @@
   // An in-person meeting has no Meet link: a map button instead of Join Meet (a tag while it has no
   // address yet), and never "pending".
   const joinButton = b => (b.format === 'in_person'
-    ? (b.location ? `<a class="btn btn-quiet btn-small" href="${esc(MS.mapsUrl(b.location))}" target="_blank" rel="noopener" title="${esc(b.location)}">${MS.pin()}In person</a>`
+    ? (b.location ? `<a class="btn btn-quiet btn-small" href="${esc(MS.mapsUrl(b.location, b.locationGeo))}" target="_blank" rel="noopener" title="${esc(b.location)}">${MS.pin()}In person</a>`
       : `<span class="tag">In person</span>`)
     : b.meetLink
       ? `<a class="btn btn-small" href="${esc(b.meetLink)}" target="_blank" rel="noopener">${MS.videocam()}Join Meet</a>`
@@ -315,14 +315,15 @@
             <li>
               <div class="row-time">${esc(fmtHost(b.start))}<span>to ${esc(fmtHost(b.end))}</span></div>
               <div class="row-main">
-                <p class="row-who"><strong>${esc(b.clientName)}</strong><span class="tag">${esc(b.title)}</span>${b.status === 'cancelled' ? `<span class="tag bad">Cancelled by ${b.cancelledBy === 'client' ? 'client' : 'admin'}</span>` : ''}</p>
+                <p class="row-who"><strong>${esc(b.clientName)}</strong><span class="tag">${esc(b.title)}</span>${b.cohosted ? '<span class="tag accent">Co-host</span>' : ''}${b.status === 'cancelled' ? `<span class="tag bad">Cancelled by ${b.cancelledBy === 'client' ? 'client' : 'admin'}</span>` : ''}</p>
+                ${b.cohosted ? `<p class="row-meta">Host: ${esc(b.host.name)}${b.host.email ? ` (<a href="mailto:${esc(b.host.email)}">${esc(b.host.email)}</a>)` : ''}. You were invited as a co-host; only the host can move or cancel it.</p>` : ''}
                 <p class="row-meta">${b.clientEmail ? `<a href="mailto:${esc(b.clientEmail)}">${esc(b.clientEmail)}</a>` : 'No email'}${b.clientTimezone !== hostTz() ? `<span class="sep">${esc(MS.fmtTime(b.start, b.clientTimezone))} for them (${esc(b.clientTimezone.replace(/_/g, ' '))})</span>` : ''}</p>
                 ${b.format === 'in_person' ? `<p class="row-meta">In person: ${esc(b.location || 'no address yet, send it to the client')}</p>` : ''}
                 ${b.cohosts.length ? `<p class="row-meta">Co-hosts: ${b.cohosts.map(e => `<a href="mailto:${esc(e)}">${esc(e)}</a>`).join(', ')}</p>` : ''}
                 ${b.notes ? `<p class="row-reason"><span class="row-meta">Reason:</span> ${esc(b.notes)}</p>` : ''}
                 <p class="row-meta">${b.source === 'link' ? 'Booked from a link' : 'Scheduled by admin'} on ${esc(stamp(b.createdAt))}${b.rescheduledAt ? `. Moved from ${esc(stamp(b.previousStart))} on ${esc(stamp(b.rescheduledAt))}` : ''}${b.cancelledAt ? `. Cancelled on ${esc(stamp(b.cancelledAt))}` : ''}</p>
               </div>
-              <div class="row-actions">${open ? `${joinButton(b)}<button type="button" class="btn btn-quiet btn-small" data-move="${b.id}">Reschedule</button><button type="button" class="btn btn-quiet btn-small" data-cancel="${b.id}" data-name="${esc(b.clientName)}" data-emailed="${b.clientEmail ? '1' : ''}">Cancel</button>` : ''}</div>
+              <div class="row-actions">${!open ? '' : b.cohosted ? joinButton(b) : `${joinButton(b)}<button type="button" class="btn btn-quiet btn-small" data-move="${b.id}">Reschedule</button><button type="button" class="btn btn-quiet btn-small" data-cancel="${b.id}" data-name="${esc(b.clientName)}" data-emailed="${b.clientEmail ? '1' : ''}">Cancel</button>`}</div>
             </li>`; }).join('')}
           </ul></section>`).join('') : `<div class="empty"><strong>${esc(emptyText[0])}</strong>${esc(emptyText[1])}</div>`}`;
     main.querySelector('.seg').addEventListener('click', e => {

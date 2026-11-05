@@ -9,7 +9,7 @@ import { TagPill } from "@/components/ticketing/TagPill";
 import { ago } from "@/components/tickets/TicketBits";
 import { useSelfDigits } from "@/lib/company-session";
 import { apiFailure } from "@/lib/employees";
-import { renderMentionedText } from "@/lib/sender";
+import { prettifyMediaMarker, renderMentionedText } from "@/lib/sender";
 import {
   CHANNELS,
   CHANNEL_LABEL,
@@ -290,7 +290,7 @@ export function NewTicketDialog({ onClose, onCreated }: { onClose: () => void; o
                             <span className="ml-auto shrink-0">{m.hasTicket ? "Already has a ticket" : ago(m.ts)}</span>
                           </div>
                           <p className="text-sm text-text-primary line-clamp-2 break-words">
-                            {renderMentionedText(m.text, m.mentions, selfDigits) || (
+                            {prettifyMediaMarker(renderMentionedText(m.text, m.mentions, selfDigits)) || (
                               <span className="italic text-text-tertiary">(media)</span>
                             )}
                           </p>

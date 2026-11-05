@@ -65,6 +65,16 @@ module.exports = {
     calendarId: env.GOOGLE_CALENDAR_ID || 'primary',
     sendInvites: (env.GOOGLE_SEND_INVITES || 'true').toLowerCase() === 'true',
   },
+  // The map on the booking page where a client gives the address of an in-person meeting
+  // (public/js/place-picker.js). MAP_TILES_URL: an https tile template with {z}, {x} and {y} (no {s});
+  // its origin is added to the pages' img-src. MAP_ATTRIBUTION: the credit shown on the map, plain text.
+  // GEOCODER_URL: a Nominatim-compatible service for the address search and "address from the pin"
+  // (src/geocode.js); set it blank to turn both off (the map and typing the address still work).
+  map: {
+    tilesUrl: (env.MAP_TILES_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png').trim(),
+    attribution: (env.MAP_ATTRIBUTION || '© OpenStreetMap contributors').trim(),
+    geocoderUrl: (env.GEOCODER_URL ?? 'https://nominatim.openstreetmap.org').trim().replace(/\/+$/, ''),
+  },
   reminderPollMs: Number(env.REMINDER_POLL_MS || 30000),
   // The 4XBO Portal sign-in is the only sign-in. Each request is tied to the portal session cookie and
   // checked against the portal's /api/auth/me (src/crm.js); there are no passwords here and no Sign in

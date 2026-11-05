@@ -90,10 +90,10 @@ test('clients book the link\'s format; on a Client chooses link they pick one', 
     assert.deepEqual([meet.body.format, meet.body.location], ['meet', '']);
     assert.deepEqual([g.events[0].meet, g.events[0].location], [true, '']);
 
-    // An in-person link: always at its own address, whatever the client sends.
-    const visit = await s.call('POST', '/api/public/bookings', { type: inPerson.slug, start: slots[4], ...client, format: 'meet' });
+    // An in-person link: always at its own address, whatever the client sends (no client address, no pin).
+    const visit = await s.call('POST', '/api/public/bookings', { type: inPerson.slug, start: slots[4], ...client, format: 'meet', location: 'My flat', geo: { lat: 1, lng: 2 } });
     assert.equal(visit.status, 201, JSON.stringify(visit.body));
-    assert.deepEqual([visit.body.format, visit.body.location, visit.body.meetLink], ['in_person', OFFICE, null]);
+    assert.deepEqual([visit.body.format, visit.body.location, visit.body.locationGeo, visit.body.meetLink], ['in_person', OFFICE, null, null]);
     assert.deepEqual([g.events[1].meet, g.events[1].location], [false, OFFICE], 'a Calendar event at the address, without Meet');
 
     // Client chooses: a pick is kept; a bad one is refused on the format field; none (a page loaded
@@ -105,10 +105,27 @@ test('clients book the link\'s format; on a Client chooses link they pick one', 
     const none = await s.call('POST', '/api/public/bookings', { type: choice.slug, start: slots[12], ...client, email: 'b@example.com' });
     assert.deepEqual([none.status, none.body.format], [201, 'meet']);
 
-    // In person on a link without an address: booked, with the address to follow.
-    const later = await s.call('POST', '/api/public/bookings', { type: noAddress.slug, start: slots[1], ...client, email: 'c@example.com', format: 'in_person' });
-    assert.deepEqual([later.status, later.body.format, later.body.location], [201, 'in_person', '']);
-    assert.deepEqual([g.events.at(-1).meet, g.events.at(-1).location], [false, '']);
+    // A link without an address meets at the client's: the page is told to ask for it, and booking in
+    // person needs it. Google Meet on the same link needs none.
+    const page = slug => s.call('GET', `/api/public/types/${slug}`).then(r => r.body.clientAddress);
+    assert.deepEqual([await page(noAddress.slug), await page(choice.slug), await page(inPerson.slug), await page(meetOnly.slug)], [true, false, false, false]);
+    const before = g.events.length;
+    const missing = await s.call('POST', '/api/public/bookings', { type: noAddress.slug, start: slots[1], ...client, email: 'c@example.com', format: 'in_person', location: '  ' });
+    assert.deepEqual([missing.status, Boolean(missing.body.fields?.location)], [422, true], 'no address, no booking');
+    for (const geo of [{ lat: 91, lng: 0 }, { lat: '19', lng: '72' }, 'here'])
+      assert.equal((await s.call('POST', '/api/public/bookings', { type: noAddress.slug, start: slots[1], ...client, email: 'c@example.com', format: 'in_person', location: 'Flat 4, Pali Hill', geo })).status, 422, JSON.stringify(geo));
+    assert.equal(g.events.length, before, 'nothing reached Google');
+    const home = await s.call('POST', '/api/public/bookings', { type: noAddress.slug, start: slots[1], ...client, email: 'c@example.com', format: 'in_person', location: ' Flat 4, Pali Hill, Bandra West ', geo: { lat: 19.0679321, lng: 72.8262 } });
+    assert.equal(home.status, 201, JSON.stringify(home.body));
+    assert.deepEqual([home.body.format, home.body.location, home.body.locationGeo], ['in_person', 'Flat 4, Pali Hill, Bandra West', { lat: 19.067932, lng: 72.8262 }]);
+    assert.deepEqual([g.events.at(-1).meet, g.events.at(-1).location], [false, 'Flat 4, Pali Hill, Bandra West'], 'the Calendar event is at the client\'s address');
+    assert.ok(g.events.at(-1).description.includes('Map: https://www.google.com/maps/search/?api=1&query=19.067932%2C72.826200'), g.events.at(-1).description);
+    const typed = await s.call('POST', '/api/public/bookings', { type: noAddress.slug, start: slots[5], ...client, email: 'd@example.com', format: 'in_person', location: 'Flat 9, Carter Road' });
+    assert.deepEqual([typed.status, typed.body.location, typed.body.locationGeo], [201, 'Flat 9, Carter Road', null], 'the pin is optional');
+    const online = await s.call('POST', '/api/public/bookings', { type: noAddress.slug, start: slots[9], ...client, email: 'e@example.com', format: 'meet' });
+    assert.deepEqual([online.status, online.body.format], [201, 'meet']);
+    const csv = (await s.call('GET', '/api/admin/bookings.csv')).text;
+    assert.match(csv, /"In person","Flat 4, Pali Hill, Bandra West","https:\/\/www\.google\.com\/maps\/search\/\?api=1&query=19\.067932%2C72\.826200","Host"\r\n/);
   } finally { g.restore(); await s.close(); }
 });
 
@@ -136,7 +153,7 @@ test('the panel picks either format for one meeting, at the address typed for it
     const long = await s.call('POST', '/api/admin/bookings', { typeId: starter.id, start: slots[14], ...client, format: 'in_person', location: 'x'.repeat(301) });
     assert.deepEqual([long.status, Boolean(long.body.fields?.location)], [422, true]);
     const csv = (await s.call('GET', '/api/admin/bookings.csv')).text;
-    assert.match(csv, /"In person","Blue Tokai, Bandra"\r\n/);
+    assert.match(csv, /"In person","Blue Tokai, Bandra","","Host"\r\n/, 'a typed address has no map pin');
   } finally { g.restore(); await s.close(); }
 });
 
@@ -182,10 +199,29 @@ test('emails of an in-person meeting say where, link the map, and have no Meet b
   assert.match(invite.text, /confirmation with the time and the address/);
 });
 
-test('an in-person meeting without an address: the client is told it will follow, the host to send it', () => {
+test('the client\'s own address with a map pin: every email and the calendar point at the pin', () => {
+  const settings = { timezone: 'Asia/Kolkata', reminder_offsets: [60], host_name: 'Akash Yadav', notify_email: 'akash@host.example' };
+  const HOME = 'Flat 4, Pali Hill, Bandra West, Mumbai';
+  const b = {
+    id: 11, user_id: null, title: 'Coffee', source: 'link', status: 'confirmed', format: 'in_person', location: HOME, location_geo: '19.067932,72.826200',
+    client_name: 'Asha Rao', client_email: 'asha@example.com', client_timezone: 'Asia/Kolkata',
+    start_utc: Date.parse('2026-10-16T07:30:00Z'), end_utc: Date.parse('2026-10-16T08:00:00Z'),
+    meet_link: null, cancel_token: 'tok11', link_key: 'abcdef123458', slug: 'coffee-abcdef123458', notes: '', created_at: Date.parse('2026-10-01T00:00:00Z'),
+  };
+  const pin = 'https://www.google.com/maps/search/?api=1&query=19.067932%2C72.826200';
+  const conf = mailer.render('client_confirmation', b, settings);
+  assert.ok(conf.text.includes(`Where: ${HOME} (${pin})`), conf.text);
+  assert.ok(conf.html.includes(`href="${pin.replace(/&/g, '&amp;')}"`) && conf.html.includes('Get directions'), 'Get directions opens the pin');
+  assert.ok(conf.text.includes(`location=${encodeURIComponent(HOME)}`), 'the calendar links keep the address as Location');
+  assert.ok(conf.text.includes(encodeURIComponent(`Where: ${HOME} (${pin})`)), 'and the pin in the details');
+  assert.ok(mailer.render('host_new_booking', b, settings).text.includes(`Where: ${HOME} (${pin})`), 'the host gets the address and the pin');
+  assert.ok(mailer.render('client_reminder', b, settings, { offset: 60 }).text.includes(`Where: ${HOME} (${pin})`), 'so does the reminder');
+});
+
+test('an in-person meeting without an address (scheduled from the panel): the client is told it will follow, the host to send it', () => {
   const settings = { timezone: 'Asia/Kolkata', reminder_offsets: [60], host_name: 'Akash Yadav', notify_email: 'akash@host.example' };
   const b = {
-    id: 10, user_id: null, title: 'Coffee', source: 'link', status: 'confirmed', format: 'in_person', location: '',
+    id: 10, user_id: null, title: 'Coffee', source: 'admin', status: 'confirmed', format: 'in_person', location: '',
     client_name: 'Asha Rao', client_email: 'asha@example.com', client_timezone: 'Asia/Kolkata',
     start_utc: Date.parse('2026-10-16T07:30:00Z'), end_utc: Date.parse('2026-10-16T08:00:00Z'),
     meet_link: null, cancel_token: 'tok10', link_key: 'abcdef123457', slug: 'coffee-abcdef123457', notes: '', created_at: Date.parse('2026-10-01T00:00:00Z'),
@@ -195,7 +231,8 @@ test('an in-person meeting without an address: the client is told it will follow
   assert.ok(!conf.html.includes('Get directions') && !conf.text.includes('google.com/maps'), 'no map for no address');
   assert.doesNotMatch(conf.text, /Google Meet|link will be sent/);
   assert.match(mailer.render('host_new_booking', b, settings).text, /Where: In person\. No address yet: send it to the client\./);
+  // An emailed link without an address: the client gives theirs when booking.
   const invite = mailer.render('invite_link', null, settings, { title: 'Coffee', duration: 30, url: 'http://x/coffee-abcdef123457', format: 'in_person', address: '' }, null);
-  assert.match(invite.text, /in person\. The address will follow by email\./);
-  assert.match(invite.text, /confirmation with the time as soon as you book/);
+  assert.match(invite.text, /in person at your address, which you add when you book\./);
+  assert.match(invite.text, /confirmation with the time and the address as soon as you book/);
 });

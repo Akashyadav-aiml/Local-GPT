@@ -7,6 +7,8 @@ process.env.GOOGLE_CLIENT_SECRET = '';
 process.env.TOKEN_KEY = 'ab'.repeat(32);
 process.env.PUBLIC_BASE_URL = 'http://test.local';
 process.env.REMINDER_POLL_MS = '3600000';
+// No requests to OpenStreetMap's geocoder from tests; test/places.test.js points it at a local stand-in.
+process.env.GEOCODER_URL = '';
 const origLog = console.log; console.log = (...a) => { if (!String(a[0]).startsWith('[email:simulated]')) origLog(...a); };
 
 const http = require('node:http');

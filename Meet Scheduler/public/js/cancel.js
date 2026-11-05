@@ -26,7 +26,7 @@
     root.innerHTML = `<h1>Your booking</h1>
       <p><strong>${esc(b.title)}</strong></p>
       <p class="tnum">${esc(when)}</p>
-      ${b.format === 'in_person' ? (b.location ? `<p>In person: ${esc(b.location)} (<a href="${esc(MS.mapsUrl(b.location))}" target="_blank" rel="noopener">directions</a>)</p>` : `<p>In person. ${esc(MS.ADDRESS_TO_FOLLOW)}</p>`)
+      ${b.format === 'in_person' ? (b.location ? `<p>In person: ${esc(b.location)} (<a href="${esc(MS.mapsUrl(b.location, b.locationGeo))}" target="_blank" rel="noopener">directions</a>)</p>` : `<p>In person. ${esc(MS.ADDRESS_TO_FOLLOW)}</p>`)
         : b.meetLink ? `<p>Google Meet: <a href="${esc(b.meetLink)}" target="_blank" rel="noopener">${esc(b.meetLink)}</a></p>` : ''}
       <div class="notice notice-error gap-top" role="alert" id="cerr">${esc(message)}</div>
       ${started ? `<p class="gap-top">This meeting has already started, so it can no longer be cancelled here.</p>` :

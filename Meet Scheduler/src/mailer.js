@@ -100,19 +100,21 @@ const COPY = {
     heading: x => `Choose a time for your ${x.payload.title.toLowerCase()}`,
     intro: x => `${x.payload.name ? `Hi ${x.payload.name}, ` : ''}${x.payload.message || `please pick a time that suits you. ${inviteWhere(x.payload)}`}`,
     button: 'See available times',
-    footer: p => (p.format === 'in_person' ? `You will get a confirmation with the time${p.address ? ' and the address' : ''} as soon as you book.`
+    footer: p => (p.format === 'in_person' ? 'You will get a confirmation with the time and the address as soon as you book.'
       : p.format === 'choice' ? 'You will get a confirmation with the details as soon as you book.'
       : 'You will get a confirmation with the Google Meet link as soon as you book.'),
   },
 };
-// Where an emailed booking link's meeting happens (payload.format is the link's; older rows are Meet).
+// Where an emailed booking link's meeting happens (payload.format is the link's; older rows are Meet). A
+// link without an address meets at the client's, which they give when they book (src/bookings.js).
 function inviteWhere(p) {
-  if (p.format === 'in_person') return p.address ? `The meeting is ${p.duration} minutes, in person at ${p.address}.` : `The meeting is ${p.duration} minutes, in person. The address will follow by email.`;
+  if (p.format === 'in_person') return p.address ? `The meeting is ${p.duration} minutes, in person at ${p.address}.` : `The meeting is ${p.duration} minutes, in person at your address, which you add when you book.`;
   if (p.format === 'choice') return `The meeting is ${p.duration} minutes, on Google Meet or in person, as you prefer.`;
   return `The call is ${p.duration} minutes on Google Meet.`;
 }
-// An in-person meeting's address as a Google Maps search, for the Where row and Get directions.
-const mapsUrl = address => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address)}`;
+// An in-person meeting's place on Google Maps, for the Where row, Get directions and the Calendar event:
+// the client's map pin ("lat,lng") when there is one, as it is exact, else a search for the address.
+const mapsUrl = (address, geo = '') => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(geo || address)}`;
 
 // ---------- Layout ----------
 // Email colours: a copy of public/css/tokens.css (light, then dark), kept in step by hand. This is the
@@ -241,7 +243,7 @@ function meetingRows(b, tz, other, { meet = true, host = false } = {}) {
   const rows = [[L.meeting, b.title], [L.when, T.formatRange(b.start_utc, b.end_utc, tz)]];
   if (other && other.tz && other.tz !== tz) rows.push([other.label, T.formatRange(b.start_utc, b.end_utc, other.tz)]);
   rows.push([L.length, COPY.minutes(minutesOf(b))]);
-  const where = b.location ? a(mapsUrl(b.location), b.location) : host ? COPY.addressForHost : COPY.addressToFollow;
+  const where = b.location ? a(mapsUrl(b.location, b.location_geo), b.location) : host ? COPY.addressForHost : COPY.addressToFollow;
   if (meet) rows.push(b.format === 'in_person' ? [L.where, where] : [L.meet, b.meet_link ? a(b.meet_link) : COPY.meetPending]);
   return rows;
 }
@@ -250,7 +252,7 @@ const notesRow = (b, label) => (notesOf(b) ? [[label, { multiline: notesOf(b) }]
 // The calendar entry the Add-to-calendar links and invite.ics describe.
 function calendarEntry(b, host) {
   const details = [
-    b.format === 'in_person' ? `${COPY.label.where}: ${b.location || COPY.addressToFollow}` : b.meet_link && `Google Meet: ${b.meet_link}`,
+    b.format === 'in_person' ? `${COPY.label.where}: ${b.location ? `${b.location}${b.location_geo ? ` (${mapsUrl(b.location, b.location_geo)})` : ''}` : COPY.addressToFollow}` : b.meet_link && `Google Meet: ${b.meet_link}`,
     notesOf(b) && `${COPY.label.notes}: ${notesOf(b)}`,
     `${COPY.hostTitle}: ${host.label}${host.email ? ` <${host.email}>` : ''}`,
     `Reschedule: ${links.rescheduleUrl(b.cancel_token)}`,
@@ -314,7 +316,7 @@ function render(kind, b, settings, payload, userId = b?.user_id ?? null) {
   const L = COPY.label;
   const ownNotes = b?.source === 'admin' ? L.agenda : L.yourNotes;
   const manage = b ? COPY.manage(links.rescheduleUrl(b.cancel_token), links.cancelUrl(b.cancel_token)) : null;
-  const meetButton = b?.format === 'in_person' ? (b.location ? { href: mapsUrl(b.location), label: COPY.directions } : null)
+  const meetButton = b?.format === 'in_person' ? (b.location ? { href: mapsUrl(b.location, b.location_geo), label: COPY.directions } : null)
     : b?.meet_link ? { href: b.meet_link, label: words.button } : null;
   const clientSide = { tz: settings.timezone, label: L.hostTime };
   const hostSide = { tz: b?.client_timezone, label: L.clientTime };
@@ -476,4 +478,4 @@ function startWorker(db) {
   return handle;
 }
 
-module.exports = { render, hostIdentity, COPY, enqueue, enqueueForNewBooking, enqueueForReschedule, enqueueForCancellation, processDue, startWorker, loadBooking, describeOffset };
+module.exports = { render, hostIdentity, COPY, enqueue, enqueueForNewBooking, enqueueForReschedule, enqueueForCancellation, processDue, startWorker, loadBooking, describeOffset, mapsUrl };

@@ -1,6 +1,6 @@
 [package]
 name = "fourxbo-desktop"
-version = "1.0.1"
+version = "1.0.2"
 description = "4XBO Support — Windows desktop client (thin wrapper around the live web app)"
 authors = ["4XBO"]
 edition = "2021"
@@ -22,6 +22,9 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
+# Opens chat links in the user's default browser (only its open_url helper is
+# used; no command is exposed to the website).
+tauri-plugin-opener = "2"
 
 # Smaller, faster release binaries for a thin client.
 [profile.release]

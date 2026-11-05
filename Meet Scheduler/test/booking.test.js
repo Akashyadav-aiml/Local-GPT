@@ -216,7 +216,7 @@ test('co-hosts from the panel are Google guests next to the client, and get no e
     assert.deepEqual(list.map(x => x.cohosts), [['ravi@example.com', 'meera@4xbo.com']], 'listed, and found by a co-host email');
     const to = s.db.prepare('SELECT DISTINCT to_email FROM notifications').all().map(n => n.to_email);
     assert.ok(!to.includes('ravi@example.com') && !to.includes('meera@4xbo.com'), `app emails went to ${to}`);
-    assert.match((await s.call('GET', '/api/admin/bookings.csv')).text, /"Co-hosts","Format","Address"\r\n.*"ravi@example\.com, meera@4xbo\.com","Google Meet",""\r\n/s);
+    assert.match((await s.call('GET', '/api/admin/bookings.csv')).text, /"Co-hosts","Format","Address","Map","Your role"\r\n.*"ravi@example\.com, meera@4xbo\.com","Google Meet","","","Host"\r\n/s);
 
     // Without a client email only the co-hosts are guests.
     const walkIn = await s.call('POST', '/api/admin/bookings', { typeId, start: slots[2], name: 'Walk-in', email: '', cohosts: ['ravi@example.com'] });

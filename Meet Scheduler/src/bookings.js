@@ -64,24 +64,43 @@ function validateCohosts(list, clientEmail) {
 // address) or 'choice' (the client picks one of the two; what every link is unless set otherwise); a
 // booking's is 'meet' or 'in_person', with location the address it is at ('' for Meet). From a link: the
 // link's format, or the client's pick when it is 'choice' (no pick, as from a page loaded before the
-// choice existed, is Google Meet); the address is always the link's. From the panel: the admin's pick,
-// whatever the link allows (default: the link's own, Meet for 'choice'), at the address typed for this
-// meeting (default: the link's). The address may be blank: the meeting is in person and the host sends
-// the address ("address to follow" in emails and pages). An in-person meeting has no Meet link at all,
-// never a pending one (src/mailer.js).
+// choice existed, is Google Meet); the address is the link's, or, on a link with none, the client's own
+// (required; clientGivesAddress), optionally with the pin they put on the map. From the panel: the
+// admin's pick, whatever the link allows (default: the link's own, Meet for 'choice'), at the address
+// typed for this meeting (default: the link's). There the address may be blank: the meeting is in person
+// and the host sends the address ("address to follow" in emails and pages). An in-person meeting has no
+// Meet link at all, never a pending one (src/mailer.js).
 const TYPE_FORMATS = ['meet', 'in_person', 'choice'];
 const MAX_ADDRESS = 300;
-function resolveFormat(type, { format, location } = {}, source) {
+// A link whose in-person meetings are at the client's address: it can be in person and has no address of
+// its own. The booking page asks for it, with a map (public/js/place-picker.js, /api/public/places).
+const clientGivesAddress = t => (t.format === 'in_person' || t.format === 'choice') && !String(t.address ?? '').trim();
+// The client's pin: { lat, lng } (numbers) -> "lat,lng" at 6 decimals; '' when there is none.
+function geoOf(v, fail) {
+  if (v === undefined || v === null || v === '') return '';
+  const ok = typeof v === 'object' && typeof v.lat === 'number' && typeof v.lng === 'number'
+    && Number.isFinite(v.lat) && Number.isFinite(v.lng) && Math.abs(v.lat) <= 90 && Math.abs(v.lng) <= 180;
+  if (!ok) fail('location', 'Put the pin on the map again.');
+  return `${v.lat.toFixed(6)},${v.lng.toFixed(6)}`;
+}
+// "lat,lng" as the API gives it: { lat, lng } or null.
+function geoView(s) {
+  const m = /^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/.exec(s || '');
+  return m ? { lat: Number(m[1]), lng: Number(m[2]) } : null;
+}
+function resolveFormat(type, { format, location, geo } = {}, source) {
   const fail = (field, msg) => { const e = new BookingError(422, 'invalid', 'Check the highlighted fields.'); e.fields = { [field]: msg }; throw e; };
   let f;
   if (source === 'link' && type.format !== 'choice') f = type.format;
   else if (format === 'meet' || format === 'in_person') f = format;
   else if (format === undefined || format === null || format === '') f = type.format === 'in_person' ? 'in_person' : 'meet';
   else fail('format', 'Choose Google Meet or in person.');
-  if (f !== 'in_person') return { format: 'meet', location: '' };
-  const where = String((source === 'link' ? type.address : location ?? type.address) ?? '').trim();
+  if (f !== 'in_person') return { format: 'meet', location: '', geo: '' };
+  const fromClient = source === 'link' && clientGivesAddress(type);
+  const where = String((source === 'link' && !fromClient ? type.address : location ?? type.address) ?? '').trim();
+  if (fromClient && !where) fail('location', 'Enter the address where we should meet you.');
   if (where.length > MAX_ADDRESS) fail('location', `Use ${MAX_ADDRESS} characters or fewer.`);
-  return { format: 'in_person', location: where };
+  return { format: 'in_person', location: where, geo: fromClient ? geoOf(geo, fail) : '' };
 }
 
 async function externalBusyAround(userId, startUtc) {
@@ -123,9 +142,9 @@ async function createBooking(db, { typeId, typeSlug, userId = null, start, clien
         throw new BookingError(409, 'slot_taken', 'That time was just taken or is no longer available. Choose another time.');
       }
       const token = crypto.randomBytes(24).toString('base64url');
-      const r = db.prepare(`INSERT INTO bookings (user_id, meeting_type_id, start_utc, end_utc, buffer_min, client_name, client_email, client_timezone, notes, source, cancel_token, created_at, cohosts, format, location)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(owner, type.id, startUtc, endUtc, type.buffer_min, c.name, c.email, clientTz, c.notes, source, token, now, JSON.stringify(co), m.format, m.location);
+      const r = db.prepare(`INSERT INTO bookings (user_id, meeting_type_id, start_utc, end_utc, buffer_min, client_name, client_email, client_timezone, notes, source, cancel_token, created_at, cohosts, format, location, location_geo)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(owner, type.id, startUtc, endUtc, type.buffer_min, c.name, c.email, clientTz, c.notes, source, token, now, JSON.stringify(co), m.format, m.location, m.geo);
       return { id: Number(r.lastInsertRowid) };
     });
   } catch (e) {
@@ -140,7 +159,9 @@ async function createBooking(db, { typeId, typeSlug, userId = null, start, clien
   try {
     ev = await google.createMeetEvent(owner, {
       title: `${type.title}: ${c.name}`,
-      description: [`Booked via ${source === 'link' ? 'booking link' : 'admin panel'}.`, `Client: ${c.name}${c.email ? ` <${c.email}>` : ''}`, c.notes ? `Reason: ${c.notes}` : ''].filter(Boolean).join('\n'),
+      // An in-person meeting's place is the event's Location; the description adds the exact map pin.
+      description: [`Booked via ${source === 'link' ? 'booking link' : 'admin panel'}.`, `Client: ${c.name}${c.email ? ` <${c.email}>` : ''}`, c.notes ? `Reason: ${c.notes}` : '',
+        m.location ? `Where: ${m.location}\nMap: ${mailer.mapsUrl(m.location, m.geo)}` : ''].filter(Boolean).join('\n'),
       // No client email: the client is no guest, so Google invites only the co-hosts (if any).
       startUtc, endUtc, meet: m.format === 'meet', location: m.location,
       attendees: [...(c.email ? [{ email: c.email, displayName: c.name }] : []), ...co.map(email => ({ email }))],
@@ -252,11 +273,11 @@ function publicView(b, settings) {
     start: new Date(b.start_utc).toISOString(), end: new Date(b.end_utc).toISOString(),
     durationMin: Math.round((b.end_utc - b.start_utc) / MIN),
     clientName: b.client_name, clientEmail: b.client_email, clientTimezone: b.client_timezone,
-    meetLink: b.meet_link, format: b.format, location: b.location, hostTimezone: settings.timezone, hostName: mailer.hostIdentity(b.user_id, settings).name,
+    meetLink: b.meet_link, format: b.format, location: b.location, locationGeo: geoView(b.location_geo), hostTimezone: settings.timezone, hostName: mailer.hostIdentity(b.user_id, settings).name,
     cancelUrl: links.cancelUrl(b.cancel_token),
     rescheduleUrl: links.rescheduleUrl(b.cancel_token),
     bookUrl: links.bookingUrl(b),
   };
 }
 
-module.exports = { createBooking, cancelBooking, rescheduleBooking, movingType, publicView, BookingError, validateClient, validateCohosts, TYPE_FORMATS, MAX_ADDRESS };
+module.exports = { createBooking, cancelBooking, rescheduleBooking, movingType, publicView, BookingError, validateClient, validateCohosts, TYPE_FORMATS, MAX_ADDRESS, clientGivesAddress, geoView };

@@ -87,6 +87,41 @@ test('each dashboard sees and changes only its own links, hours, settings, booki
   } finally { google.sendEmail = orig; await s.close(); }
 });
 
+test("a co-host's dashboard lists the host's meeting read-only; nobody else sees it", async () => {
+  const s = await start();
+  try {
+    const { alice, bob } = await twoUsers(s);
+    const carol = dbm.createUser(s.db, { email: 'carol@example.com', hostName: 'Carol' });
+    crm.link('u-carol', carol.id);
+    const carolCall = s.signIn('u-carol');
+    const slot = await firstSlot(s, bob.type.slug);
+    // Bob schedules from his panel and invites Alice's Google account (any case) as a co-host.
+    const made = await bob.call('POST', '/api/admin/bookings', { typeId: bob.type.id, start: slot, name: 'Ravi', email: 'ravi@client.com',
+      notes: 'Account review', timezone: 'Asia/Kolkata', cohosts: ['Alice@Example.com', 'outsider@other.com'] });
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+
+    const [seen] = (await alice.call('GET', '/api/admin/bookings?view=upcoming')).body;
+    assert.deepEqual([seen.id, seen.clientName, seen.cohosted, seen.host.name], [made.body.id, 'Ravi', true, 'Bob']);
+    assert.equal((await bob.call('GET', '/api/admin/bookings?view=upcoming')).body[0].cohosted, undefined, "the host's own row");
+    assert.equal((await alice.call('GET', '/api/admin/bookings?view=upcoming&q=review')).body.length, 1, 'search covers it');
+    assert.match((await alice.call('GET', '/api/admin/bookings.csv')).text, /"Co-host \(host: Bob, bob@example\.com\)"\r\n/);
+    assert.deepEqual((await carolCall('GET', '/api/admin/bookings?view=all')).body, [], 'not invited');
+    // Read-only: only the host moves or cancels it.
+    for (const [method, url, body] of [
+      ['POST', `/api/admin/bookings/${seen.id}/cancel`],
+      ['POST', `/api/admin/bookings/${seen.id}/reschedule`, { start: slot }],
+      ['GET', `/api/admin/bookings/${seen.id}/availability?${range()}`],
+    ]) assert.equal((await alice.call(method, url, body)).status, 404, `${method} ${url}`);
+    // It never blocks the co-host's own calendar (a dashboard is one person's links and hours).
+    assert.ok(Object.values((await s.call('GET', `/api/public/availability?type=${alice.type.slug}&${range()}`)).body.days).flat().includes(slot));
+
+    // The host's cancel moves it to the co-host's Cancelled list too.
+    assert.equal((await bob.call('POST', `/api/admin/bookings/${seen.id}/cancel`)).status, 200);
+    assert.deepEqual((await alice.call('GET', '/api/admin/bookings?view=upcoming')).body, []);
+    assert.equal((await alice.call('GET', '/api/admin/bookings?view=cancelled')).body[0].id, seen.id);
+  } finally { await s.close(); }
+});
+
 test('two dashboards can have meetings at the same time; one dashboard never double-books', async () => {
   const s = await start();
   try {

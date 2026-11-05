@@ -221,6 +221,9 @@ function migrate(db) {
   addColumn(db, 'meeting_types', 'address', "TEXT NOT NULL DEFAULT ''");
   addColumn(db, 'bookings', 'format', "TEXT NOT NULL DEFAULT 'meet'");
   addColumn(db, 'bookings', 'location', "TEXT NOT NULL DEFAULT ''");
+  // The client's pin for the address they gave on the booking page (public/js/place-picker.js):
+  // "lat,lng", '' when they typed the address without one (and for every other booking).
+  addColumn(db, 'bookings', 'location_geo', "TEXT NOT NULL DEFAULT ''");
   // Once (PRAGMA user_version 1): every booking link lets the client pick Google Meet or In person, as the
   // founder asked on 2026-10-16. A link set back to Google Meet only after this stays so.
   if (db.prepare('PRAGMA user_version').get().user_version < 1) {

@@ -49,7 +49,7 @@ import { getJSON, postJSON, postForm, postFormWithProgress, mediaUrl, lazyMediaU
 import { notify } from "@/lib/notify";
 import { aiConfig, improveDraft, type AiStyle, type ImproveMode } from "@/lib/ai";
 import { useMessages } from "@/lib/hooks/useMessages";
-import { announceTicketsChanged, openTicket, ticketableChats } from "@/lib/ticketing";
+import { announceTicketsChanged, openTicket, ticketingAccess } from "@/lib/ticketing";
 import { AttachTicketDialog } from "@/components/tickets/AttachTicketDialog";
 import { apiFailure } from "@/lib/employees";
 import {
@@ -336,20 +336,26 @@ export default function ChatPanel({
   // itself if the message leaves the thread.
   const [infoTargetId, setInfoTargetId] = useState<string | null>(null);
   const infoTarget = infoTargetId ? messages.find((x) => x.id === infoTargetId) : undefined;
-  // "Open ticket" on a client message: only in groups that are in a Group tag,
-  // for admins / operators, while Ticketing is on. Opens a ticket owned by the
-  // person who clicked; nothing is sent to WhatsApp.
+  // Ticket actions, for admins / operators while Ticketing is on. In a client's
+  // group (in a Group tag), "Open ticket" and "Attach to ticket" on CLIENT
+  // messages; in the team's own groups (any other group), "Attach to ticket"
+  // on EVERY message, an employee's included, onto an open ticket. Nothing is
+  // sent to WhatsApp.
   const [canTicket, setCanTicket] = useState(false);
+  const [canTeamAttach, setCanTeamAttach] = useState(false);
   useEffect(() => {
     let live = true;
     setCanTicket(false);
-    void ticketableChats().then((s) => {
-      if (live) setCanTicket(s.has(chat.id));
+    setCanTeamAttach(false);
+    void ticketingAccess().then((a) => {
+      if (!live) return;
+      setCanTicket(a.write && a.tagged.has(chat.id));
+      setCanTeamAttach(a.write && !!chat.isGroup && !a.tagged.has(chat.id));
     });
     return () => {
       live = false;
     };
-  }, [chat.id]);
+  }, [chat.id, chat.isGroup]);
   const openTicketFor = useCallback(
     async (m: Message) => {
       try {
@@ -364,8 +370,9 @@ export default function ChatPanel({
     },
     [chat.id]
   );
-  // "Attach to ticket" on the same client messages: adds one to an earlier
-  // ticket of that client (open or done, optionally reopening it).
+  // "Attach to ticket": a client message onto an earlier ticket of that client
+  // (open or done, optionally reopening it), or a team-group message onto any
+  // open ticket.
   const [attachTarget, setAttachTarget] = useState<Message | null>(null);
   // Voice recording state (Phase 3A). MediaRecorder owns the actual
   // capture; we just track UI flags here. Recorder is started on
@@ -2054,7 +2061,9 @@ export default function ChatPanel({
                       : undefined
                   }
                   onAttachTicket={
-                    canTicket && !m.fromMe && !m.id.startsWith("local-") && !m.deletedForEveryoneAt
+                    ((canTicket && !m.fromMe) || (canTeamAttach && !m.failed)) &&
+                    !m.id.startsWith("local-") &&
+                    !m.deletedForEveryoneAt
                       ? () => setAttachTarget(m)
                       : undefined
                   }

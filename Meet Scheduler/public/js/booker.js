@@ -75,10 +75,12 @@ window.Booker = class Booker {
     this.$('desc').textContent = t.description || '';
     this.$('desc').hidden = !t.description;
     // Where it happens: the link's format (src/bookings.js resolveFormat). A 'choice' link lets the client
-    // pick on the front panel (and again in the form, where the pick is required).
+    // pick on the front panel (and again in the form, where the pick is required). A link without an
+    // address meets at the client's (clientAddress), which the form asks for.
     const choice = t.format === 'choice';
+    const inPersonText = t.address || (t.clientAddress ? MS.ADDRESS_FROM_CLIENT : MS.ADDRESS_TO_FOLLOW);
     this.$('where').hidden = choice;
-    this.$('where').innerHTML = t.format === 'in_person' ? `${MS.pin()}<span>In person${t.address ? `, ${esc(t.address)}` : ''}</span>`
+    this.$('where').innerHTML = t.format === 'in_person' ? `${MS.pin()}<span>In person${t.address ? `, ${esc(t.address)}` : t.clientAddress ? ', at your address' : ''}</span>`
       : choice ? '' : `${MS.videocam()}<span>Google Meet</span>`;
     const box = this.$('formats');
     box.hidden = !choice;
@@ -88,7 +90,12 @@ window.Booker = class Booker {
         <button type="button" data-format="meet" aria-pressed="${this.format === 'meet'}">${MS.videocam()}<span>Google Meet</span></button>
         <button type="button" data-format="in_person" aria-pressed="${this.format === 'in_person'}">${MS.pin()}<span>In person</span></button>
       </div>
-      ${this.format === 'in_person' ? `<p class="booker-formats-addr">${esc(t.address || MS.ADDRESS_TO_FOLLOW)}</p>` : ''}`;
+      ${this.format === 'in_person' ? `<p class="booker-formats-addr">${esc(inPersonText)}</p>` : ''}`;
+  }
+
+  // The form asks for the client's address: an in-person meeting on a link without one.
+  needsAddress() {
+    return Boolean(this.type.clientAddress) && (this.type.format === 'in_person' || (this.type.format === 'choice' && this.format === 'in_person'));
   }
 
   // The client's pick on a 'choice' link, kept in step between the front panel and the form.
@@ -103,6 +110,8 @@ window.Booker = class Booker {
     form.querySelectorAll('input[name=format]').forEach(x => x.removeAttribute('aria-invalid'));
     const err = form.querySelector('[data-error-for=format]');
     if (err) err.textContent = '';
+    const addr = this.$('addr-field');
+    if (addr) addr.hidden = !this.needsAddress();
   }
 
   renderPicker() {
@@ -243,8 +252,27 @@ window.Booker = class Booker {
           <label class="format-opt"><input type="radio" name="format" value="meet"${this.format === 'meet' ? ' checked' : ''}>
             <span><strong>${MS.videocam()}Google Meet</strong><span class="fine">A video call. The link comes with your confirmation.</span></span></label>
           <label class="format-opt"><input type="radio" name="format" value="in_person"${this.format === 'in_person' ? ' checked' : ''}>
-            <span><strong>${MS.pin()}In person</strong><span class="fine">${esc(this.type.address || MS.ADDRESS_TO_FOLLOW)}</span></span></label>
+            <span><strong>${MS.pin()}In person</strong><span class="fine">${esc(this.type.address || (this.type.clientAddress ? 'We meet you at your address. Add it below.' : MS.ADDRESS_TO_FOLLOW))}</span></span></label>
           <span class="field-error" data-error-for="format"></span></fieldset>` : ''}
+        ${this.type.clientAddress ? `<div class="field addr-field" data-el="addr-field"${this.needsAddress() ? '' : ' hidden'}>
+          <label for="bk-location">Your address</label>
+          <p class="fine" id="bk-location-hint">Where we should meet you. Type it, or find it on the map so we come to the exact place.</p>
+          <textarea id="bk-location" name="location" rows="3" maxlength="300" autocomplete="street-address" aria-describedby="bk-location-hint"></textarea>
+          <div class="addr-actions">
+            <button type="button" class="btn btn-quiet btn-small" data-act="map" aria-expanded="false" aria-controls="bk-map-panel">${MS.pin()}Pick on map</button>
+            <button type="button" class="btn btn-quiet btn-small" data-act="locate">${MS.locateIcon()}Use my location</button>
+          </div>
+          <p class="addr-status" data-el="addr-status" role="status"></p>
+          <div class="addr-map-panel" id="bk-map-panel" data-el="addr-map" hidden>
+            <div class="addr-search" data-el="addr-search">
+              <input type="search" data-el="addr-q" aria-label="Search for a place or address" placeholder="Search for a place or address" maxlength="200" autocomplete="off" enterkeyhint="search">
+              <button type="button" class="btn btn-small" data-act="search">Search</button>
+            </div>
+            <ul class="addr-results" data-el="addr-results" aria-live="polite"></ul>
+            <div class="addr-map" data-el="map" role="application" aria-label="Map: tap or drag the pin to the meeting place"></div>
+            <p class="fine">Tap the map or drag the pin to the exact place, such as your building's entrance.</p>
+          </div>
+          <span class="field-error" data-error-for="location"></span></div>` : ''}
         <div class="field"><label for="bk-name">Name</label>
           <input id="bk-name" name="name" type="text" autocomplete="name" required maxlength="100">
           <span class="field-error" data-error-for="name"></span></div>
@@ -262,6 +290,7 @@ window.Booker = class Booker {
     const form = this.$('form');
     // The count appears only close to the limit, so the form stays plain.
     MS.charCount(form.querySelector('#bk-notes'), { from: 900 });
+    this.picker = this.type.clientAddress ? new PlacePicker(this.$('addr-field'), { typeSlug: this.type.slug, map: this.type.map }) : null;
     form.querySelector('#bk-name').focus();
     // Picking a meeting type clears its "choose one" error at once and updates the front panel.
     form.querySelectorAll('input[name=format]').forEach(r => r.addEventListener('change', () => this.pickFormat(r.value)));
@@ -279,6 +308,8 @@ window.Booker = class Booker {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fd.get('email').trim())) local.email = 'Enter an email address like name@gmail.com.';
     if (!fd.get('notes').trim()) local.notes = 'Tell us the reason for the meeting.';
     if (this.type.format === 'choice' && !fd.get('format')) local.format = 'Choose Google Meet or in person.';
+    const where = this.needsAddress() ? this.picker.value() : null;
+    if (where && !where.location) local.location = 'Enter the address where we should meet you.';
     if (Object.keys(local).length) return MS.showFieldErrors(form, local);
     MS.showFieldErrors(form, {});
     btn.disabled = true; btn.textContent = 'Booking…'; btn.setAttribute('aria-busy', 'true');
@@ -286,6 +317,7 @@ window.Booker = class Booker {
       const b = await MS.api('POST', '/api/public/bookings', {
         type: this.type.slug, start: this.selectedTime, timezone: this.tz,
         name: fd.get('name'), email: fd.get('email'), notes: fd.get('notes'), format: fd.get('format') || undefined,
+        ...(where ? { location: where.location, geo: where.geo || undefined } : {}),
       });
       this.renderDone(b);
     } catch (e) {
@@ -307,7 +339,7 @@ window.Booker = class Booker {
         <dl>
           <dt>When</dt><dd class="tnum">${esc(MS.fmtDate(b.start, this.tz))}, ${esc(MS.fmtTime(b.start, this.tz))} to ${esc(MS.fmtTime(b.end, this.tz))}<br><span class="fine">${esc(this.tz.replace(/_/g, ' '))} time</span></dd>
           ${b.format === 'in_person'
-            ? `<dt>Where</dt><dd>${b.location ? `${esc(b.location)}<br><a href="${esc(MS.mapsUrl(b.location))}" target="_blank" rel="noopener">Get directions</a>` : `In person. ${esc(MS.ADDRESS_TO_FOLLOW)}`}</dd>`
+            ? `<dt>Where</dt><dd>${b.location ? `${esc(b.location)}<br><a href="${esc(MS.mapsUrl(b.location, b.locationGeo))}" target="_blank" rel="noopener">Get directions</a>` : `In person. ${esc(MS.ADDRESS_TO_FOLLOW)}`}</dd>`
             : `<dt>Google Meet</dt><dd>${b.meetLink
               ? `<a href="${esc(b.meetLink)}" target="_blank" rel="noopener">${esc(b.meetLink)}</a>`
               : this.googleConnected

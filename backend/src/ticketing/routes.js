@@ -269,6 +269,7 @@ router.get(
         chatId: String(q.chatId || ""),
         messageId: String(q.messageId || ""),
         q: String(q.q || ""),
+        scope: String(q.scope || ""),
       })
     );
   })

@@ -11,7 +11,8 @@ const auth = require('./auth');
 const crm = require('./crm');
 const vault = require('./vault');
 const links = require('./links');
-const { createBooking, cancelBooking, rescheduleBooking, movingType, publicView, BookingError, validateCohosts, TYPE_FORMATS, MAX_ADDRESS } = require('./bookings');
+const { createBooking, cancelBooking, rescheduleBooking, movingType, publicView, BookingError, validateCohosts, TYPE_FORMATS, MAX_ADDRESS, clientGivesAddress, geoView } = require('./bookings');
+const geocode = require('./geocode');
 
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -80,13 +81,19 @@ function adminBookingView(b, settings) {
     id: b.id, title: b.title, slug: b.slug, status: b.status, source: b.source,
     start: new Date(b.start_utc).toISOString(), end: new Date(b.end_utc).toISOString(),
     clientName: b.client_name, clientEmail: b.client_email, clientTimezone: b.client_timezone, notes: b.notes, cohosts: cohostsOf(b),
-    meetLink: b.meet_link, format: b.format, location: b.location, cancelledBy: b.cancelled_by, createdAt: new Date(b.created_at).toISOString(),
+    meetLink: b.meet_link, format: b.format, location: b.location, locationGeo: geoView(b.location_geo), cancelledBy: b.cancelled_by, createdAt: new Date(b.created_at).toISOString(),
     cancelledAt: b.cancelled_at ? new Date(b.cancelled_at).toISOString() : null,
     rescheduledAt: b.rescheduled_at ? new Date(b.rescheduled_at).toISOString() : null,
     previousStart: b.previous_start_utc ? new Date(b.previous_start_utc).toISOString() : null,
     hostTimezone: settings.timezone,
   };
 }
+
+// The map tiles' origin, allowed as images (the address picker's map); '' when MAP_TILES_URL is not an
+// https template, which leaves the map without tiles rather than opening img-src wider.
+const tilesOrigin = (() => {
+  try { const u = new URL(config.map.tilesUrl.replace(/\{[a-z]\}/g, '0')); return u.protocol === 'https:' ? u.origin : ''; } catch { return ''; }
+})();
 
 function createApp(db) {
   google.useDb(db);
@@ -95,10 +102,11 @@ function createApp(db) {
   const app = express();
   app.set('trust proxy', 'loopback');
   app.disable('x-powered-by');
+  const csp = `default-src 'self'; img-src 'self' data:${tilesOrigin ? ` ${tilesOrigin}` : ''}; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'`;
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'");
+    res.setHeader('Content-Security-Policy', csp);
     next();
   });
   // The sign-in cookie belongs to one host name, so on this computer every page opens at the host of
@@ -148,7 +156,10 @@ function createApp(db) {
     const t = db.prepare('SELECT * FROM meeting_types WHERE link_key = ? AND active = 1').get(links.linkKeyOf(req.params.slug));
     if (!t) return res.status(404).json({ error: 'This booking link is not active. Ask the person who sent it for a new one.' });
     const s = dbm.getSettings(db, t.user_id);
-    res.json({ ...typeView(t), hostName: mailer.hostIdentity(t.user_id, s).name, timezone: s.timezone, googleConnected: google.connected(t.user_id) });
+    // map: what the address picker needs on a link where the client gives the address (clientAddress).
+    res.json({ ...typeView(t), hostName: mailer.hostIdentity(t.user_id, s).name, timezone: s.timezone, googleConnected: google.connected(t.user_id),
+      clientAddress: clientGivesAddress(t),
+      map: { tiles: tilesOrigin ? config.map.tilesUrl : '', attribution: config.map.attribution, search: Boolean(config.map.geocoderUrl) } });
   });
 
   // moving: a booking being rescheduled. Its own time (in the app and in Google) does not block it.
@@ -191,9 +202,31 @@ function createApp(db) {
   });
 
   app.post('/api/public/bookings', rateLimit({ max: 20, windowMs: 10 * MIN }), async (req, res) => {
-    const { type, start, name, email, notes, timezone, format } = req.body || {};
-    const b = await createBooking(db, { typeSlug: String(type || ''), start, client: { name, email, notes, timezone }, meeting: { format }, source: 'link' });
+    const { type, start, name, email, notes, timezone, format, location, geo } = req.body || {};
+    const b = await createBooking(db, { typeSlug: String(type || ''), start, client: { name, email, notes, timezone }, meeting: { format, location, geo }, source: 'link' });
     res.status(201).json(publicView(b, dbm.getSettings(db, b.user_id)));
+  });
+
+  // The address picker (src/geocode.js): search, and the address at the pin. Only for an active link
+  // where the client gives the address, so this is no open geocoder; the service's own limit of one
+  // request a second is kept in geocode.js.
+  const placesLimit = rateLimit({ max: 60, windowMs: 10 * MIN });
+  const addressLink = req => {
+    const t = db.prepare('SELECT format, address FROM meeting_types WHERE link_key = ? AND active = 1').get(links.linkKeyOf(String(req.query.type || '')));
+    if (!t || !clientGivesAddress(t)) throw new BookingError(404, 'type_not_found', 'This booking link is not active.');
+  };
+  app.get('/api/public/places', placesLimit, async (req, res) => {
+    addressLink(req);
+    const q = String(req.query.q ?? '').trim();
+    if (q.length < 3 || q.length > 200) throw new BookingError(400, 'bad_query', 'Type at least 3 characters of the address.');
+    res.json({ places: await geocode.search(q, geocode.language(req.get('accept-language'))) });
+  });
+  app.get('/api/public/places/reverse', placesLimit, async (req, res) => {
+    addressLink(req);
+    const lat = Number(req.query.lat), lng = Number(req.query.lng);
+    if (req.query.lat === '' || req.query.lng === '' || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180)
+      throw new BookingError(400, 'bad_point', 'Send lat and lng of a point on the map.');
+    res.json({ label: await geocode.reverse(lat, lng, geocode.language(req.get('accept-language'))) });
   });
 
   const byToken = token => db.prepare(`SELECT b.*, t.title, t.slug, t.link_key FROM bookings b JOIN meeting_types t ON t.id = b.meeting_type_id WHERE b.cancel_token = ?`).get(String(token));
@@ -471,7 +504,10 @@ function createApp(db) {
     return availability(req, res, { typeRow: t, ignoreNotice: true });
   });
 
-  // One user's bookings for the panel. `q` searches client name, email, reason and co-host emails.
+  // One user's bookings for the panel: the dashboard's own, plus (read-only) the meetings of other
+  // dashboards that invited this dashboard's Google account as a co-host (`cohosted` = 1; its email is
+  // `users.email` or the connected account's, either may differ after Change account). `q` searches
+  // client name, email, reason and co-host emails.
   function findBookings({ userId, view, q, limit }) {
     const now = Date.now();
     const where = { upcoming: `b.status = 'confirmed' AND b.end_utc >= ${now}`,
@@ -482,15 +518,27 @@ function createApp(db) {
     const term = String(q ?? '').trim().toLowerCase().slice(0, 100);
     const like = `%${term.replace(/[\\%_]/g, c => '\\' + c)}%`;
     const search = term ? ` AND (lower(b.client_name) LIKE ? ESCAPE '\\' OR lower(b.client_email) LIKE ? ESCAPE '\\' OR lower(b.notes) LIKE ? ESCAPE '\\' OR lower(b.cohosts) LIKE ? ESCAPE '\\')` : '';
-    return db.prepare(`SELECT b.*, t.title, t.slug FROM bookings b JOIN meeting_types t ON t.id = b.meeting_type_id
-                       WHERE b.user_id = ? AND ${where}${search} ORDER BY ${order} LIMIT ${limit}`).all(userId, ...(term ? [like, like, like, like] : []));
+    return db.prepare(`SELECT b.*, t.title, t.slug, (b.user_id <> ?) AS cohosted
+                       FROM bookings b JOIN meeting_types t ON t.id = b.meeting_type_id
+                       WHERE (b.user_id = ? OR EXISTS (SELECT 1 FROM json_each(b.cohosts) j WHERE j.value IN (
+                               SELECT email FROM users WHERE id = ? UNION SELECT email FROM google_connections WHERE user_id = ?)))
+                         AND ${where}${search} ORDER BY ${order} LIMIT ${limit}`)
+      .all(userId, userId, userId, userId, ...(term ? [like, like, like, like] : []));
+  }
+  // Who hosts a meeting this dashboard is a co-host of (the row's "Host" line, the CSV's Your role).
+  const hostOf = b => mailer.hostIdentity(b.user_id, dbm.getSettings(db, b.user_id));
+  function listView(b, settings) {
+    const v = adminBookingView(b, settings);
+    if (!b.cohosted) return v;
+    const { name, email } = hostOf(b);
+    return { ...v, cohosted: true, host: { name, email } };
   }
   const bookingViewParam = v => (['upcoming', 'past', 'cancelled', 'all'].includes(v) ? v : 'upcoming');
 
   app.get('/api/admin/bookings', (req, res) => {
     const s = dbm.getSettings(db, req.admin.userId);
     const rows = findBookings({ userId: req.admin.userId, view: bookingViewParam(req.query.view), q: req.query.q, limit: 500 });
-    res.json(rows.map(b => adminBookingView(b, s)));
+    res.json(rows.map(b => listView(b, s)));
   });
 
   // The suggestions under the Co-hosts field in Schedule a meeting: the co-hosts of this dashboard's
@@ -537,12 +585,13 @@ function createApp(db) {
     const when = ms => (ms ? `${T.dateInTz(ms, tz)} ${T.toHHMM(T.minutesInTz(ms, tz))}` : '');
     // Quote every cell; a leading = + - @ is prefixed so spreadsheets do not run it as a formula.
     const cell = v => { let x = String(v ?? ''); if (/^[=+\-@\t\r]/.test(x)) x = `'${x}`; return `"${x.replace(/"/g, '""')}"`; };
-    const head = ['Meeting date', 'Start', 'End', 'Meeting type', 'Client name', 'Client email', 'Client time zone', 'Reason', 'Status', 'Booked via', 'Booked at', 'Cancelled by', 'Cancelled at', 'Meet link', 'Co-hosts', 'Format', 'Address'];
+    const head = ['Meeting date', 'Start', 'End', 'Meeting type', 'Client name', 'Client email', 'Client time zone', 'Reason', 'Status', 'Booked via', 'Booked at', 'Cancelled by', 'Cancelled at', 'Meet link', 'Co-hosts', 'Format', 'Address', 'Map', 'Your role'];
     const lines = findBookings({ userId: req.admin.userId, view: bookingViewParam(req.query.view || 'all'), q: req.query.q, limit: 100000 }).map(b => [
       T.dateInTz(b.start_utc, tz), T.toHHMM(T.minutesInTz(b.start_utc, tz)), T.toHHMM(T.minutesInTz(b.end_utc, tz)),
       b.title, b.client_name, b.client_email, b.client_timezone, b.notes, b.status,
       b.source === 'link' ? 'Booking link' : 'Admin panel', when(b.created_at), b.cancelled_by || '', when(b.cancelled_at), b.meet_link || '', cohostsOf(b).join(', '),
-      b.format === 'in_person' ? 'In person' : 'Google Meet', b.location,
+      b.format === 'in_person' ? 'In person' : 'Google Meet', b.location, b.location_geo ? mailer.mapsUrl(b.location, b.location_geo) : '',
+      b.cohosted ? `Co-host (host: ${(h => [h.name, h.email].filter(Boolean).join(', '))(hostOf(b))})` : 'Host',
     ].map(cell).join(','));
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="bookings-${T.dateInTz(Date.now(), tz)}.csv"`);

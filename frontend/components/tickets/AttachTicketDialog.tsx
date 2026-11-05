@@ -5,9 +5,10 @@ import clsx from "clsx";
 import { Search, X } from "lucide-react";
 
 import { PriorityPill, StatusPill, ago } from "@/components/tickets/TicketBits";
+import { TagPill } from "@/components/ticketing/TagPill";
 import { useSelfDigits } from "@/lib/company-session";
 import { apiFailure } from "@/lib/employees";
-import { renderMentionedText } from "@/lib/sender";
+import { prettifyMediaMarker, renderMentionedText } from "@/lib/sender";
 import {
   announceTicketsChanged,
   attachMessageToTicket,
@@ -23,10 +24,13 @@ const SEARCH_DEBOUNCE_MS = 250;
 type PickerTicket = AttachPicker["tickets"][number];
 
 /**
- * "Attach to ticket" from a client message's ⌄ menu: puts the message on an
- * existing ticket of the same client (the group's Group tag), open or done.
- * When the issue is back, a done ticket can be reopened in the same step (by
- * its opener, whoever closed it, or an admin). Sends nothing to WhatsApp.
+ * "Attach to ticket" from a message's ⌄ menu. In a client's group it starts
+ * on that client's tickets (the group's Group tag), open or done; a done
+ * ticket can be reopened in the same step (by its opener, whoever closed it,
+ * or an admin). The client chips, or typing a client's name ("CentFX") in the
+ * search, switch to another client's tickets. In a team group (no Group tag)
+ * any message, an employee's included, goes on any client's open ticket, so
+ * the team's discussion of the case sits on it. Sends nothing to WhatsApp.
  */
 export function AttachTicketDialog({
   chatId,
@@ -49,6 +53,8 @@ export function AttachTicketDialog({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  // "" = automatic (this chat's client; every client while searching), else a chosen chip.
+  const [scope, setScope] = useState<number | "all" | "">("");
   // WhatsApp "@<digits>" tags read "@Name" (or "@You"), as in the chat.
   const selfDigits = useSelfDigits();
 
@@ -59,7 +65,7 @@ export function AttachTicketDialog({
 
   useEffect(() => {
     let live = true;
-    getAttachPicker(chatId, message.id, query)
+    getAttachPicker(chatId, message.id, query, scope)
       .then((d) => {
         if (!live) return;
         setData(d);
@@ -73,7 +79,7 @@ export function AttachTicketDialog({
     return () => {
       live = false;
     };
-  }, [chatId, message.id, query, reloadKey]);
+  }, [chatId, message.id, query, scope, reloadKey]);
 
   // Esc closes the dialog, not the chat behind it: the inbox's window-level Esc
   // handler treats an unclaimed Escape as "go back", so claim it on `document`
@@ -141,10 +147,11 @@ export function AttachTicketDialog({
             <span className="text-sm font-semibold text-text-primary tabular-nums">{t.key}</span>
             <StatusPill ticket={t} />
             {t.status !== "done" && <PriorityPill priority={t.priority} />}
+            {t.tag && t.tag.id !== data?.tag?.id && <TagPill tag={t.tag} className="max-w-[160px]" />}
             {here && <span className="ml-auto text-xs text-text-tertiary">This message is here</span>}
           </div>
           <p className="mt-1 text-sm text-text-primary line-clamp-1 break-words">
-            {renderMentionedText(t.subject, t.mentions, selfDigits)}
+            {prettifyMediaMarker(renderMentionedText(t.subject, t.mentions, selfDigits))}
           </p>
           <p className="mt-0.5 text-xs text-text-tertiary truncate">
             {t.status === "done" && t.closedAt != null
@@ -177,7 +184,10 @@ export function AttachTicketDialog({
               Attach to ticket
             </h2>
             <p className="text-sm text-text-tertiary mt-0.5">
-              Add this message to an earlier {data ? `${data.tag.name} ` : ""}ticket. Nothing is sent to the client.
+              {data?.team
+                ? "Add this team message to an open ticket, so it stays with the case."
+                : `Add this message to a ${data?.tag ? `${data.tag.name} ` : ""}ticket, or pick another client below.`}{" "}
+              Nothing is sent to the client.
             </p>
           </div>
           <button
@@ -192,9 +202,11 @@ export function AttachTicketDialog({
 
         <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
           <div className="rounded-lg border border-border-subtle bg-bg-base px-3 py-2">
-            <div className="text-xs font-medium text-text-secondary truncate">{message.senderName ?? "Client"}</div>
+            <div className="text-xs font-medium text-text-secondary truncate">
+              {message.senderName ?? (data?.team ? "Team member" : "Client")}
+            </div>
             <p className="text-sm text-text-primary line-clamp-3 break-words">
-              {renderMentionedText(message.text, message.mentions, selfDigits) || (
+              {prettifyMediaMarker(renderMentionedText(message.text, message.mentions, selfDigits)) || (
                 <span className="italic text-text-tertiary">(media)</span>
               )}
             </p>
@@ -211,11 +223,40 @@ export function AttachTicketDialog({
             <input
               value={q}
               onChange={(e) => setQ(e.target.value.slice(0, 100))}
-              placeholder="Search ticket no., subject, MT5 login"
+              placeholder="Search client, ticket no., subject, MT5 login"
               aria-label="Search tickets"
               className="w-full text-sm rounded-md bg-bg-base border border-border-subtle text-text-primary pl-9 pr-3 py-2 outline-none focus:border-text-accent placeholder:text-text-disabled"
             />
           </div>
+
+          {data && data.tags.length > 0 && (
+            <div role="group" aria-label="Client" className="flex flex-wrap gap-1.5">
+              {[{ id: "all" as const, name: "All clients", color: null }, ...data.tags].map((c) => {
+                const active = c.id === "all" ? data.scopeTagId == null : data.scopeTagId === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setScope(c.id)}
+                    className={clsx(
+                      "inline-flex items-center rounded-full border px-1.5 py-1 text-xs transition-colors",
+                      active
+                        ? "border-text-accent bg-[color-mix(in_srgb,var(--text-accent)_10%,transparent)]"
+                        : "border-border-subtle hover:bg-bg-elevated"
+                    )}
+                  >
+                    {c.color ? (
+                      <TagPill tag={{ name: c.name, color: c.color }} className="max-w-[140px]" />
+                    ) : (
+                      <span className="px-1 font-medium text-text-secondary">{c.name}</span>
+                    )}
+                    {c.id === data.tag?.id && <span className="px-1 text-text-tertiary">this chat</span>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {loadError ? (
             <p role="alert" className={ERR}>
@@ -225,7 +266,15 @@ export function AttachTicketDialog({
             <div className="h-28 rounded-lg bg-bg-elevated animate-pulse" aria-hidden />
           ) : data.tickets.length === 0 ? (
             <p className="text-sm text-text-tertiary">
-              {query.trim() ? "No ticket matches." : `No ${data.tag.name} tickets yet. Use Open ticket instead.`}
+              {query.trim()
+                ? "No ticket matches."
+                : data.scopeTagId == null
+                  ? data.team
+                    ? "No open tickets right now."
+                    : "No tickets yet."
+                  : data.scopeTagId === data.tag?.id
+                    ? `No ${data.tag?.name ?? ""} tickets yet. Use Open ticket instead.`
+                    : `No ${data.tags.find((c) => c.id === data.scopeTagId)?.name ?? ""} tickets yet.`}
             </p>
           ) : (
             <div role="radiogroup" aria-label="Ticket" className="space-y-4">
@@ -246,6 +295,12 @@ export function AttachTicketDialog({
         </div>
 
         <div className="px-5 py-4 border-t border-border-subtle space-y-3">
+          {selected && !data?.team && selected.tag?.id !== data?.tag?.id && (
+            <p className="text-xs text-text-secondary">
+              This message is from {data?.tag?.name ?? "another client"}; {selected.key} is{" "}
+              {selected.tag ? `a ${selected.tag.name}` : "another client's"} ticket.
+            </p>
+          )}
           {selected && isDone &&
             (selected.canReopen ? (
               <label className="flex items-start gap-2 text-sm text-text-primary cursor-pointer">

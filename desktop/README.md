@@ -108,6 +108,7 @@ $env:FOURXBO_URL = "https://staging.4xbo.com"; & ".\4XBO Support.exe"
 | Minimize to tray | Closing the window **hides** it (keeps running); quit only from the tray (or `app.exit`). |
 | Native notifications | The website raises Windows toasts through the notification plugin (see note). |
 | Downloads | WebView2 saves into the Downloads folder (unique name). Since 1.0.1 a Windows toast says "Saved to Downloads: <name>" or "Download failed" (`.on_download` in `lib.rs`); the shell also sets `window.__FOURXBO_DOWNLOAD_TOASTS__`, and without it (1.0.0) the website shows its own "Saving <name>" toast instead. |
+| Links | A chat link (`target="_blank"`) opens in the **default browser** since 1.0.2 (`on_new_window` → `new_window_response` in `lib.rs`); before, WebView2 inside Tauri opened nothing. Pages of the app itself open in an app window (same sign-in); `file:`, `javascript:` and other schemes are refused. Same-window navigations are left alone, so Meetings' Connect Google still runs inside the app. |
 | Launch on startup | Optional, toggled from the tray (`tauri-plugin-autostart`). |
 | Offline fallback | If the site is unreachable **at launch**, the bundled offline page is shown; it auto-recovers when connectivity returns, and **Reload** retries the live site. |
 

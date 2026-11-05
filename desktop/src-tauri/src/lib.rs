@@ -5,7 +5,7 @@
 //! the remote site, so every web deploy is reflected immediately, with no
 //! desktop rebuild. The only code here is native desktop glue — single instance,
 //! system tray, minimize-to-tray, native notifications, optional launch-on-
-//! startup, and an offline fallback page.
+//! startup, links opened in the default browser, and an offline fallback page.
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +14,7 @@ use std::time::Duration;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    webview::DownloadEvent,
+    webview::{DownloadEvent, NewWindowResponse},
     Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
@@ -71,6 +71,22 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// Where a page's request for a new window goes (a chat link has
+/// `target="_blank"`). WebView2 inside Tauri opens no new window on its own,
+/// so a tap on a link used to do nothing. Pages of the app itself open in an
+/// app window (same cookies, still signed in); web, mail and phone links go to
+/// the default browser / handler; any other scheme (file:, javascript:, …) is
+/// refused.
+fn new_window_response(url: &tauri::Url, app_origin: Option<&str>) -> NewWindowResponse<tauri::Wry> {
+    if app_origin == Some(url.origin().ascii_serialization().as_str()) {
+        return NewWindowResponse::Allow;
+    }
+    if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
+        let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+    }
+    NewWindowResponse::Deny
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // One-time "still running in the tray" hint, shown on first minimize-to-tray.
@@ -89,6 +105,7 @@ pub fn run() {
         ))
         .setup(|app| {
             // ---- main window: the live web app (or the offline fallback) ----
+            let app_origin = app_url().parse::<tauri::Url>().ok().map(|u| u.origin().ascii_serialization());
             let _window = WebviewWindowBuilder::new(app, "main", initial_target())
                 .title("4XBO Support")
                 .inner_size(1200.0, 800.0)
@@ -97,6 +114,8 @@ pub fn run() {
                 // Tells the site this shell toasts downloads itself, so it skips
                 // its own "Saving …" hint (frontend/lib/native/tauri.ts).
                 .initialization_script("window.__FOURXBO_DOWNLOAD_TOASTS__ = true;")
+                // Links: open in the default browser (see new_window_response).
+                .on_new_window(move |url, _features| new_window_response(&url, app_origin.as_deref()))
                 // Downloads: WebView2 already saves into the Downloads folder
                 // (unique name), but on its own it shows nothing, so a click on
                 // Download looked like it did nothing. Keep its path and tell

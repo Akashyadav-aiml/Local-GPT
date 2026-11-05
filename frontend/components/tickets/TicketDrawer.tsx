@@ -23,7 +23,8 @@ import { toast } from "sonner";
 
 import { useAuth } from "@/components/AuthGate";
 import { useSelfDigits } from "@/lib/company-session";
-import { renderMentionedText } from "@/lib/sender";
+import { prettifyMediaMarker, renderMentionedText } from "@/lib/sender";
+import { useSocketEvent } from "@/lib/realtime";
 import { useConfirm, type ConfirmOptions } from "@/components/ConfirmDialog";
 import { TagPill } from "@/components/ticketing/TagPill";
 import {
@@ -104,12 +105,18 @@ function noteLabel(e: TicketEvent): string | null {
   if (e.type === "opened") return e.note === "chat" ? "From a “checking” reply" : e.note === "manual" ? "Opened by hand" : e.note;
   if (e.type === "closed") return e.note === "done" ? null : CLOSE_REASON_LABEL[e.note as TicketCloseReason] ?? e.note;
   if (e.type === "done_ignored") return null; // the title already says why
+  if (e.type === "message_linked") return null; // "internal" is in the title
   return e.note;
 }
 
 function eventTitle(e: TicketEvent): string {
   const who = e.actorName ?? (e.actorId == null ? "System" : "Someone");
   if (e.type === "done_ignored") return `${who} replied done — ignored (not the owner)`;
+  // A person's link is Attach to ticket; the system's is the client writing again.
+  if (e.type === "message_linked") {
+    if (e.note === "internal") return "Team chat message tagged";
+    return e.actorId != null ? "Message attached" : "Client wrote again (message added)";
+  }
   return EVENT_LABEL[e.type];
 }
 
@@ -151,6 +158,15 @@ export function TicketDrawer({
   useEffect(() => {
     void load();
   }, [load]);
+  // Someone else changed this ticket (closed it, the client wrote again, an
+  // SLA breach): show it now, so no button acts on a stale status.
+  useSocketEvent<{ ids?: number[] }>(
+    "ticketing:changed",
+    (p) => {
+      if (!p?.ids || p.ids.includes(id)) void load();
+    },
+    [id, load]
+  );
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -223,9 +239,11 @@ export function TicketDrawer({
   const canClose = canWrite;
   const canReopen = canWrite && mayReopen;
 
+  // The Chat tab is the client's group; team-chat messages show in "From team chat".
+  const chatMessages = data?.messages.filter((m) => m.role !== "internal") ?? [];
   const tabs: { key: Tab; label: string; count?: number }[] = [
     { key: "activity", label: "Activity" },
-    { key: "chat", label: "Chat", count: data?.messages.length },
+    { key: "chat", label: "Chat", count: chatMessages.length },
     { key: "notes", label: "Notes", count: data?.notes.length },
   ];
 
@@ -257,7 +275,7 @@ export function TicketDrawer({
             </button>
           </div>
           <h2 id="ticket-title" className="mt-1.5 text-lg font-semibold text-text-primary leading-snug break-words">
-            {t ? renderMentionedText(t.subject, t.mentions, selfDigits) : error ? "" : "Loading…"}
+            {t ? prettifyMediaMarker(renderMentionedText(t.subject, t.mentions, selfDigits)) : error ? "" : "Loading…"}
           </h2>
           {t && (
             <div className="mt-1.5 flex flex-col gap-1 min-w-0">
@@ -436,7 +454,9 @@ export function TicketDrawer({
 
                 {(t.sourceText || t.sourceSenderName) && (
                   <div className="mt-4">
-                    <div className={clsx(LABEL, "mb-1.5")}>Client&apos;s message</div>
+                    <div className={clsx(LABEL, "mb-1.5")}>
+                      {t.added ? "Client's first message" : "Client's message"}
+                    </div>
                     <ChatMessageLink
                       chatId={t.chatId}
                       messageId={t.sourceMessageId}
@@ -454,6 +474,19 @@ export function TicketDrawer({
                     </ChatMessageLink>
                   </div>
                 )}
+                <AddedMessages
+                  messages={data.messages.filter((m) => m.role === "client" && m.id !== t.sourceMessageId)}
+                  events={data.events}
+                  render={(text, mentions) => renderMentionedText(text, mentions, selfDigits)}
+                  ticketChatId={t.chatId}
+                />
+                <AddedMessages
+                  team
+                  messages={data.messages.filter((m) => m.role === "internal")}
+                  events={data.events}
+                  ticketChatId={t.chatId}
+                  render={(text, mentions) => renderMentionedText(text, mentions, selfDigits)}
+                />
                 {t.description && (
                   <div className="mt-4">
                     <div className={clsx(LABEL, "mb-1.5")}>Details</div>
@@ -487,11 +520,11 @@ export function TicketDrawer({
               <section className="px-4 sm:px-5 py-4" role="tabpanel">
                 {tab === "activity" && <Activity events={data.events} />}
                 {tab === "chat" &&
-                  (data.messages.length === 0 ? (
+                  (chatMessages.length === 0 ? (
                     <p className="text-sm text-text-tertiary">No chat messages are linked to this ticket.</p>
                   ) : (
                     <ol className="space-y-2.5">
-                      {data.messages.map((m) => {
+                      {chatMessages.map((m) => {
                         const reply = m.role === "reply";
                         return (
                           <li key={m.id} className={clsx("flex", reply ? "justify-end" : "justify-start")}>
@@ -627,6 +660,78 @@ function Activity({ events }: { events: TicketEvent[] }) {
 }
 
 /**
+ * Messages put on the ticket besides its first one, oldest first: who wrote
+ * each and when, its text, and how it got here. Default: the client's own
+ * ("Attached by Akash" from Attach to ticket, or "Added automatically" when
+ * the same client wrote again while the ticket was open). `team`: messages
+ * from the team's own groups, tagged on with Attach to ticket, with the group
+ * they were sent in. Each opens the chat at that message.
+ */
+function AddedMessages({
+  messages,
+  events,
+  render,
+  team = false,
+  ticketChatId,
+}: {
+  messages: TicketMessage[];
+  events: TicketEvent[];
+  render: (text: string, mentions: TicketMessage["mentions"]) => string;
+  team?: boolean;
+  /** The ticket's own group; a message from any other chat names its group. */
+  ticketChatId: string | null;
+}) {
+  if (messages.length === 0) return null;
+  return (
+    <div className="mt-4">
+      <div className={clsx(LABEL, "mb-1.5")}>
+        {team ? "From team chat" : "Added later"} <span className="normal-case font-normal">({messages.length})</span>
+      </div>
+      <ol
+        className={clsx(
+          "space-y-2 border-l-2 pl-3",
+          team
+            ? "border-[color-mix(in_srgb,var(--text-tertiary)_50%,transparent)]"
+            : "border-[color-mix(in_srgb,var(--text-accent)_40%,transparent)]"
+        )}
+      >
+        {messages.map((m) => {
+          // Events are newest first, so this is how it got onto this ticket last.
+          const how = events.find((e) => e.type === "message_linked" && e.messageId === m.id);
+          return (
+            <li key={m.id}>
+              <ChatMessageLink
+                chatId={m.chatId}
+                messageId={m.id}
+                className="block rounded-lg bg-bg-base border border-border-subtle px-3 py-2.5"
+              >
+                <div className="flex items-center gap-2 text-xs text-text-tertiary mb-1 min-w-0">
+                  <span className="font-medium text-text-secondary truncate">
+                    {m.senderName ?? (team ? "Team member" : "Client")}
+                  </span>
+                  {/* Team messages, and client messages attached from another of the client's groups (or another client). */}
+                  {(team || m.chatId !== ticketChatId) && m.chatName && <span className="truncate">in {m.chatName}</span>}
+                  <span className="shrink-0">{fullTime(m.ts)}</span>
+                </div>
+                <MessageBody chatId={m.chatId} message={m} text={render(m.text, m.mentions)} />
+                {how && (
+                  <div className="mt-1 flex items-center gap-1 text-xs text-text-tertiary">
+                    <Link2 size={11} aria-hidden />
+                    {how.actorId != null
+                      ? `${team ? "Tagged" : "Attached"} by ${how.actorName ?? "someone"} · ${fullTime(how.at)}`
+                      : "Added automatically: the client wrote again while the ticket was open"}
+                  </div>
+                )}
+              </ChatMessageLink>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
+/**
  * A chat message that opens the inbox on its group, scrolled to it
  * (`/whatsapp?chat=&msg=`). Without a chat or message id it is a plain box.
  */
@@ -681,7 +786,7 @@ function MessageBody({ chatId, message, text }: { chatId: string | null; message
         />
       )}
       {showText ? (
-        <p className="text-sm text-text-primary whitespace-pre-wrap break-words">{body}</p>
+        <p className="text-sm text-text-primary whitespace-pre-wrap break-words">{prettifyMediaMarker(body)}</p>
       ) : (
         !showImage && <p className="text-sm italic text-text-tertiary">(media)</p>
       )}

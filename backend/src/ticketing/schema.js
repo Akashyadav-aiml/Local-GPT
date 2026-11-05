@@ -32,6 +32,10 @@ export const PRIORITIES = ["urgent", "high", "normal", "low"];
 export const SOURCES = ["chat", "manual"];
 export const CHANNELS = ["phone", "email", "tagged_group", "internal"];
 export const CLOSE_REASONS = ["done", "not_a_ticket"];
+// ticket_messages.role: the client's message, an employee's reply in that
+// group, or a message from the team's own (untagged) group tagged onto the
+// ticket with Attach to ticket (2026-11-05).
+export const MESSAGE_ROLES = ["client", "reply", "internal"];
 export const EVENT_TYPES = [
   "opened",
   "status_changed",
@@ -172,7 +176,7 @@ async function migrate(db) {
       role        TEXT NOT NULL,
       linked_at   BIGINT NOT NULL,
       PRIMARY KEY (session_id, chat_id, message_id),
-      CONSTRAINT ticket_messages_role_chk CHECK (role IN ('client','reply'))
+      CONSTRAINT ticket_messages_role_chk CHECK (role IN (${inList(MESSAGE_ROLES)}))
     );
     CREATE INDEX IF NOT EXISTS ix_ticket_messages_ticket ON ticket_messages (ticket_id);
     CREATE TABLE IF NOT EXISTS ticket_sla (
@@ -283,6 +287,9 @@ async function migrate(db) {
       ADD CONSTRAINT tickets_channel_chk CHECK (channel IS NULL OR channel IN (${inList(CHANNELS)}));
     ALTER TABLE ticket_events
       ADD CONSTRAINT ticket_events_kind_chk CHECK (kind IN (${inList(EVENT_TYPES)}));
+    ALTER TABLE ticket_messages
+      DROP CONSTRAINT IF EXISTS ticket_messages_role_chk,
+      ADD CONSTRAINT ticket_messages_role_chk CHECK (role IN (${inList(MESSAGE_ROLES)}));
     CREATE INDEX IF NOT EXISTS ix_tickets_status ON tickets (session_id, status, updated_at DESC);
     CREATE INDEX IF NOT EXISTS ix_tickets_owner ON tickets (session_id, opened_by_user_id, status);
     CREATE INDEX IF NOT EXISTS ix_tickets_opened_at ON tickets (session_id, opened_at);

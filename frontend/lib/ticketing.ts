@@ -92,7 +92,15 @@ export type Ticket = {
   replyMs: number | null;
   createdAt: number;
   updatedAt: number;
-  /** Tags in `subject` / `sourceText`. */
+  /**
+   * Client messages put on the ticket after the one it started from (Attach
+   * to ticket, or the same client's follow-ups); null when none.
+   * `latestText` is the newest one's ("" for media or a purged message).
+   */
+  added: { count: number; latestText: string; latestAt: number | null } | null;
+  /** Messages from the team's own groups tagged onto it (Attach to ticket in a team group). */
+  teamCount: number;
+  /** Tags in `subject` / `sourceText` / `added.latestText`. */
   mentions: TicketMention[];
 };
 
@@ -110,15 +118,21 @@ export type TicketEvent = {
   at: number;
 };
 
-/** A chat message linked to the ticket; `text` is "" for media. */
+/**
+ * A chat message linked to the ticket; `text` is "" for media. `role`:
+ * the client's message, an employee's reply in that group, or a message from
+ * the team's own group tagged onto the ticket ("internal").
+ */
 export type TicketMessage = {
   id: string;
   chatId: string;
+  /** The group it was sent in (a team-chat message comes from another group). */
+  chatName: string | null;
   text: string;
   ts: number;
   fromMe: boolean;
   senderName: string | null;
-  role: "client" | "reply";
+  role: "client" | "reply" | "internal";
   /** "text", "image", "video", "sticker", …; null once the message was purged. */
   type: string | null;
   mentions: TicketMention[];
@@ -201,9 +215,18 @@ export type PickerMessage = {
   hasTicket: boolean;
   mentions: TicketMention[];
 };
-/** "Attach to ticket" choices: the client's (Group tag's) tickets, not-done first, then the latest done. */
+/**
+ * "Attach to ticket" choices, in one client scope. A client's group starts on
+ * its own client (Group tag): not-done first, then the latest done. A team
+ * group (`team`, no tag) starts on every client and lists open tickets only.
+ * `tags` feed the client chips; `scopeTagId` is the scope used (null = every
+ * client).
+ */
 export type AttachPicker = {
-  tag: { id: number; name: string };
+  tag: { id: number; name: string } | null;
+  team: boolean;
+  tags: { id: number; name: string; color: TagColor }[];
+  scopeTagId: number | null;
   /** The ticket this message opened; it can't move off it. */
   startedTicketId: number | null;
   /** The ticket holding the message now (linked or opened by it). */
@@ -334,9 +357,16 @@ export function openTicket(input: { chatId: string; messageId: string }) {
   return postJSON<TicketDetail>("/api/ticketing/tickets", input);
 }
 
-/** "Attach to ticket" choices for a client message of a tagged group. `q` searches like the Tickets page. */
-export function getAttachPicker(chatId: string, messageId: string, q = "") {
-  return getJSON<AttachPicker>(`/api/ticketing/picker/tickets${query({ chatId, messageId, q: q.trim() })}`, { noStore: true });
+/**
+ * "Attach to ticket" choices for a message. `scope`: a Group tag id, "all",
+ * or "" (automatic: the chat's own client, or every client once `q` is set).
+ * `q` searches like the Tickets page, client and group names included.
+ */
+export function getAttachPicker(chatId: string, messageId: string, q = "", scope: number | "all" | "" = "") {
+  return getJSON<AttachPicker>(
+    `/api/ticketing/picker/tickets${query({ chatId, messageId, q: q.trim(), scope: scope === "" ? "" : String(scope) })}`,
+    { noStore: true }
+  );
 }
 
 /**
@@ -362,26 +392,32 @@ export async function listPickerGroups(): Promise<PickerGroup[]> {
   return (await getJSON<{ groups: PickerGroup[] }>("/api/ticketing/picker/groups", { noStore: true })).groups;
 }
 
-const TICKETABLE_TTL_MS = 60_000;
-let ticketable: { at: number; chats: Promise<Set<string>> } | null = null;
+const ACCESS_TTL_MS = 60_000;
+let access: { at: number; value: Promise<TicketingAccess> } | null = null;
 
 /**
- * Chat ids whose client messages can get an "Open ticket" action: groups in a
- * Group tag, and only when Ticketing is on and the user may write tickets
- * (admin / operator). Cached for a minute per tab; a failure yields the empty
- * set and isn't cached.
+ * What the chat menu may offer: `write` (Ticketing on and the user may write
+ * tickets: admin / operator) and `tagged`, the groups in a Group tag (a
+ * client's group: Open ticket / Attach on client messages). Any other group
+ * is the team's own, where every message can be attached to an open ticket.
+ * Cached for a minute per tab; a failure yields no access and isn't cached.
  */
-export function ticketableChats(): Promise<Set<string>> {
-  if (!ticketable || Date.now() - ticketable.at > TICKETABLE_TTL_MS) {
-    const chats = getTicketingConfig()
-      .then(async (c) => (c.enabled && c.canWrite ? new Set((await listPickerGroups()).map((g) => g.chatId)) : new Set<string>()))
+export type TicketingAccess = { write: boolean; tagged: Set<string> };
+export function ticketingAccess(): Promise<TicketingAccess> {
+  if (!access || Date.now() - access.at > ACCESS_TTL_MS) {
+    const value = getTicketingConfig()
+      .then(async (c) =>
+        c.enabled && c.canWrite
+          ? { write: true, tagged: new Set((await listPickerGroups()).map((g) => g.chatId)) }
+          : { write: false, tagged: new Set<string>() }
+      )
       .catch(() => {
-        ticketable = null;
-        return new Set<string>();
+        access = null;
+        return { write: false, tagged: new Set<string>() };
       });
-    ticketable = { at: Date.now(), chats };
+    access = { at: Date.now(), value };
   }
-  return ticketable.chats;
+  return access.value;
 }
 
 /** The latest client messages of a tagged group, newest first. */
