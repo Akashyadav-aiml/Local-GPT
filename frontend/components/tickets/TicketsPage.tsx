@@ -35,8 +35,8 @@ import {
 } from "@/lib/ticketing";
 
 const TABS: { tab: TicketTab; label: string }[] = [
-  { tab: "mine", label: "My open" },
   { tab: "open", label: "All open" },
+  { tab: "mine", label: "My open" },
   { tab: "waiting", label: "Waiting" },
   { tab: "overdue", label: "Overdue" },
   { tab: "done", label: "Done" },
@@ -58,7 +58,7 @@ const EMPTY: Record<TicketTab, string> = {
 export default function TicketsPage() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [canWrite, setCanWrite] = useState(false);
-  const [tab, setTab] = useState<TicketTab>("mine");
+  const [tab, setTab] = useState<TicketTab>("open");
   const [tickets, setTickets] = useState<Ticket[] | null>(null);
   const [limited, setLimited] = useState(false);
   const [summary, setSummary] = useState<TicketSummary | null>(null);

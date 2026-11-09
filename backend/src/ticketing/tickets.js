@@ -828,12 +828,12 @@ async function ticketHolding(db, sessionId, chatId, messageId) {
 /**
  * "Attach to ticket" (chat menu). Two cases, by the chat the message is in:
  *  - a group in a Group tag (a client's group): puts a CLIENT message on an
- *    existing ticket, open or done: usually the same client's, but any
- *    client's when the employee picks one (the picker's client chips and
- *    search). A message only linked to another ticket moves here
- *    (`message_moved` there); one that OPENED a ticket never moves (409).
- *    With `reopen: true` a done ticket also reopens, by the reopen rule (403
- *    otherwise, and nothing changes).
+ *    existing ticket of the SAME client (the group's Group tag), open or
+ *    done; another client's ticket refuses (409 `other_client`). A message
+ *    only linked to another ticket moves here (`message_moved` there); one
+ *    that OPENED a ticket never moves (409). With `reopen: true` a done
+ *    ticket also reopens, by the reopen rule (403 otherwise, and nothing
+ *    changes).
  *  - any other group (the team's own group): puts ANY message, an employee's
  *    included, on an OPEN ticket of any client, as role 'internal', so the
  *    team's discussion of the case sits on the ticket. Done tickets refuse
@@ -863,6 +863,11 @@ export async function attachMessage(sessionId, id, user, input = {}) {
     const msg = (await db.query(MESSAGE_BY_ID, [sessionId, chatId, messageId])).rows[0];
     if (!msg) throw clientError(400, "That message is not in the chat history.", { code: "unknown_message", field: "messageId" });
     if (!team) {
+      if (t.tag_id !== group.tagId) {
+        throw clientError(409, `${t.ticket_no} is another client's ticket. Pick a ${group.tagName} ticket.`, {
+          code: "other_client",
+        });
+      }
       if (msg.from_me) throw clientError(400, "Pick a message the client sent.", { code: "not_a_client_message", field: "messageId" });
       const started = await ticketStartedBy(db, sessionId, chatId, messageId);
       if (started === id) throw clientError(409, `This message opened ${t.ticket_no}.`, { code: "already_attached" });
@@ -900,35 +905,37 @@ export async function attachMessage(sessionId, id, user, input = {}) {
 }
 
 /**
- * Choices for "Attach to ticket", in one client scope: `scope` = a Group tag
- * id, "all", or "" (automatic: the chat's own client, or every client once
- * `q` is set, so typing "CentFX" finds CentFX's tickets; a team group always
- * starts on every client). Not-done tickets first in list order, then (client
- * groups only) the latest done ones, each with `canReopen` for `user`; a team
- * message can't go on a done ticket. Also `tags` (every Group tag, for the
- * client chips), `scopeTagId` (the scope used; null = every client), and
- * where the message is now (`startedTicketId` = the ticket it opened, which it
- * can't leave; `onTicketId` = the ticket holding it). `q` searches like the
- * Tickets page (ticket no., subject, MT5 login, client, tag and group name).
+ * Choices for "Attach to ticket". In a client's group: only that client's
+ * tickets (the group's Group tag), whatever `scope` asks, not-done first in
+ * list order, then the latest done ones, each with `canReopen` for `user`;
+ * `tags` holds just that tag. In a team group: `scope` = a Group tag id,
+ * "all" or "" (every client), open tickets only, and `tags` lists every Group
+ * tag for the client chips. Also `scopeTagId` (the scope used; null = every
+ * client) and where the message is now (`startedTicketId` = the ticket it
+ * opened, which it can't leave; `onTicketId` = the ticket holding it). `q`
+ * searches like the Tickets page (ticket no., subject, MT5 login, client, tag
+ * and group name), inside the scope.
  */
 export async function pickerTickets(sessionId, user, { chatId, messageId = "", q = "", scope = "" }) {
   const group = await taggedGroup(pool, sessionId, chatId);
   if (!group && !chatId.endsWith("@g.us")) {
     throw clientError(400, "Only messages in a group can be added to a ticket from here.", { code: "not_a_group", field: "chatId" });
   }
-  let scopeTagId;
-  if (scope === "all") scopeTagId = null;
-  else if (scope) {
+  let scopeTagId = null;
+  if (scope && scope !== "all") {
     scopeTagId = Number(scope);
     if (!Number.isInteger(scopeTagId) || scopeTagId <= 0) throw clientError(400, "Unknown client.", { field: "scope" });
-  } else scopeTagId = group && !q.trim() ? group.tagId : null;
+  }
+  if (group) scopeTagId = group.tagId;
 
   const [open, done, tags, startedTicketId, onTicketId] = await Promise.all([
     listTickets(sessionId, user.id, { tab: "open", tagId: scopeTagId, q }),
     group
       ? listTickets(sessionId, user.id, { tab: "done", tagId: scopeTagId, q, doneLimit: PICKER_DONE_MAX })
       : { tickets: [] },
-    pool.query(`SELECT id, name, color FROM ticket_tags WHERE session_id = $1 ORDER BY lower(name)`, [sessionId]),
+    group
+      ? pool.query(`SELECT id, name, color FROM ticket_tags WHERE session_id = $1 AND id = $2`, [sessionId, group.tagId])
+      : pool.query(`SELECT id, name, color FROM ticket_tags WHERE session_id = $1 ORDER BY lower(name)`, [sessionId]),
     group && messageId ? ticketStartedBy(pool, sessionId, chatId, messageId) : null,
     messageId ? ticketHolding(pool, sessionId, chatId, messageId) : null,
   ]);

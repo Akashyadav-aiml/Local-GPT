@@ -25,6 +25,7 @@
 // purging a session cleans up locks/notes/activity atomically.
 
 import { pool } from "../../db.js";
+import { initMessageMarksSchema } from "./message-marks.js";
 
 // Lock TTL: how long an unrefreshed lock stays held. Short enough that a
 // crashed tab doesn't pin a chat, long enough that brief network blips
@@ -273,6 +274,9 @@ export async function initCollabSchema() {
       END IF;
     END $$;
   `);
+
+  // Message pins (WhatsApp) and per-user stars: message-marks.js.
+  await initMessageMarksSchema();
 }
 
 // ---------- chat_user_prefs accessors ----------

@@ -296,6 +296,7 @@ const MEDIA_ICONS: Record<string, [string, string]> = {
  */
 export function prettifyMediaMarker(text: string): string {
   if (!text) return text;
+  if (text === "[pinned a message]") return "📌 Pinned a message";
   // Special-case the literal "[voice message]" form that sessionManager
   // writes for quoted-preview of inbound voice notes — bracketed text
   // with an internal space so the generic regex below would skip it.

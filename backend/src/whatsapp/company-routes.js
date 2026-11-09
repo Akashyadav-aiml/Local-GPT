@@ -33,6 +33,12 @@ import {
   getChatUserPrefs,
   setChatUserPrefs,
 } from "./collab.js";
+import {
+  listActivePins,
+  setStar,
+  listStarIds,
+  listStarred,
+} from "./message-marks.js";
 import { scheduleAvatarFetch } from "./avatars.js";
 import {
   downloadAndPersistMedia,
@@ -2520,6 +2526,109 @@ router.put(
       patch
     );
     res.json(prefs || { mutedUntil: null, pinnedAt: null, archivedAt: null });
+  })
+);
+
+// ---------------- Message pins (WhatsApp) ----------------
+//
+// A pin is WhatsApp's own: it is sent to the chat (everyone in it, the client
+// included, sees it) and pins made on the phone arrive through the pipeline
+// (sessionManager._applyInboundPin). Every change emits `chat:pins { chatId }`
+// on wa:<sessionId>; clients refetch GET /chats/:chatId/pins.
+
+router.get(
+  "/chats/:chatId/pins",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const pins = await listActivePins(req.companySession.id, req.params.chatId);
+    res.json({ pins });
+  })
+);
+
+// Body { duration }: 86400 | 604800 | 2592000 seconds (24 h / 7 d / 30 d).
+// The pin is a WhatsApp message, so it spends a `send` token.
+router.post(
+  "/messages/:chatId/:msgId/pin",
+  requireAuth(),
+  requireRole("admin", "operator"),
+  sendLimiter,
+  requireCsrf(),
+  loadCompanySession,
+  requireCompanyConnected,
+  asyncRoute(async (req, res) => {
+    const r = await sessionManager.pinMessage(
+      req.companySession.id,
+      req.params.chatId,
+      req.params.msgId,
+      { pinned: true, durationSecs: Number(req.body?.duration), actorUserId: req.user.id }
+    );
+    res.json(r);
+  })
+);
+
+router.delete(
+  "/messages/:chatId/:msgId/pin",
+  requireAuth(),
+  requireRole("admin", "operator"),
+  sendLimiter,
+  requireCsrf(),
+  loadCompanySession,
+  requireCompanyConnected,
+  asyncRoute(async (req, res) => {
+    const r = await sessionManager.pinMessage(
+      req.companySession.id,
+      req.params.chatId,
+      req.params.msgId,
+      { pinned: false, actorUserId: req.user.id }
+    );
+    res.json(r);
+  })
+);
+
+// ---------------- Starred messages (per user) ----------------
+//
+// Private to each portal user and never sent to WhatsApp. Changes emit
+// `stars:changed { chatId, messageId, starred }` to the user's own room so
+// their other tabs follow.
+
+router.get(
+  "/chats/:chatId/stars",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const ids = await listStarIds(req.companySession.id, req.params.chatId, req.user.id);
+    res.json({ ids });
+  })
+);
+
+// ?chatId= limits the list to one chat; without it, every chat.
+router.get(
+  "/stars",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const chatId = typeof req.query.chatId === "string" && req.query.chatId ? req.query.chatId : null;
+    const items = await listStarred(req.companySession.id, req.user.id, { chatId });
+    res.json({ items });
+  })
+);
+
+// Body { starred: boolean }.
+router.put(
+  "/messages/:chatId/:msgId/star",
+  requireAuth(),
+  requireCsrf(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const starred = req.body?.starred === true;
+    const { chatId, msgId } = req.params;
+    await setStar(req.companySession.id, chatId, msgId, req.user.id, starred);
+    req.app
+      .get("io")
+      ?.to(`user:${req.user.id}`)
+      .emit("stars:changed", { chatId, messageId: msgId, starred });
+    res.json({ ok: true, starred });
   })
 );
 

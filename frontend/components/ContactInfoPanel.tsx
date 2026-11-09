@@ -38,6 +38,8 @@ import {
   MessageSquare,
   Eye,
   User,
+  Star,
+  ChevronRight,
 } from "lucide-react";
 
 import { getJSON, postJSON, putJSON, mediaUrl, postForDownloadLink } from "@/lib/api";
@@ -169,6 +171,7 @@ export default function ContactInfoPanel({
   fallbackName = null,
   fallbackAvatarUrl = null,
   onOpenMemberChat,
+  onOpenStarred,
 }: {
   chatId: string | null;
   open: boolean;
@@ -179,6 +182,8 @@ export default function ContactInfoPanel({
   /** Group member tapped → open their 1:1 chat; `showInfo` also opens their
    *  Contact info ("View" vs "Message", as in WhatsApp). */
   onOpenMemberChat?: (jid: string, showInfo: boolean) => void;
+  /** "Starred messages" row: show this user's starred messages in the chat. */
+  onOpenStarred?: () => void;
 }) {
   const [info, setInfo] = useState<ContactInfo | null>(null);
   const [groupInfo, setGroupInfo] = useState<GroupInfo | null>(null);
@@ -528,6 +533,20 @@ export default function ContactInfoPanel({
                   </>
                 )}
               </section>
+
+              {onOpenStarred && (
+                <section className="border-b border-wa-divider">
+                  <button
+                    type="button"
+                    onClick={onOpenStarred}
+                    className="w-full flex items-center gap-3 px-6 py-3.5 text-left text-[14px] text-wa-text hover:bg-wa-hover transition-colors"
+                  >
+                    <Star size={18} className="text-wa-text-muted" />
+                    <span className="flex-1">Starred messages</span>
+                    <ChevronRight size={18} className="text-wa-text-muted" />
+                  </button>
+                </section>
+              )}
 
               {/* ---- Quick actions — Rename only ---- */}
               {!info?.isGroup && (

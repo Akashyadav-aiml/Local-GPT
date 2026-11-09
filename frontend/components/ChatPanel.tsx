@@ -39,6 +39,10 @@ import {
   Loader2,
   SpellCheck,
   Briefcase,
+  Pin,
+  PinOff,
+  Star,
+  StarOff,
 } from "lucide-react";
 import type { Chat, Message } from "@/lib/types";
 import { useSelfDigits } from "@/lib/company-session";
@@ -52,6 +56,10 @@ import { useMessages } from "@/lib/hooks/useMessages";
 import { announceTicketsChanged, openTicket, ticketingAccess } from "@/lib/ticketing";
 import { AttachTicketDialog } from "@/components/tickets/AttachTicketDialog";
 import { apiFailure } from "@/lib/employees";
+import { prepareImageForSend } from "@/lib/image-prep";
+import { pinMessage, unpinMessage, useMessageMarks } from "@/lib/message-marks";
+import PinnedBanner from "./PinnedBanner";
+import PinDurationDialog from "./PinDurationDialog";
 import {
   formatTypingLabel,
   useTypingIndicator,
@@ -380,6 +388,35 @@ export default function ChatPanel({
   // (open or done, optionally reopening it), or a team-group message onto any
   // open ticket.
   const [attachTarget, setAttachTarget] = useState<Message | null>(null);
+  // Pins are WhatsApp's own (sent to the chat, writers only); stars are this
+  // user's private marks. Both come from lib/message-marks.
+  const canWrite = user?.role === "admin" || user?.role === "operator";
+  const { pins, starredIds, toggleStar } = useMessageMarks(chat.id);
+  const pinnedIds = useMemo(() => new Set(pins.map((p) => p.messageId)), [pins]);
+  const [pinTarget, setPinTarget] = useState<Message | null>(null);
+  const [pinBusy, setPinBusy] = useState(false);
+  const confirmPin = useCallback(
+    async (durationSecs: number) => {
+      if (!pinTarget) return;
+      setPinBusy(true);
+      try {
+        await pinMessage(chat.id, pinTarget.id, durationSecs);
+        setPinTarget(null);
+      } catch (e) {
+        toast.error(apiFailure(e, "Couldn't pin the message.").message);
+      } finally {
+        setPinBusy(false);
+      }
+    },
+    [chat.id, pinTarget]
+  );
+  const unpin = useCallback(
+    (messageId: string) =>
+      unpinMessage(chat.id, messageId).catch((e) =>
+        toast.error(apiFailure(e, "Couldn't unpin the message.").message)
+      ),
+    [chat.id]
+  );
   // Voice recording state (Phase 3A). MediaRecorder owns the actual
   // capture; we just track UI flags here. Recorder is started on
   // mic-click and stopped on click again (or auto-stop on tab hide).
@@ -1552,11 +1589,14 @@ export default function ChatPanel({
   // sorts by ts, then id). Never touches `sending` / `text` / the file input —
   // the caller owns those.
   async function uploadOneFile(
-    file: File,
+    original: File,
     caption: string,
     tsOffset = 0,
     reuseId?: string
   ): Promise<void> {
+    // Trim see-through margins and paint leftover transparency white: WhatsApp
+    // phones show transparent pixels as black (lib/image-prep.ts).
+    const file = await prepareImageForSend(original);
     const tempId =
       reuseId ??
       `local-${Date.now()}-${tsOffset}-${Math.random()
@@ -1902,6 +1942,12 @@ export default function ChatPanel({
           pastedAttachments.length > 0 && "hidden"
         )}
       >
+      <PinnedBanner
+        pins={pins}
+        isGroup={!!chat.isGroup}
+        onJump={(id) => void revealMessage(id)}
+        onUnpin={canWrite ? (id) => void unpin(id) : undefined}
+      />
       <div
         ref={scrollRef}
         onScroll={onScroll}
@@ -1971,6 +2017,22 @@ export default function ChatPanel({
               firstUnreadAnchor > 0 &&
               m.ts > firstUnreadAnchor &&
               (!prev || prev.ts <= firstUnreadAnchor);
+            // WhatsApp's "X pinned a message" line: a centred notice, not a
+            // bubble (the backend stores the pin envelope as this marker).
+            if (m.type === "text" && m.text === "[pinned a message]") {
+              const who = m.fromMe ? "You" : m.pushName || m.senderName || "Someone";
+              return (
+                <Fragment key={m.id}>
+                  {showDate && <DateSeparator label={formatDateSeparator(m.ts)} />}
+                  <div data-msg-id={m.id} className="flex justify-center my-2">
+                    <div className="px-3 py-1 rounded-md bg-wa-panel/80 text-[12px] text-wa-text-muted shadow-sm inline-flex items-center gap-1.5">
+                      <Pin size={12} className="rotate-45" />
+                      {who} pinned a message
+                    </div>
+                  </div>
+                </Fragment>
+              );
+            }
             return (
               <Fragment key={m.id}>
                 {showDate && <DateSeparator label={formatDateSeparator(m.ts)} />}
@@ -2071,6 +2133,21 @@ export default function ChatPanel({
                     !m.id.startsWith("local-") &&
                     !m.deletedForEveryoneAt
                       ? () => setAttachTarget(m)
+                      : undefined
+                  }
+                  pinned={pinnedIds.has(m.id)}
+                  starred={starredIds.has(m.id)}
+                  onPin={
+                    canWrite && !m.id.startsWith("local-") && !m.deletedForEveryoneAt && !m.failed
+                      ? () => (pinnedIds.has(m.id) ? void unpin(m.id) : setPinTarget(m))
+                      : undefined
+                  }
+                  onStar={
+                    !m.id.startsWith("local-") && !m.failed
+                      ? () =>
+                          toggleStar(m.id, !starredIds.has(m.id)).catch((e) =>
+                            toast.error(apiFailure(e, "Couldn't star the message.").message)
+                          )
                       : undefined
                   }
                 />
@@ -2712,6 +2789,13 @@ export default function ChatPanel({
       )}
       {editTarget && (
         <EditModal source={editTarget} onClose={() => setEditTarget(null)} />
+      )}
+      {pinTarget && (
+        <PinDurationDialog
+          busy={pinBusy}
+          onCancel={() => setPinTarget(null)}
+          onConfirm={(secs) => void confirmPin(secs)}
+        />
       )}
       {infoTarget && (
         <MessageInfoDialog
@@ -3448,6 +3532,10 @@ function Bubble({
   onInfo,
   onOpenTicket,
   onAttachTicket,
+  pinned = false,
+  starred = false,
+  onPin,
+  onStar,
   onRetry,
   onJumpToQuoted,
   upload,
@@ -3475,6 +3563,14 @@ function Bubble({
   onOpenTicket?: () => void;
   /** Same client messages: add it to an earlier ticket of that client. */
   onAttachTicket?: () => void;
+  /** Pinned in this chat right now (WhatsApp pin). */
+  pinned?: boolean;
+  /** Starred by the signed-in user. */
+  starred?: boolean;
+  /** Pin (opens the length dialog) or, when `pinned`, unpin. Writers only. */
+  onPin?: () => void;
+  /** Star or, when `starred`, unstar. */
+  onStar?: () => void;
   onRetry?: () => void;
   /** Tap on the reply preview: go to the quoted original, in this chat or the one it lives in. */
   onJumpToQuoted?: (quoted: NonNullable<Message["quoted"]>) => void;
@@ -3650,7 +3746,7 @@ function Bubble({
             handlers verbatim — only the access pattern changed, no business
             logic. Stays visible while the dropdown or the reaction picker is
             open so neither vanishes mid-interaction. */}
-        {(onReply || onReact || onForward || onInfo || onOpenTicket || onAttachTicket || onDelete) && (
+        {(onReply || onReact || onForward || onInfo || onOpenTicket || onAttachTicket || onPin || onStar || onDelete) && (
           <div
             className={clsx(
               "absolute top-0.5 right-0.5 z-30 transition-opacity duration-150",
@@ -3746,6 +3842,34 @@ function Bubble({
                 >
                   <Forward size={16} className="opacity-80" />
                   Forward
+                </button>
+              )}
+              {onPin && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onPin();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                >
+                  {pinned ? <PinOff size={16} className="opacity-80" /> : <Pin size={16} className="opacity-80" />}
+                  {pinned ? "Unpin" : "Pin"}
+                </button>
+              )}
+              {onStar && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onStar();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2 text-[13.5px] text-text-secondary hover:bg-wa-hover hover:text-text-primary transition-colors touch-manipulation"
+                >
+                  {starred ? <StarOff size={16} className="opacity-80" /> : <Star size={16} className="opacity-80" />}
+                  {starred ? "Unstar" : "Star"}
                 </button>
               )}
               {onOpenTicket && (
@@ -3922,7 +4046,7 @@ function Bubble({
               aria-hidden
               className="invisible select-none inline-flex items-center gap-1 ml-2.5 text-[11px] leading-none"
             >
-              <BubbleMeta m={m} me={me} time={time} onRetry={onRetry} />
+              <BubbleMeta m={m} me={me} time={time} starred={starred} onRetry={onRetry} />
             </span>
           </div>
         )}
@@ -3936,7 +4060,7 @@ function Bubble({
             the video while the timestamp still sits flush right. */}
         {isMedia && !m.text ? (
           <div className="flex justify-end items-center gap-1 px-1.5 pb-0.5 pt-0.5 text-[11px] text-wa-text-muted leading-none">
-            <BubbleMeta m={m} me={me} time={time} onRetry={onRetry} />
+            <BubbleMeta m={m} me={me} time={time} starred={starred} onRetry={onRetry} />
           </div>
         ) : m.text ? (
           <div
@@ -3945,12 +4069,12 @@ function Bubble({
               isMedia ? "bottom-[7px] right-[10px]" : "bottom-[5px] right-[7px]"
             )}
           >
-            <BubbleMeta m={m} me={me} time={time} onRetry={onRetry} />
+            <BubbleMeta m={m} me={me} time={time} starred={starred} onRetry={onRetry} />
           </div>
         ) : (
           <>
             <div className="float-right -mb-1 ml-2 mt-0.5 flex items-center gap-1 text-[11px] text-wa-text-muted leading-none">
-              <BubbleMeta m={m} me={me} time={time} onRetry={onRetry} />
+              <BubbleMeta m={m} me={me} time={time} starred={starred} onRetry={onRetry} />
             </div>
             <div className="clear-both" />
           </>
@@ -4103,11 +4227,13 @@ function BubbleMeta({
   m,
   me,
   time,
+  starred = false,
   onRetry,
 }: {
   m: Message;
   me: boolean;
   time: string;
+  starred?: boolean;
   onRetry?: () => void;
 }) {
   return (
@@ -4123,6 +4249,7 @@ function BubbleMeta({
         </span>
       ) : null}
       {me && m.failed && <RetryButton onRetry={onRetry} />}
+      {starred ? <Star size={11} className="-mt-px fill-current" aria-label="Starred" /> : null}
       <span>{time}</span>
       <StatusTick status={m.status} me={me} failed={m.failed} />
     </>

@@ -792,28 +792,26 @@ describe("ticket API", () => {
     assert.equal((await attach("vik", tid, { messageId: again })).status, 403);
     assert.equal((await call("vik", "GET", `/picker/tickets?chatId=${encodeURIComponent(TAGGED)}`)).status, 403);
 
-    // Another client's ticket: the picker starts on this chat's client; a search
-    // (or a chip) reaches every client, and the message can go there.
+    // Another client's ticket: in a client's group the picker shows only that
+    // client (whatever the search or scope asks), and the server refuses it.
     const phone = (await call("ravi", "POST", "/tickets", { channel: "phone", subject: "Call back Rahul" })).json.ticket.id;
     p = await pick("ravi");
     assert.equal(p.scopeTagId, p.tag.id);
     assert.deepEqual(p.tags.map((x) => x.name), ["CentFX"]);
     assert.ok(!p.tickets.some((t) => t.id === phone));
     p = await pick("ravi", "&q=Rahul");
-    assert.deepEqual([p.scopeTagId, p.tickets.map((t) => t.id)], [null, [phone]]);
-    p = await pick("ravi", `&q=Rahul&scope=${p.tags[0].id}`);
-    assert.deepEqual(p.tickets, []);
-    assert.ok((await pick("ravi", "&scope=all")).tickets.some((t) => t.id === phone));
+    assert.deepEqual([p.scopeTagId, p.tickets.map((t) => t.id)], [p.tag.id, []]);
+    p = await pick("ravi", "&scope=all");
+    assert.equal(p.scopeTagId, p.tag.id);
+    assert.ok(!p.tickets.some((t) => t.id === phone));
     assert.equal((await call("ravi", "GET", `/picker/tickets?chatId=${encodeURIComponent(TAGGED)}&scope=x`)).status, 400);
-    // Search reaches the client's tag name too (also on the Tickets page).
+    // Search inside the client still matches its tag name (also on the Tickets page).
     assert.ok((await pick("ravi", "&q=centfx")).tickets.some((t) => t.id === tid));
     const fifth = await msg({ client: "Q", text: "Rahul asked me to write", at: at + 1445 * MIN });
     r = await attach("ravi", phone, { messageId: fifth });
-    assert.equal(r.status, 200);
-    assert.deepEqual(
-      r.json.messages.map((m) => [m.id, m.role, m.chatName]),
-      [[fifth, "client", "CentFX Support"]]
-    );
+    assert.deepEqual([r.status, r.json.code], [409, "other_client"]);
+    assert.equal(r.json.error, `TKT-${phone} is another client's ticket. Pick a CentFX ticket.`);
+    assert.equal((await attach("ravi", tid, { messageId: fifth })).status, 200);
   });
 
   test("team chat: any message in the team's own group, an employee's included, can be tagged onto an open ticket", async () => {

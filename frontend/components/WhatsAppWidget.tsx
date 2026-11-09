@@ -9,7 +9,10 @@ import {
   Search as SearchIcon,
   Lock,
   Phone,
+  X,
+  Star,
 } from "lucide-react";
+import StarredMessagesPanel, { type StarredScope } from "./StarredMessagesPanel";
 import { getJSON, postJSON } from "@/lib/api";
 import type { Chat } from "@/lib/types";
 import { toast } from "sonner";
@@ -74,6 +77,7 @@ export default function WhatsAppWidget() {
     minRestPx: 400,
   });
   const [filter, setFilter] = useState("");
+  const filterInputRef = useRef<HTMLInputElement>(null);
   // WhatsApp-style chips under the search (All / Unread / Groups / my lists).
   const [chipFilter, setChipFilter] = useState<ChipFilter>({ kind: "all" });
   const [chatLists, setChatLists] = useState<SavedChatList[]>([]);
@@ -149,6 +153,26 @@ export default function WhatsAppWidget() {
   // this component holding any message state.
   const [searchOpen, setSearchOpen] = useState(false);
   const searchJumpRef = useRef<((messageId: string) => void) | null>(null);
+  // Starred messages panel: this chat's or every chat's (null = closed). It
+  // shares the side slot with search, so opening one closes the other.
+  const [starredScope, setStarredScope] = useState<StarredScope | null>(null);
+  const openStarred = useCallback((scope: StarredScope) => {
+    setSearchOpen(false);
+    setStarredScope(scope);
+  }, []);
+  const openStarredMessage = useCallback(
+    (chatId: string, messageId: string) => {
+      if (chatId === activeChatId) {
+        searchJumpRef.current?.(messageId);
+      } else {
+        setActiveChatId(chatId);
+        setFocusMessage({ chatId, messageId });
+      }
+      // A phone has no room for the panel beside the chat.
+      if (window.matchMedia("(max-width: 639px)").matches) setStarredScope(null);
+    },
+    [activeChatId]
+  );
 
   // Ctrl/Cmd+F opens the panel (the component focuses its own input on mount).
   // Only while a chat is open, and we let the browser keep its own Find when
@@ -158,6 +182,7 @@ export default function WhatsAppWidget() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         if (!activeChatId) return;
         e.preventDefault();
+        setStarredScope(null);
         setSearchOpen(true);
       } else if (e.key === "Escape") {
         setSearchOpen((v) => (v ? false : v));
@@ -190,6 +215,10 @@ export default function WhatsAppWidget() {
       setContactInfoOpen(false);
       return true;
     }
+    if (starredScope) {
+      setStarredScope(null);
+      return true;
+    }
     if (selectMode) {
       exitSelectMode();
       return true;
@@ -203,7 +232,7 @@ export default function WhatsAppWidget() {
     // render) but only calls stable setters, so it is deliberately not a dep —
     // including it would re-register the key listener on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contactInfoOpen, selectMode, activeChatId]);
+  }, [contactInfoOpen, starredScope, selectMode, activeChatId]);
 
   useBackInterceptor(unwindOneLayer);
 
@@ -515,7 +544,7 @@ export default function WhatsAppWidget() {
               className={clsx(
                 "relative flex-col min-h-0 min-w-0 border-r border-wa-divider",
                 "md:w-[var(--wa-list-w)] md:min-w-[320px] md:max-w-[calc(100%_-_400px)] md:shrink-0",
-                activeChat ? "hidden md:flex" : "flex flex-1 md:flex-none"
+                activeChat || starredScope ? "hidden md:flex" : "flex flex-1 md:flex-none"
               )}
             >
               {/* Drag to resize the list; double-click or Home resets it.
@@ -534,7 +563,7 @@ export default function WhatsAppWidget() {
                 />
               </div>
               <div className="flex-1 flex flex-col min-h-0 bg-wa-panel">
-                <div className="px-3 pt-2 pb-2 bg-wa-panel">
+                <div className="px-3 pt-2 pb-2 bg-wa-panel flex items-center gap-1">
                   {/*
                     The focus ring belongs to the whole search bar, not the
                     bare <input>. globals.css gives every focused input a
@@ -545,16 +574,45 @@ export default function WhatsAppWidget() {
                     hoists that same token onto the bar so the ring traces the
                     real control, magnifier included.
                   */}
-                  <div className="flex items-center bg-wa-header rounded-lg px-3 gap-2 focus-within:shadow-[var(--focus-ring)] transition-shadow">
+                  <div className="flex-1 min-w-0 flex items-center bg-wa-header rounded-lg px-3 gap-2 focus-within:shadow-[var(--focus-ring)] transition-shadow">
                     <Search size={16} className="text-wa-text-muted" />
                     <input
+                      ref={filterInputRef}
                       value={filter}
                       onChange={(e) => setFilter(e.target.value)}
                       placeholder="Search or start new chat"
-                      className="bg-transparent flex-1 px-3 py-2 text-base md:text-[14px] outline-none focus-visible:shadow-none text-wa-text placeholder:text-wa-text-muted"
+                      className="bg-transparent flex-1 min-w-0 px-3 py-2 text-base md:text-[14px] outline-none focus-visible:shadow-none text-wa-text placeholder:text-wa-text-muted"
                       aria-label="search chats"
                     />
+                    {filter ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFilter("");
+                          filterInputRef.current?.focus();
+                        }}
+                        className="shrink-0 -mr-1 p-1 rounded-full text-wa-text hover:bg-wa-text-muted/15 transition-colors"
+                        aria-label="Clear search"
+                        title="Clear search"
+                      >
+                        <X size={20} strokeWidth={2} />
+                      </button>
+                    ) : null}
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => (starredScope === "all" ? setStarredScope(null) : openStarred("all"))}
+                    className={clsx(
+                      "shrink-0 min-w-9 min-h-9 inline-flex items-center justify-center rounded-full transition-colors",
+                      starredScope === "all"
+                        ? "bg-wa-hover text-wa-text"
+                        : "text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+                    )}
+                    aria-label="Starred messages"
+                    title="Starred messages"
+                  >
+                    <Star size={18} />
+                  </button>
                 </div>
                 <ChatFilterChips
                   value={chipFilter}
@@ -670,7 +728,7 @@ export default function WhatsAppWidget() {
             <div
               className={clsx(
                 "flex-1 min-w-0 flex-col min-h-0",
-                activeChat ? "flex" : "hidden md:flex"
+                activeChat || starredScope ? "flex" : "hidden md:flex"
               )}
             >
               {activeChat ? (
@@ -709,7 +767,10 @@ export default function WhatsAppWidget() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setSearchOpen((v) => !v)}
+                      onClick={() => {
+                        setStarredScope(null);
+                        setSearchOpen((v) => !v);
+                      }}
                       className={clsx(
                         "min-w-9 min-h-9 inline-flex items-center justify-center rounded-full transition-colors",
                         searchOpen
@@ -720,6 +781,20 @@ export default function WhatsAppWidget() {
                       title="Search messages (Ctrl+F)"
                     >
                       <SearchIcon size={19} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => (starredScope ? setStarredScope(null) : openStarred("chat"))}
+                      className={clsx(
+                        "min-w-9 min-h-9 inline-flex items-center justify-center rounded-full transition-colors",
+                        starredScope
+                          ? "bg-wa-hover text-wa-text"
+                          : "text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+                      )}
+                      aria-label="Starred messages"
+                      title="Starred messages"
+                    >
+                      <Star size={18} />
                     </button>
                     <ChatHeaderMenu chat={activeChat} />
                   </div>
@@ -744,8 +819,28 @@ export default function WhatsAppWidget() {
                         onClose={() => setSearchOpen(false)}
                       />
                     ) : null}
+                    {starredScope ? (
+                      <StarredMessagesPanel
+                        chat={activeChat}
+                        scope={starredScope}
+                        onScope={setStarredScope}
+                        onOpen={openStarredMessage}
+                        onClose={() => setStarredScope(null)}
+                      />
+                    ) : null}
                   </div>
                 </>
+              ) : starredScope ? (
+                <div className="flex-1 min-h-0 flex">
+                  <StarredMessagesPanel
+                    chat={null}
+                    scope="all"
+                    fill
+                    onScope={setStarredScope}
+                    onOpen={openStarredMessage}
+                    onClose={() => setStarredScope(null)}
+                  />
+                </div>
               ) : (
                 <EmptyChatState />
               )}
@@ -764,6 +859,10 @@ export default function WhatsAppWidget() {
         open={contactInfoOpen && !!activeChat}
         onClose={() => setContactInfoOpen(false)}
         onOpenMemberChat={openMemberChat}
+        onOpenStarred={() => {
+          setContactInfoOpen(false);
+          openStarred("chat");
+        }}
       />
     </div>
   );

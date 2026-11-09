@@ -104,6 +104,13 @@ import {
   registerPendingAttribution,
 } from "./collab.js";
 import {
+  extractPinAction,
+  chatIdOfMessage,
+  messageKeyFor,
+  applyPinAction,
+  PIN_DURATIONS_SECS,
+} from "./message-marks.js";
+import {
   scheduleAvatarFetch,
   backfillSessionAvatars,
   normalizeUserJid,
@@ -2265,6 +2272,34 @@ class WhatsAppSession {
     return chatId;
   }
 
+  // A pin or unpin made on WhatsApp (the phone, another member, or the echo of
+  // a portal pin) arrives as a pinInChatMessage naming the target message.
+  // Record it and tell the room; the envelope itself still persists as the
+  // "[pinned a message]" line, the way WhatsApp shows it in the chat.
+  async _applyInboundPin(rawMessage) {
+    const action = extractPinAction(rawMessage, unwrapMessage(rawMessage?.message));
+    if (!action) return;
+    try {
+      const chatId =
+        (await chatIdOfMessage(this.id, action.targetId)) ||
+        (await this._resolveChatIdForUpdate({
+          id: action.targetId,
+          remoteJid: action.targetRemoteJid || rawMessage?.key?.remoteJid,
+        }));
+      if (!chatId) return;
+      const changed = await applyPinAction(this.id, chatId, action.targetId, action);
+      if (changed) {
+        this.emit("chat:pins", { chatId });
+        this.log.info(
+          { chatId, msgId: action.targetId, pinned: action.pinned },
+          "wa_message_pin_applied"
+        );
+      }
+    } catch (e) {
+      this.log.warn({ err: e?.message, msgId: action.targetId }, "wa_message_pin_apply_failed");
+    }
+  }
+
   async _onMessagesUpdate(updates) {
     editDebug({
       ts: Date.now(),
@@ -2609,6 +2644,11 @@ class WhatsAppSession {
       // Never persist the encrypted envelope itself as a message row.
       return null;
     }
+
+    // ----- Pin / unpin (side effect only) -----
+    // Records the pin state; the envelope goes on through the pipeline so the
+    // "[pinned a message]" line still lands in the chat.
+    void this._applyInboundPin(rawMessage);
 
     // ----- Edit interception (protocolMessage path) -----
     // WhatsApp edits arrive as a fresh WAMessage carrying a protocolMessage
@@ -3659,7 +3699,10 @@ class WhatsAppSession {
       const name = inner.eventMessage.name || "event";
       text = `[event] ${name}`.trim();
     } else if (inner.pinInChatMessage) {
-      // Pin-message system event.
+      // Pin-message system event. An unpin leaves no line in the chat, as on
+      // WhatsApp; _applyInboundPin has already recorded it.
+      const pinType = inner.pinInChatMessage.type;
+      if (pinType === 2 || pinType === "UNPIN_FOR_ALL") return null;
       text = "[pinned a message]";
     } else if (inner.keepInChatMessage) {
       // Keep-once notice — fires when a member keeps a disappearing message.
@@ -4642,6 +4685,43 @@ class SessionManager {
     } catch (e) {
       sess.log.debug({ err: e?.message, msgId }, "react_local_apply_failed");
     }
+    return { ok: true };
+  }
+
+  /**
+   * Pin (durationSecs = 24 h / 7 d / 30 d) or unpin a message for everyone in
+   * the chat, as WhatsApp's own "Pin message". The local row is written at
+   * once; WhatsApp's echo of the pin goes through _applyInboundPin and changes
+   * nothing further.
+   */
+  async pinMessage(sessionId, chatId, msgId, { pinned, durationSecs, actorUserId = null }) {
+    const sess = this.sessions.get(sessionId);
+    if (!sess?.sock || !sess.connected) {
+      throw Object.assign(new Error("session not connected"), { status: 503 });
+    }
+    if (pinned && !PIN_DURATIONS_SECS.includes(durationSecs)) {
+      throw Object.assign(new Error("invalid pin duration"), { status: 400 });
+    }
+    const target = await messageKeyFor(sessionId, chatId, msgId);
+    if (!target) {
+      throw Object.assign(new Error("target message not found"), { status: 404 });
+    }
+    if (pinned && target.deleted) {
+      throw Object.assign(new Error("message was deleted"), { status: 409 });
+    }
+    const actionTs = Date.now();
+    await sess.sock.sendMessage(
+      chatId,
+      pinned ? { pin: target.key, type: 1, time: durationSecs } : { pin: target.key, type: 2 }
+    );
+    const changed = await applyPinAction(sessionId, chatId, msgId, {
+      pinned,
+      actionTs,
+      durationSecs,
+      actorUserId,
+    });
+    if (changed) sess.emit("chat:pins", { chatId });
+    sess.log.info({ chatId, msgId, pinned, durationSecs }, "wa_message_pin_sent");
     return { ok: true };
   }
 
