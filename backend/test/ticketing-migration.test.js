@@ -212,7 +212,7 @@ test("v1 tickets are backfilled to v2, and a second run changes nothing", async 
     (await pool.query(`SELECT priority, minutes FROM ticket_sla ORDER BY minutes`)).rows.map((r) => [r.priority, r.minutes]),
     [["urgent", 30], ["high", 60], ["normal", 240], ["low", 1440]]
   );
-  // Admin data survives; no reseeding over it.
+  // Admin data survives; no reseeding over it. The retired phrase table is left as it was.
   assert.deepEqual((await pool.query(`SELECT phrase FROM ticket_keywords`)).rows.map((r) => r.phrase), ["dekh raha"]);
   assert.deepEqual((await pool.query(`SELECT name FROM ticket_categories`)).rows.map((r) => r.name), ["Deposit"]);
 

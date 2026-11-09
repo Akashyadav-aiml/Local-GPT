@@ -16,31 +16,9 @@ import {
   type TicketSettings,
 } from "@/lib/ticketing";
 
-type Field = "open" | "close" | "ask";
 const SLA_MAX = 43_200;
 const SLA_DEFAULT: Record<TicketPriority, number> = { urgent: 30, high: 60, normal: 240, low: 1440 };
 
-const FIELDS: { key: Field; title: string; help: string }[] = [
-  {
-    key: "open",
-    title: "Opens a ticket",
-    help: "A portal reply to a client's message containing one of these opens a ticket for whoever sent it.",
-  },
-  {
-    key: "close",
-    title: "Work finished (never opens)",
-    help: "Replies like \"done\" never close a ticket: close it by hand with Close ticket on the Tickets page. A reply with one of these words never opens a ticket either, even with an open word in it (\"done, noted\").",
-  },
-  {
-    key: "ask",
-    title: "Asking for information",
-    help: "Never opens anything, even with an open word in it. Any message ending in \"?\" counts too.",
-  },
-];
-
-const toText = (s: TicketSettings) =>
-  Object.fromEntries(FIELDS.map((f) => [f.key, s[f.key].join("\n")])) as Record<Field, string>;
-const toList = (text: string) => text.split("\n").map((l) => l.trim()).filter(Boolean);
 const toSlaText = (s: TicketSettings) =>
   Object.fromEntries(PRIORITIES.map((p) => [p, String(s.sla?.[p] ?? SLA_DEFAULT[p])])) as Record<TicketPriority, string>;
 /** Whole minutes 1..43200, else null. */
@@ -49,11 +27,10 @@ function slaMinutes(v: string): number | null {
   return Number.isInteger(n) && n >= 1 && n <= SLA_MAX ? n : null;
 }
 
-/** /ticketing/settings — the phrase lists the ticket engine reads, and the SLA times. Admins only. */
+/** /ticketing/settings — the SLA times. Admins only. Tickets open and close only by hand. */
 export default function TicketSettingsPage() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
-  const [text, setText] = useState<Record<Field, string> | null>(null);
   const [sla, setSla] = useState<Record<TicketPriority, string> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -61,10 +38,7 @@ export default function TicketSettingsPage() {
   useEffect(() => {
     if (!isAdmin) return;
     getTicketSettings()
-      .then((s) => {
-        setText(toText(s));
-        setSla(toSlaText(s));
-      })
+      .then((s) => setSla(toSlaText(s)))
       .catch((e) => setError(apiFailure(e, "Couldn't load the settings.").message));
   }, [isAdmin]);
 
@@ -74,7 +48,7 @@ export default function TicketSettingsPage() {
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
-    if (!text || !sla) return;
+    if (!sla) return;
     const minutes = Object.fromEntries(PRIORITIES.map((p) => [p, slaMinutes(sla[p])])) as Record<TicketPriority, number | null>;
     const bad = PRIORITIES.find((p) => minutes[p] == null);
     if (bad) {
@@ -84,15 +58,9 @@ export default function TicketSettingsPage() {
     setBusy(true);
     setError(null);
     try {
-      const saved = await saveTicketSettings({
-        open: toList(text.open),
-        close: toList(text.close),
-        ask: toList(text.ask),
-        sla: minutes as Record<TicketPriority, number>,
-      });
-      setText(toText(saved));
+      const saved = await saveTicketSettings({ sla: minutes as Record<TicketPriority, number> });
       setSla(toSlaText(saved));
-      toast.success("Settings saved. The next replies use them.");
+      toast.success("Settings saved.");
     } catch (err) {
       setError(apiFailure(err, "Couldn't save the settings.").message);
     } finally {
@@ -106,8 +74,8 @@ export default function TicketSettingsPage() {
       <div className="mb-6">
         <h1 className="text-2xl font-semibold text-text-primary tracking-tight">Ticket settings</h1>
         <p className="text-sm text-text-tertiary mt-1 max-w-2xl">
-          One phrase per line. Matching ignores capitals and punctuation and needs whole words (&ldquo;done&rdquo; never
-          matches &ldquo;undone&rdquo;). Only replies sent from the portal in tagged groups count.
+          Tickets open only by hand (Open ticket in a chat message&rsquo;s menu, or New ticket) and close only with
+          Close ticket. Nothing typed in the chat opens or closes one.
         </p>
       </div>
 
@@ -117,29 +85,11 @@ export default function TicketSettingsPage() {
         </div>
       )}
 
-      {!text || !sla ? (
-        !error && <div className="h-64 rounded-xl bg-bg-surface border border-border-subtle animate-pulse" aria-hidden />
+      {!sla ? (
+        !error && <div className="h-40 rounded-xl bg-bg-surface border border-border-subtle animate-pulse" aria-hidden />
       ) : (
         <form onSubmit={save}>
-          <div className="grid gap-4 md:grid-cols-3">
-            {FIELDS.map((f) => (
-              <div key={f.key} className="bg-bg-surface border border-border-subtle rounded-xl p-4">
-                <label htmlFor={`ticket-${f.key}`} className="text-sm font-semibold text-text-primary">
-                  {f.title}
-                </label>
-                <p className="text-xs text-text-tertiary mt-1 mb-2">{f.help}</p>
-                <textarea
-                  id={`ticket-${f.key}`}
-                  value={text[f.key]}
-                  onChange={(e) => setText({ ...text, [f.key]: e.target.value })}
-                  rows={8}
-                  spellCheck={false}
-                  className="w-full text-sm font-mono rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent"
-                />
-              </div>
-            ))}
-          </div>
-          <div className="mt-4 bg-bg-surface border border-border-subtle rounded-xl p-4">
+          <div className="bg-bg-surface border border-border-subtle rounded-xl p-4">
             <h2 className="text-sm font-semibold text-text-primary">SLA times</h2>
             <p className="text-xs text-text-tertiary mt-1 mb-3">
               Minutes from when the client wrote (or the ticket opened) until it should be done, by priority. Changes apply

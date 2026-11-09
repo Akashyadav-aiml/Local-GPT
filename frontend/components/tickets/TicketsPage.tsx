@@ -51,9 +51,9 @@ const EMPTY: Record<TicketTab, string> = {
 };
 
 /**
- * /tickets — support tickets. One opens when an employee replies "checking"
- * from the portal to a client's message in a tagged group, or by hand with
- * New ticket. Everyone sees every ticket; clients never see any of this.
+ * /tickets — support tickets. They open only by hand (Open ticket in a chat
+ * message's menu, or New ticket) and close only with Close ticket. Everyone
+ * sees every ticket; clients never see any of this.
  */
 export default function TicketsPage() {
   const [enabled, setEnabled] = useState<boolean | null>(null);

@@ -1,11 +1,12 @@
 // Ticketing — tickets (tables and their upgrade: ./schema.js).
 //
-// A ticket is a piece of client work one employee took on. It opens from a
-// "checking" reply in a tagged group (./engine.js, source 'chat') or from the
-// New ticket form / the chat menu (source 'manual'). The employee who opened
-// it owns it for good (opened_by never changes); any writer may close it by
-// hand when done (never a "done" chat reply; the ticket records who closed
-// it), but only the opener, whoever closed it, or an admin may reopen it.
+// A ticket is a piece of client work one employee took on. It opens ONLY by
+// hand: the chat menu's Open ticket on a client message in a tagged group, or
+// the New ticket form (source 'manual'; older tickets opened by a "checking"
+// reply keep source 'chat'). The employee who opened it owns it for good
+// (opened_by never changes); any writer may close it by hand when done (the
+// ticket records who closed it), but only the opener, whoever closed it, or
+// an admin may reopen it.
 // Statuses: open → waiting_client / waiting_finance → done; a done ticket
 // reopens as the same ticket (reopen_count + 1).
 //
@@ -16,7 +17,6 @@
 
 import { pool, resolveMentionsForText } from "../../db.js";
 import { logger } from "../util/logger.js";
-import { KEYWORD_KINDS, cleanPhrases } from "./rules.js";
 import { CHANNELS, CLOSE_REASONS, PRIORITIES, SOURCES, STATUSES } from "./schema.js";
 
 const SOURCE_TEXT_MAX = 2000;
@@ -351,9 +351,7 @@ export async function ticketSummary(sessionId, userId, { now = Date.now(), daySt
             COUNT(*) FILTER (WHERE status <> 'done' AND opened_by_user_id = $2) AS mine,
             COUNT(*) FILTER (WHERE status = 'done' AND closed_at >= $4) AS closed_today,
             COUNT(*) FILTER (WHERE status = 'done' AND ($5::bigint IS NULL OR closed_at >= $5)
-                                                   AND ($6::bigint IS NULL OR closed_at < $6)) AS done,
-            AVG(GREATEST(opened_at - source_ts, 0))
-              FILTER (WHERE source = 'chat' AND source_ts IS NOT NULL AND opened_at >= $4) AS avg_reply
+                                                   AND ($6::bigint IS NULL OR closed_at < $6)) AS done
        FROM tickets WHERE session_id = $1`,
     [sessionId, userId, now, dayStart, from, to]
   );
@@ -363,7 +361,6 @@ export async function ticketSummary(sessionId, userId, { now = Date.now(), daySt
     openNow: n(r.open_now),
     pastSla: n(r.past_sla),
     waiting: n(r.waiting),
-    avgReplyMs: r.avg_reply == null ? null : Math.round(Number(r.avg_reply)),
     closedToday: n(r.closed_today),
     mine: n(r.mine),
     tabs: { mine: n(r.mine), open: n(r.open_now), waiting: n(r.waiting), overdue: n(r.past_sla), done: n(r.done) },
@@ -1003,14 +1000,11 @@ export async function pickerMessages(sessionId, chatId) {
 // ---------- settings ----------
 
 export async function getSettings() {
-  const [kw, cats, sla] = await Promise.all([
-    pool.query(`SELECT kind, phrase FROM ticket_keywords ORDER BY kind, phrase`),
+  const [cats, sla] = await Promise.all([
     pool.query(`SELECT name FROM ticket_categories ORDER BY lower(name)`),
     slaMinutes(),
   ]);
-  const lists = { open: [], close: [], ask: [] };
-  for (const r of kw.rows) lists[r.kind].push(r.phrase);
-  return { ...lists, categories: cats.rows.map((r) => r.name), sla };
+  return { categories: cats.rows.map((r) => r.name), sla };
 }
 
 function cleanCategories(raw) {
@@ -1048,25 +1042,14 @@ function cleanSla(raw) {
   return out;
 }
 
-/** Replaces the lists given in `input` ({ open?, close?, ask?, categories?, sla? }). */
+/** Replaces what `input` gives ({ categories?, sla? }). */
 export async function saveSettings(input) {
-  const lists = {};
-  for (const kind of KEYWORD_KINDS) {
-    if (input?.[kind] === undefined) continue;
-    const phrases = cleanPhrases(input[kind]);
-    if (phrases.length > LIST_MAX) throw clientError(400, `At most ${LIST_MAX} phrases per list.`, { field: kind });
-    lists[kind] = phrases;
-  }
   const categories = input?.categories === undefined ? undefined : cleanCategories(input.categories);
   if (categories && categories.length > LIST_MAX) {
     throw clientError(400, `At most ${LIST_MAX} categories.`, { field: "categories" });
   }
   const sla = input?.sla === undefined ? undefined : cleanSla(input.sla);
   await withTx(async (db) => {
-    for (const [kind, phrases] of Object.entries(lists)) {
-      await db.query(`DELETE FROM ticket_keywords WHERE kind = $1`, [kind]);
-      await db.query(`INSERT INTO ticket_keywords (kind, phrase) SELECT $1, unnest($2::text[])`, [kind, phrases]);
-    }
     if (categories) {
       await db.query(`DELETE FROM ticket_categories`);
       await db.query(`INSERT INTO ticket_categories (name) SELECT unnest($1::text[])`, [categories]);
@@ -1076,12 +1059,4 @@ export async function saveSettings(input) {
     }
   });
   return getSettings();
-}
-
-/** The phrase lists as the engine needs them ({ open, close, ask }, normalised). */
-export async function keywordLists(db = pool) {
-  const { rows } = await db.query(`SELECT kind, phrase FROM ticket_keywords`);
-  const lists = { open: [], close: [], ask: [] };
-  for (const r of rows) lists[r.kind].push(r.phrase);
-  return lists;
 }

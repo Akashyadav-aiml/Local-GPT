@@ -15,15 +15,17 @@
 //   ticket_messages    chat messages that belong to a ticket (one ticket each)
 //   ticket_notes       internal notes, never sent anywhere
 //   ticket_sla         minutes to the SLA deadline per priority (Settings)
-//   ticket_keywords    the admin-editable open / close / ask phrase lists
 //   ticket_categories  the admin-editable category list
-//   ticket_engine_seen / ticket_engine_state   engine bookkeeping
+//   ticket_engine_state   when the follow-up linker first ran (./engine.js)
+//
+// Tickets open only by hand since 2026-11-09. The tables the old "checking"
+// reply engine used (ticket_keywords, ticket_engine_seen) are no longer
+// created or read; an existing database keeps them, untouched.
 //
 // Invariants: one ticket per client message (ux_tickets_chat_message); at
 // most one sla_breached event per ticket (ux_ticket_events_sla).
 
 import { pool } from "../../db.js";
-import { DEFAULT_KEYWORDS, KEYWORD_KINDS, cleanPhrases } from "./rules.js";
 
 const SKIP_DB = process.env.SKIP_DB === "1";
 
@@ -71,7 +73,6 @@ export async function initTicketsTables() {
 
 async function migrate(db) {
   const fresh = async (table) => !(await db.query(`SELECT to_regclass($1) AS r`, [table])).rows[0].r;
-  const seedKeywords = await fresh("ticket_keywords");
   const seedCategories = await fresh("ticket_categories");
 
   // ---- tables (v1 shape first, so an existing database and a fresh one converge below)
@@ -120,23 +121,9 @@ async function migrate(db) {
       created_at      BIGINT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS ix_ticket_notes_ticket ON ticket_notes (ticket_id, created_at);
-    CREATE TABLE IF NOT EXISTS ticket_keywords (
-      kind    TEXT NOT NULL,
-      phrase  TEXT NOT NULL,
-      PRIMARY KEY (kind, phrase),
-      CONSTRAINT ticket_keywords_kind_chk CHECK (kind IN ('open','close','ask'))
-    );
     CREATE TABLE IF NOT EXISTS ticket_categories (
       name  TEXT PRIMARY KEY
     );
-    CREATE TABLE IF NOT EXISTS ticket_engine_seen (
-      session_id  TEXT NOT NULL,
-      chat_id     TEXT NOT NULL,
-      message_id  TEXT NOT NULL,
-      seen_at     BIGINT NOT NULL,
-      PRIMARY KEY (session_id, chat_id, message_id)
-    );
-    CREATE INDEX IF NOT EXISTS ix_ticket_engine_seen_at ON ticket_engine_seen (seen_at);
     CREATE TABLE IF NOT EXISTS ticket_engine_state (
       session_id  TEXT PRIMARY KEY,
       enabled_at  BIGINT NOT NULL
@@ -300,14 +287,6 @@ async function migrate(db) {
     CREATE UNIQUE INDEX IF NOT EXISTS ux_ticket_events_sla ON ticket_events (ticket_id) WHERE kind = 'sla_breached';
   `);
 
-  if (seedKeywords) {
-    for (const kind of KEYWORD_KINDS) {
-      await db.query(
-        `INSERT INTO ticket_keywords (kind, phrase) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING`,
-        [kind, cleanPhrases(DEFAULT_KEYWORDS[kind])]
-      );
-    }
-  }
   if (seedCategories) {
     await db.query(`INSERT INTO ticket_categories (name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING`, [
       DEFAULT_CATEGORIES,

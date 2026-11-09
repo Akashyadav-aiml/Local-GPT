@@ -436,9 +436,9 @@ export function TicketDrawer({
                 <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
                   <Fact label="Opened by">{t.openedBy?.name ?? "—"}</Fact>
                   <Fact label="Opened at">{fullTime(t.openedAt)}</Fact>
-                  <Fact label={"Time to reply \u201cchecking\u201d"}>
-                    {t.source === "chat" && t.replyMs != null ? fmtDuration(t.replyMs) : "—"}
-                  </Fact>
+                  {t.source === "chat" && t.replyMs != null && (
+                    <Fact label={"Time to reply \u201cchecking\u201d"}>{fmtDuration(t.replyMs)}</Fact>
+                  )}
                   {isDone && (
                     <Fact label={t.closeReason === "not_a_ticket" ? "Marked not a ticket by" : "Closed by"}>
                       {t.closedBy?.name ?? "—"}

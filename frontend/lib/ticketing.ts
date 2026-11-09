@@ -1,6 +1,6 @@
-// Ticketing API client (backend/src/ticketing): support tickets (opened by a
-// "checking" reply in a tagged group or by hand), plus the admin Group tags
-// and Settings.
+// Ticketing API client (backend/src/ticketing): support tickets (opened only
+// by hand: Open ticket in the chat menu or New ticket), plus the admin Group
+// tags and Settings.
 import { deleteJSON, getJSON, patchJSON, postJSON, putJSON } from "./api";
 import type { EmployeeRoleColor } from "./types";
 
@@ -30,7 +30,7 @@ export type TicketStatus = "open" | "waiting_client" | "waiting_finance" | "done
 export type TicketPriority = "urgent" | "high" | "normal" | "low";
 /** How a manual ticket came in; null on chat tickets. */
 export type TicketChannel = "phone" | "email" | "tagged_group" | "internal";
-/** chat = opened by a "checking" reply in a tagged group; manual = New ticket form or the chat menu. */
+/** manual = Open ticket in the chat menu or the New ticket form; chat = opened by a "checking" reply (before 2026-11-09). */
 export type TicketSource = "chat" | "manual";
 export type TicketCloseReason = "done" | "not_a_ticket";
 export type TicketTab = "mine" | "open" | "waiting" | "overdue" | "done";
@@ -88,7 +88,7 @@ export type Ticket = {
   closedAt: number | null;
   slaDueAt: number;
   reopenCount: number;
-  /** Chat tickets: time to reply "checking" (openedAt - clientMessageAt); else null. */
+  /** Old chat tickets only: time to reply "checking" (openedAt - clientMessageAt); else null. */
   replyMs: number | null;
   createdAt: number;
   updatedAt: number;
@@ -167,8 +167,6 @@ export type TicketSummary = {
   pastSla: number;
   /** waiting_client + waiting_finance */
   waiting: number;
-  /** Since dayStart; null when there were none. */
-  avgReplyMs: number | null;
   closedToday: number;
   /** My not-done tickets (the sidebar badge). */
   mine: number;
@@ -228,7 +226,7 @@ export type AttachPicker = {
 };
 /** SLA per priority, in minutes (1..43200). */
 export type TicketSla = Record<TicketPriority, number>;
-export type TicketSettings = { open: string[]; close: string[]; ask: string[]; categories: string[]; sla: TicketSla };
+export type TicketSettings = { categories: string[]; sla: TicketSla };
 
 // Labels (plain data; components own the styling).
 export const STATUSES: TicketStatus[] = ["open", "waiting_client", "waiting_finance", "done"];
@@ -293,8 +291,8 @@ export function listTickets(tab: TicketTab, filters: TicketFilters = {}) {
 }
 
 /**
- * GET /tickets/summary. `dayStart` = the browser's local midnight (avgReplyMs,
- * closedToday); `from`/`to` only affect `tabs.done`. No args = the sidebar badge (`.mine`).
+ * GET /tickets/summary. `dayStart` = the browser's local midnight
+ * (closedToday); `from`/`to` only affect `tabs.done`. No args = the sidebar badge (`.mine`).
  */
 export function getTicketCounts(opts: { dayStart?: number } & Partial<TicketRange> = {}) {
   const path = `/api/ticketing/tickets/summary${query({ dayStart: opts.dayStart, from: opts.from, to: opts.to })}`;

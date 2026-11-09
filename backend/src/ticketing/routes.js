@@ -22,10 +22,10 @@
 //   GET    /picker/groups                tagged groups (New ticket)
 //   GET    /picker/messages?chatId=      latest client messages of one
 //   GET    /picker/tickets?chatId=&messageId=&q=   the group's client's tickets, for "Attach to ticket"
-//   GET    /settings                     { open, close, ask, categories, sla }
+//   GET    /settings                     { categories, sla }
 //
 // Admin only:
-//   PUT    /settings                     replace any of the lists / SLA minutes
+//   PUT    /settings                     replace the categories / SLA minutes
 //   GET    /tags, POST /tags, PATCH /tags/:id, DELETE /tags/:id
 //   GET    /groups/available
 //   POST   /tags/:id/groups              { chatIds[] }; 409 if one is in another tag

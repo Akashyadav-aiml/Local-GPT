@@ -1,11 +1,11 @@
-// Tickets from employees' portal replies (src/ticketing/engine.js), the SLA
-// job (src/ticketing/sla.js) and the ticket API, against a throwaway Postgres
-// database. Messages are inserted straight into `messages`, as the WhatsApp
-// pipeline would leave them, then one engine tick runs. Needs DATABASE_URL (or
-// TEST_DATABASE_URL) on a server where the user may CREATE DATABASE; the real
-// database is never touched.
+// Tickets opened by hand (the chat menu's Open ticket, New ticket), the
+// follow-up linker and SLA job (src/ticketing/engine.js, sla.js) and the ticket
+// API, against a throwaway Postgres database. Messages are inserted straight
+// into `messages`, as the WhatsApp pipeline would leave them. No chat reply
+// opens or closes a ticket. Needs DATABASE_URL (or TEST_DATABASE_URL) on a
+// server where the user may CREATE DATABASE; the real database is never touched.
 
-import { after, before, describe, test } from "node:test";
+import { after, before, describe, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -91,6 +91,15 @@ async function msg({ chat = TAGGED, client = "A", text, at, by, phone = false, q
 }
 
 const tick = (now) => runTicketTick({ io: fakeIo, now });
+/** The chat menu's Open ticket on a client message, clicked at test time `at`. */
+async function openFromChat(who, messageId, at) {
+  mock.timers.enable({ apis: ["Date"], now: at });
+  try {
+    return await call(who, "POST", "/tickets", { chatId: TAGGED, messageId });
+  } finally {
+    mock.timers.reset();
+  }
+}
 /** Closes a ticket by hand at a test time: the same closeTicket the Close ticket button's PATCH runs. */
 const closeByHand = (id, who, at) =>
   withTx(async (db) => {
@@ -219,25 +228,29 @@ after(async () => {
 
 const ids = {};
 
-describe("engine", () => {
-  test("replies from before the engine first ran never open tickets", async () => {
-    const old = await msg({ client: "Z", text: "I need an account", at: T0 - 30 * MIN });
-    await msg({ text: "checking", at: T0 - 29 * MIN, by: "ravi", quoted: old });
-    await tick(T0);
-    assert.deepEqual(await tickets(), []);
-  });
-
-  test("'checking' on a client message opens one chat ticket owned by the replier", async () => {
+describe("opening and linking", () => {
+  test("no chat reply opens a ticket: 'checking', 'on it' and the rest are plain chat", async () => {
     ids.a1 = await msg({ client: "A", text: "I want an account\nwith 20k deposit", at: T0 + 1 * MIN });
     ids.r1 = await msg({ text: "Checking 👍", at: T0 + 2 * MIN, by: "ravi", quoted: ids.a1 });
+    await msg({ text: "on it too", at: T0 + 2.5 * MIN, by: "priya", quoted: ids.a1 });
+    await msg({ text: "checking", at: T0 + 2.6 * MIN, phone: true, quoted: ids.a1 });
+    const u1 = await msg({ chat: UNTAGGED, client: "B", text: "hi", at: T0 + 2 * MIN });
+    await msg({ chat: UNTAGGED, text: "checking", at: T0 + 3 * MIN, by: "ravi", quoted: u1 });
+    await tick(T0 + 10 * MIN);
+    assert.deepEqual(await tickets(), []);
+    assert.equal(await eventCount(), 0);
+  });
+
+  test("Open ticket in the chat menu opens one ticket, owned by whoever clicked", async () => {
     emitted.length = 0;
-    const out = await tick(T0 + 10 * MIN);
+    const r = await openFromChat("ravi", ids.a1, T0 + 11 * MIN);
+    assert.equal(r.status, 201);
     const [t] = await tickets();
     assert.deepEqual(
       { source: t.source, src: t.src, status: t.status, by: t.by, priority: t.priority, subject: t.subject, client: t.clientName, due: t.due },
       {
         source: ids.a1,
-        src: "chat",
+        src: "manual",
         status: "open",
         by: users.ravi.userId,
         priority: "normal",
@@ -247,108 +260,68 @@ describe("engine", () => {
       }
     );
     assert.deepEqual(await eventKinds(t.id), ["opened"]);
-    assert.deepEqual(await links(t.id), [
-      [ids.a1, "client"],
-      [ids.r1, "reply"],
-    ]);
-    assert.deepEqual(out.changed, [t.id]);
+    assert.deepEqual(await links(t.id), [[ids.a1, "client"]]);
     assert.deepEqual(emitted, [{ room: `wa:${SID}`, event: "ticketing:changed", payload: { ids: [t.id] } }]);
     ids.tA = t.id;
 
-    // The same message is never handled twice.
-    await tick(T0 + 11 * MIN);
+    const again = await openFromChat("priya", ids.a1, T0 + 12 * MIN);
+    assert.deepEqual([again.status, again.json.code], [409, "already_open"]);
     assert.equal((await tickets()).length, 1);
   });
 
-  test("a duplicate 'checking' on the same client message adds nothing", async () => {
-    await msg({ text: "on it too", at: T0 + 12 * MIN, by: "priya", quoted: ids.a1 });
-    await tick(T0 + 13 * MIN);
-    assert.equal((await tickets()).length, 1);
-    assert.deepEqual(await eventKinds(ids.tA), ["opened"]);
-  });
-
-  test("several queries from one client at once: follow-ups link to the open ticket; only its owner can split one off", async () => {
-    // Follow-ups the client sends while TKT-A is open are linked to it on their own (by the system).
+  test("the client's later messages link to their open ticket on their own; only its owner can split one off", async () => {
     ids.a2 = await msg({ client: "A", text: "any update?", at: T0 + 14 * MIN });
     ids.a3 = await msg({ client: "A", text: "also change my leverage", at: T0 + 14.5 * MIN });
-    await tick(T0 + 15 * MIN);
+    emitted.length = 0;
+    const out = await tick(T0 + 15 * MIN);
+    assert.deepEqual(out.changed, [ids.tA]);
+    assert.deepEqual(emitted, [{ room: `wa:${SID}`, event: "ticketing:changed", payload: { ids: [ids.tA] } }]);
     assert.deepEqual(await eventKinds(ids.tA), ["opened", "message_linked", "message_linked"]);
     assert.deepEqual(await lastEvent(ids.tA), { kind: "message_linked", user_id: null, message_id: ids.a3 });
+    assert.deepEqual((await tick(T0 + 15.5 * MIN)).changed, [], "linked once");
 
-    // TKT-A is Ravi's: Priya's "checking" on its follow-up opens nothing (by reply or from the chat menu).
-    await msg({ text: "checking", at: T0 + 16 * MIN, by: "priya", quoted: ids.a3 });
-    await tick(T0 + 16.2 * MIN);
-    assert.equal(await ticketOf(ids.a3), undefined);
-    assert.equal((await tickets()).length, 1);
-    assert.deepEqual(await eventKinds(ids.tA), ["opened", "message_linked", "message_linked"]);
-    const menu = await call("priya", "POST", "/tickets", { chatId: TAGGED, messageId: ids.a3 });
+    // TKT-A is Ravi's: Priya can't open a ticket on its follow-up.
+    const menu = await openFromChat("priya", ids.a3, T0 + 16 * MIN);
     assert.deepEqual([menu.status, menu.json.code], [409, "taken_by_other"]);
     assert.match(menu.json.error, new RegExp(`TKT-${ids.tA}, which Ravi Kumar is working on`));
 
     // Ravi, its owner, can split the second query into its OWN ticket; the message moves off TKT-A.
-    await msg({ text: "checking", at: T0 + 16.5 * MIN, by: "ravi", quoted: ids.a3 });
-    await tick(T0 + 17 * MIN);
+    const split = await openFromChat("ravi", ids.a3, T0 + 16.5 * MIN);
+    assert.equal(split.status, 201);
     const tA3 = await ticketOf(ids.a3);
-    assert.deepEqual([tA3.status, tA3.by, tA3.src], ["open", users.ravi.userId, "chat"]);
-    assert.equal((await tickets()).length, 2);
+    assert.deepEqual([tA3.status, tA3.by, tA3.src], ["open", users.ravi.userId, "manual"]);
     const moved = await lastEvent(ids.tA);
     assert.deepEqual([moved.kind, moved.user_id, moved.message_id], ["message_moved", users.ravi.userId, ids.a3]);
     assert.ok(!(await links(ids.tA)).some(([id]) => id === ids.a3), "a3 left TKT-A");
     assert.ok((await links(ids.tA)).some(([id]) => id === ids.a2), "a2 stays on TKT-A");
-    assert.deepEqual((await links(tA3.id)).map(([, role]) => role), ["client", "reply"]);
-    assert.deepEqual(await eventKinds(tA3.id), ["opened"]);
-    ids.tA3 = tA3.id;
+    assert.deepEqual(await links(tA3.id), [[ids.a3, "client"]]);
   });
 
-  test("questions a client sent before anyone replied stay free: each can go to a different employee", async () => {
+  test("questions a client sent before a ticket opened stay free: each can go to a different employee", async () => {
     const q1 = await msg({ client: "P", text: "Deposit not credited", at: T0 + 18 * MIN });
     const q2 = await msg({ client: "P", text: "Also my withdrawal is pending", at: T0 + 18.1 * MIN });
-    await msg({ text: "checking", at: T0 + 18.5 * MIN, by: "ravi", quoted: q1 });
+    await openFromChat("ravi", q1, T0 + 18.5 * MIN);
     await tick(T0 + 19 * MIN);
     const t1 = await ticketOf(q1);
-    assert.ok(!(await links(t1.id)).some(([id]) => id === q2), "q2 was sent before TKT opened, so it is not linked");
-    await msg({ text: "checking", at: T0 + 19.5 * MIN, by: "priya", quoted: q2 });
-    await tick(T0 + 20.5 * MIN);
+    assert.ok(!(await links(t1.id)).some(([id]) => id === q2), "q2 was sent before the ticket opened, so it is not linked");
+    assert.equal((await openFromChat("priya", q2, T0 + 19.5 * MIN)).status, 201);
     assert.deepEqual([(await ticketOf(q2))?.by, t1.by], [users.priya.userId, users.ravi.userId]);
   });
 
-  test("asks, phone replies, failed sends, untagged groups and plain chat open nothing", async () => {
-    const b1 = await msg({ client: "B", text: "Withdrawal pending", at: T0 + 21 * MIN });
-    await msg({ text: "Checking, please share your MT5 ID", at: T0 + 22 * MIN, by: "ravi", quoted: b1 });
-    await msg({ text: "checking", at: T0 + 22 * MIN, phone: true, quoted: b1 });
-    await msg({ text: "checking", at: T0 + 22 * MIN, by: "ravi", quoted: b1, failed: true, status: 0 });
-    await msg({ text: "thanks", at: T0 + 22 * MIN, by: "ravi", quoted: b1 });
-    await msg({ text: "checking", at: T0 + 22 * MIN, by: "priya" }); // not a reply
-    const u1 = await msg({ chat: UNTAGGED, client: "B", text: "hi", at: T0 + 21 * MIN });
-    await msg({ chat: UNTAGGED, text: "checking", at: T0 + 22 * MIN, by: "ravi", quoted: u1 });
-    const before = (await tickets()).length;
-    await tick(T0 + 30 * MIN);
-    assert.equal((await tickets()).length, before);
-  });
-
-  test("an unacknowledged send waits, then counts", async () => {
+  test("a ticket closes only by hand; 'done' in the chat changes nothing", async () => {
     ids.c1 = await msg({ client: "C", text: "Bonus not credited", at: T0 + 31 * MIN });
-    await msg({ text: "checking", at: T0 + 32 * MIN, by: "priya", quoted: ids.c1, status: 0 });
-    await tick(T0 + 33 * MIN);
-    assert.equal(await ticketOf(ids.c1), undefined);
-    await tick(T0 + 35 * MIN);
-    const t = await ticketOf(ids.c1);
-    assert.equal(t.by, users.priya.userId);
-    ids.tC = t.id;
-  });
-
-  test("'done' and the other close phrases never close a ticket, whoever sends them; closing is by hand", async () => {
+    await openFromChat("priya", ids.c1, T0 + 32 * MIN);
+    ids.tC = (await ticketOf(ids.c1)).id;
     const before = await eventCount();
     const linksBefore = await links(ids.tA);
-    await msg({ text: "done", at: T0 + 39 * MIN, by: "ravi", quoted: ids.r1 }); // the owner, on his "checking"
-    await msg({ text: "Done ✅", at: T0 + 39.2 * MIN, by: "ravi", quoted: ids.a2 }); // the owner, on a follow-up
-    await msg({ text: "resolved", at: T0 + 39.4 * MIN, by: "ravi" }); // the owner, not a reply
-    await msg({ text: "done", at: T0 + 39.6 * MIN, by: "priya", quoted: ids.a1 }); // another employee
-    await msg({ text: "done", at: T0 + 39.8 * MIN, by: "boss", quoted: ids.a1 }); // an admin
+    await msg({ text: "done", at: T0 + 39 * MIN, by: "ravi", quoted: ids.a1 }); // the owner
+    await msg({ text: "Done ✅", at: T0 + 39.2 * MIN, by: "ravi", quoted: ids.a2 });
+    await msg({ text: "resolved", at: T0 + 39.4 * MIN, by: "ravi" });
+    await msg({ text: "done", at: T0 + 39.8 * MIN, by: "boss", quoted: ids.c1 }); // an admin
     await tick(T0 + 45 * MIN);
     assert.equal((await ticketOf(ids.a1)).status, "open");
     assert.equal((await ticketOf(ids.c1)).status, "open");
-    assert.equal(await eventCount(), before, "no closed or done_ignored events");
+    assert.equal(await eventCount(), before, "no events");
     assert.deepEqual(await links(ids.tA), linksBefore, "the replies are not linked either");
 
     // Closed by hand (the Close ticket button), here by its owner.
@@ -357,32 +330,14 @@ describe("engine", () => {
     assert.deepEqual([t.status, t.closedBy, t.reason], ["done", users.ravi.userId, "done"]);
   });
 
-  test("'checking' again on a message whose ticket is done opens no second ticket", async () => {
-    await msg({ text: "checking again", at: T0 + 61 * MIN, by: "ravi", quoted: ids.a1 });
-    await tick(T0 + 65 * MIN);
-    assert.equal((await tickets()).filter((t) => t.source === ids.a1).length, 1);
-    assert.equal((await ticketOf(ids.a1)).status, "done");
-  });
-
-  test("the engine never changes a chat message", async () => {
+  test("the linker never changes a chat message", async () => {
     const snapshot = async () =>
       (await pool.query(`SELECT md5(string_agg(m::text, '|' ORDER BY id)) AS h FROM messages m`)).rows[0].h;
-    const before = await snapshot();
-    ids.f1 = await msg({ client: "F", text: "KYC stuck", at: T0 + 70 * MIN });
-    await msg({ text: "checking", at: T0 + 71 * MIN, by: "priya", quoted: ids.f1 });
+    await msg({ client: "C", text: "any news on the bonus?", at: T0 + 50 * MIN });
     const withNew = await snapshot();
-    await tick(T0 + 75 * MIN);
+    await tick(T0 + 55 * MIN);
     assert.equal(await snapshot(), withNew);
-    assert.notEqual(before, withNew);
-  });
-
-  test("admin-edited phrases take effect on the next tick", async () => {
-    const r = await call("boss", "PUT", "/settings", { open: ["dekh raha", "checking"] });
-    assert.deepEqual(r.json.open, ["checking", "dekh raha"]);
-    const h1 = await msg({ client: "H", text: "Account blocked", at: T0 + 80 * MIN });
-    await msg({ text: "Dekh raha hu", at: T0 + 81 * MIN, by: "ravi", quoted: h1 });
-    await tick(T0 + 89 * MIN);
-    assert.equal((await ticketOf(h1)).status, "open");
+    assert.equal((await links(ids.tC)).length, 2, "the follow-up joined TKT-C");
   });
 });
 
@@ -420,8 +375,8 @@ describe("ticket API", () => {
     assert.equal(t.tag.name, "CentFX");
     assert.equal((await call("vik", "PATCH", `/tickets/${t.id}`, { status: "done" })).status, 403);
     assert.equal((await call("vik", "POST", "/tickets", { channel: "phone", subject: "x" })).status, 403);
-    assert.equal((await call("vik", "PUT", "/settings", { open: [] })).status, 403);
-    assert.equal((await call("ravi", "PUT", "/settings", { open: [] })).status, 403);
+    assert.equal((await call("vik", "PUT", "/settings", { sla: { urgent: 15 } })).status, 403);
+    assert.equal((await call("ravi", "PUT", "/settings", { sla: { urgent: 15 } })).status, 403);
     assert.equal((await call("ravi", "GET", "/tickets?tab=nope")).status, 400);
   });
 
@@ -432,14 +387,13 @@ describe("ticket API", () => {
     assert.equal(r.events[0].actorName, "Ravi Kumar");
     assert.deepEqual(r.events[0].toValue, "done");
     assert.deepEqual(
-      r.messages.slice(0, 3).map((m) => [m.id, m.role, m.fromMe, m.senderName]),
+      r.messages.map((m) => [m.id, m.role, m.fromMe, m.senderName]),
       [
         [ids.a1, "client", false, "Client A"],
-        [ids.r1, "reply", true, "Ravi Kumar"],
         [ids.a2, "client", false, "Client A"],
       ]
     );
-    assert.equal(r.ticket.replyMs, 1 * MIN);
+    assert.equal(r.ticket.replyMs, null, "only tickets from the retired 'checking' engine have one");
     assert.equal(r.ticket.clientMessageAt, T0 + 1 * MIN);
   });
 
@@ -643,7 +597,6 @@ describe("ticket API", () => {
     assert.equal(s.openNow, open.tickets.length);
     assert.equal(s.pastSla, overdue.tickets.length);
     assert.equal(s.waiting, 1);
-    assert.ok(s.avgReplyMs > 0);
     // The sidebar badge's call: no parameters at all.
     assert.equal((await call("ravi", "GET", "/tickets/summary")).json.mine, s.mine);
     assert.equal((await call("ravi", "GET", "/tickets/summary?dayStart=abc")).status, 400);
