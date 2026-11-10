@@ -16,6 +16,7 @@ import clsx from "clsx";
 import Avatar from "../Avatar";
 import { mediaUrl } from "../../lib/api";
 import type { MentionCandidate } from "../../lib/hooks/useMentionableUsers";
+import { MENTION_ALL_KEY } from "../../lib/hooks/useGroupParticipants";
 
 export function mentionOptionId(listboxId: string, key: string) {
   return `${listboxId}-opt-${key}`;
@@ -86,7 +87,7 @@ export default function MentionDropdown({
                     <Avatar
                       src={c.photoUrl ? mediaUrl(c.photoUrl) : null}
                       alt={c.displayName}
-                      initials={c.displayName}
+                      initials={c.key === MENTION_ALL_KEY ? "@" : c.displayName}
                       size={28}
                     />
                     {/* Presence dot only when known (portal users); WhatsApp

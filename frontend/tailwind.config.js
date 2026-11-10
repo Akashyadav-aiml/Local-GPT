@@ -95,7 +95,7 @@ module.exports = {
           divider:   "var(--wa-divider)",
           text:      "var(--wa-text)",
           "text-muted": "var(--wa-text-muted)",
-          link:      "var(--wa-tick-read)",
+          link:      "var(--wa-link)",
           hover:     "var(--wa-hover)",
           chat:      "var(--wa-wallpaper)",
           "emoji-panel": "var(--wa-emoji-panel)",
@@ -128,5 +128,11 @@ module.exports = {
       },
     },
   },
-  plugins: [],
+  plugins: [
+    // `light:` = only while <html data-theme="light">, for WhatsApp-light
+    // details that must leave the dark theme exactly as it is.
+    function ({ addVariant }) {
+      addVariant("light", 'html[data-theme="light"] &');
+    },
+  ],
 };

@@ -9,6 +9,7 @@ import {
   ArrowUpRight,
   Ban,
   CheckCircle2,
+  ChevronDown,
   CircleDot,
   Flag,
   FolderOpen,
@@ -27,10 +28,16 @@ import { prettifyMediaMarker, renderMentionedText } from "@/lib/sender";
 import { useSocketEvent } from "@/lib/realtime";
 import { useConfirm, type ConfirmOptions } from "@/components/ConfirmDialog";
 import { TagPill } from "@/components/ticketing/TagPill";
+import MentionRenderer from "@/components/mentions/MentionRenderer";
+import { TicketNoteForm } from "@/components/tickets/TicketNoteForm";
 import {
+  HOVER_WASH,
   PRIORITY_TONE,
+  Pill,
   PriorityPill,
+  STATUS_TONE,
   StatusPill,
+  SELECTED_WASH,
   TONE,
   fmtDuration,
   fullTime,
@@ -43,6 +50,7 @@ import {
   EVENT_LABEL,
   PRIORITIES,
   PRIORITY_LABEL,
+  RETIRED_STATUS_LABEL,
   STATUS_LABEL,
   addTicketNote,
   announceTicketsChanged,
@@ -61,18 +69,20 @@ import {
 
 const NOTE_MAX = 2000;
 const LABEL = "text-xs font-semibold uppercase tracking-wide text-text-tertiary";
-const SELECT =
-  "w-full text-sm rounded-md bg-bg-base border border-border-subtle text-text-primary px-2.5 py-2 outline-none focus:border-text-accent disabled:opacity-60";
 const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-accent/60";
 const BTN =
-  "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm border border-border-subtle text-text-secondary hover:bg-bg-elevated hover:text-text-primary disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-colors " +
+  "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm border border-border-subtle text-text-secondary hover:text-text-primary disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-colors " +
+  HOVER_WASH +
+  " " +
   FOCUS;
 const BTN_PRIMARY =
   "inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-opacity " +
   FOCUS;
 // Quiet de-escalation action ("Not a ticket") — present but not competing with the primary CTA.
 const BTN_SUBTLE =
-  "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm text-text-tertiary hover:bg-bg-elevated hover:text-text-secondary disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-colors " +
+  "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm text-text-tertiary hover:text-text-secondary disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-colors " +
+  HOVER_WASH +
+  " " +
   FOCUS;
 
 const EVENT_ICON: Record<TicketEventType, typeof CircleDot> = {
@@ -96,7 +106,7 @@ function valueLabel(type: TicketEventType, v: string | null): string {
   if (type === "category_changed") return v;
   // sla_breached stores the deadline (epoch ms) it passed.
   if (type === "sla_breached") return Number.isFinite(Number(v)) ? `Deadline ${fullTime(Number(v))}` : v;
-  return STATUS_LABEL[v as TicketStatus] ?? CLOSE_REASON_LABEL[v as TicketCloseReason] ?? v;
+  return STATUS_LABEL[v as TicketStatus] ?? RETIRED_STATUS_LABEL[v] ?? CLOSE_REASON_LABEL[v as TicketCloseReason] ?? v;
 }
 
 /** The event's `note` as words: the backend stores codes for system notes. */
@@ -106,6 +116,7 @@ function noteLabel(e: TicketEvent): string | null {
   if (e.type === "closed") return e.note === "done" ? null : CLOSE_REASON_LABEL[e.note as TicketCloseReason] ?? e.note;
   if (e.type === "done_ignored") return null; // the title already says why
   if (e.type === "message_linked") return null; // "internal" is in the title
+  if (e.type === "status_changed" && e.note === "status_retired") return "Waiting on finance was removed";
   return e.note;
 }
 
@@ -120,16 +131,22 @@ function eventTitle(e: TicketEvent): string {
   return EVENT_LABEL[e.type];
 }
 
-type Tab = "activity" | "chat" | "notes";
+// "message": the client's message(s), old tickets' team replies, team-chat
+// messages and details; the panel opens on it, so the tabs sit right under
+// the facts. The Chat tab was removed on 2026-11-10: it repeated these.
+type Tab = "message" | "notes" | "activity";
 
-/** One ticket in a right-side panel: details, edits, status buttons, activity, linked chat and notes. */
+/** One ticket in a right-side panel: details, edits, status buttons, its messages, notes and activity. */
 export function TicketDrawer({
   id,
+  initialTab = "message",
   canWrite,
   onClose,
   onChanged,
 }: {
   id: number;
+  /** The tab it opens on: "notes" when a tag alert brought you here. */
+  initialTab?: Tab;
   canWrite: boolean;
   onClose: () => void;
   onChanged: () => void;
@@ -137,8 +154,7 @@ export function TicketDrawer({
   const [data, setData] = useState<TicketDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [tab, setTab] = useState<Tab>("activity");
-  const [note, setNote] = useState("");
+  const [tab, setTab] = useState<Tab>(initialTab);
   const { user } = useAuth();
   // WhatsApp "@<digits>" tags read "@Name" (or "@You"), as in the chat.
   const selfDigits = useSelfDigits();
@@ -190,14 +206,17 @@ export function TicketDrawer({
 
   async function run(action: () => Promise<TicketDetail>, done: string, failed: string): Promise<boolean> {
     setBusy(true);
+    // One toast per ticket: each change replaces the last one in place
+    // instead of stacking ("Priority: High", "Priority: Normal", …).
+    const toastId = `ticket-${id}`;
     try {
       setData(await action());
-      toast.success(done);
+      toast.success(done, { id: toastId });
       announceTicketsChanged();
       onChanged();
       return true;
     } catch (e) {
-      toast.error(apiFailure(e, failed).message);
+      toast.error(apiFailure(e, failed).message, { id: toastId });
       await load();
       return false;
     } finally {
@@ -221,16 +240,12 @@ export function TicketDrawer({
     if (ok) await patch({ status: "done", closeReason: reason }, reason === "done" ? "Ticket closed" : "Marked not a ticket");
   }
 
-  async function addNote(e: React.FormEvent) {
-    e.preventDefault();
-    const body = note.trim();
-    if (!body) return;
-    if (await run(() => addTicketNote(id, body), "Note added", "Couldn't add the note.")) setNote("");
-  }
+  const addNote = (body: string, mentions: { userId: number }[]) =>
+    run(() => addTicketNote(id, body, mentions), "Note added", "Couldn't add the note.");
 
   const t = data?.ticket;
   const isDone = t?.status === "done";
-  const waiting = t?.status === "waiting_client" || t?.status === "waiting_finance";
+  const waiting = t?.status === "waiting_client";
   // Any writer may close a ticket when it's done; the opener, whoever closed it,
   // or an admin may reopen it (same rule as the backend's assertCanReopen).
   const mayReopen = Boolean(
@@ -239,12 +254,14 @@ export function TicketDrawer({
   const canClose = canWrite;
   const canReopen = canWrite && mayReopen;
 
-  // The Chat tab is the client's group; team-chat messages show in "From team chat".
-  const chatMessages = data?.messages.filter((m) => m.role !== "internal") ?? [];
+  const addedClient = data?.messages.filter((m) => m.role === "client" && m.id !== t?.sourceMessageId) ?? [];
+  // Staff replies in the client's group: only old tickets from the retired "checking" reply engine have them.
+  const replies = data?.messages.filter((m) => m.role === "reply") ?? [];
+  const teamMessages = data?.messages.filter((m) => m.role === "internal") ?? [];
   const tabs: { key: Tab; label: string; count?: number }[] = [
-    { key: "activity", label: "Activity" },
-    { key: "chat", label: "Chat", count: chatMessages.length },
+    { key: "message", label: "Message" },
     { key: "notes", label: "Notes", count: data?.notes.length },
+    { key: "activity", label: "Activity" },
   ];
 
   return (
@@ -268,7 +285,7 @@ export function TicketDrawer({
             <button
               type="button"
               onClick={onClose}
-              className="ml-auto p-1.5 rounded-md text-text-tertiary hover:text-text-primary hover:bg-bg-elevated transition-colors"
+              className={clsx("ml-auto p-1.5 rounded-md text-text-tertiary hover:text-text-primary transition-colors", HOVER_WASH)}
               aria-label="Close"
             >
               <X size={16} />
@@ -321,28 +338,16 @@ export function TicketDrawer({
           ) : (
             <>
               {/* Editable fields */}
-              <section className="px-4 sm:px-5 py-4 border-b border-border-subtle grid grid-cols-1 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-3">
+              <section className="px-4 sm:px-5 py-4 border-b border-border-subtle grid grid-cols-1 gap-3">
                 <div>
-                  <label htmlFor="ticket-status" className={clsx(LABEL, "block mb-1.5")}>
+                  <div id="ticket-status-label" className={clsx(LABEL, "mb-1.5")}>
                     Status
-                  </label>
-                  <select
-                    id="ticket-status"
+                  </div>
+                  <StatusPicker
                     value={t.status}
                     disabled={!canWrite || busy || isDone}
-                    onChange={(e) => {
-                      const s = e.target.value as TicketStatus;
-                      void patch({ status: s }, `Status: ${STATUS_LABEL[s]}`);
-                    }}
-                    className={SELECT}
-                  >
-                    {isDone && <option value="done">{STATUS_LABEL.done}</option>}
-                    {(["open", "waiting_client", "waiting_finance"] as const).map((s) => (
-                      <option key={s} value={s}>
-                        {STATUS_LABEL[s]}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(s) => void patch({ status: s }, `Status: ${STATUS_LABEL[s]}`)}
+                  />
                 </div>
                 <div>
                   <div id="ticket-priority-label" className={clsx(LABEL, "mb-1.5")}>
@@ -386,16 +391,6 @@ export function TicketDrawer({
                             className={BTN}
                           >
                             Waiting on client
-                          </button>
-                        )}
-                        {t.status !== "waiting_finance" && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void patch({ status: "waiting_finance" }, "Waiting on finance")}
-                            className={BTN}
-                          >
-                            Waiting on finance
                           </button>
                         )}
                         {waiting && (
@@ -451,108 +446,113 @@ export function TicketDrawer({
                     </Fact>
                   )}
                 </dl>
-
-                {(t.sourceText || t.sourceSenderName) && (
-                  <div className="mt-4">
-                    <div className={clsx(LABEL, "mb-1.5")}>
-                      {data.messages.some((m) => m.role === "client" && m.id !== t.sourceMessageId)
-                        ? "Client's first message"
-                        : "Client's message"}
-                    </div>
-                    <ChatMessageLink
-                      chatId={t.chatId}
-                      messageId={t.sourceMessageId}
-                      className="block rounded-lg bg-bg-base border border-border-subtle px-3 py-2.5"
-                    >
-                      <div className="flex items-center gap-2 text-xs text-text-tertiary mb-1">
-                        <span className="font-medium text-text-secondary">{t.sourceSenderName ?? "Client"}</span>
-                        <span>{fullTime(t.clientMessageAt)}</span>
-                      </div>
-                      <MessageBody
-                        chatId={t.chatId}
-                        message={data.messages.find((m) => m.id === t.sourceMessageId) ?? null}
-                        text={renderMentionedText(t.sourceText, t.mentions, selfDigits)}
-                      />
-                    </ChatMessageLink>
-                  </div>
-                )}
-                <AddedMessages
-                  messages={data.messages.filter((m) => m.role === "client" && m.id !== t.sourceMessageId)}
-                  events={data.events}
-                  render={(text, mentions) => renderMentionedText(text, mentions, selfDigits)}
-                  ticketChatId={t.chatId}
-                />
-                <AddedMessages
-                  team
-                  messages={data.messages.filter((m) => m.role === "internal")}
-                  events={data.events}
-                  ticketChatId={t.chatId}
-                  render={(text, mentions) => renderMentionedText(text, mentions, selfDigits)}
-                />
-                {t.description && (
-                  <div className="mt-4">
-                    <div className={clsx(LABEL, "mb-1.5")}>Details</div>
-                    <p className="text-sm text-text-primary whitespace-pre-wrap break-words">{t.description}</p>
-                  </div>
-                )}
               </section>
 
               {/* Tabs */}
-              <div role="tablist" aria-label="Ticket history" className="flex gap-1 px-4 sm:px-5 pt-3 border-b border-border-subtle">
-                {tabs.map((x) => (
-                  <button
-                    key={x.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === x.key}
-                    onClick={() => setTab(x.key)}
-                    className={clsx(
-                      "px-3 py-2 -mb-px text-sm font-medium border-b-2 transition-colors inline-flex items-center gap-1.5",
-                      tab === x.key
-                        ? "border-text-accent text-text-primary"
-                        : "border-transparent text-text-tertiary hover:text-text-primary"
-                    )}
-                  >
-                    {x.label}
-                    {x.count != null && x.count > 0 && <span className="text-xs tabular-nums text-text-tertiary">{x.count}</span>}
-                  </button>
-                ))}
+              <div className="px-4 sm:px-5 pt-4">
+                <div
+                  role="tablist"
+                  aria-label="Ticket history"
+                  className="flex w-full max-w-full overflow-x-auto p-1 rounded-lg bg-bg-base border border-border-subtle"
+                >
+                  {tabs.map((x) => (
+                    <button
+                      key={x.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={tab === x.key}
+                      onClick={() => setTab(x.key)}
+                      className={clsx(
+                        "flex-1 min-w-0 px-3 py-1.5 rounded-md text-sm font-medium transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap",
+                        FOCUS,
+                        tab === x.key
+                          ? clsx(SELECTED_WASH, "text-text-primary")
+                          : clsx("text-text-tertiary hover:text-text-primary", HOVER_WASH)
+                      )}
+                    >
+                      {x.label}
+                      {x.count != null && x.count > 0 && (
+                        <span className="text-xs tabular-nums text-text-tertiary">{x.count}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <section className="px-4 sm:px-5 py-4" role="tabpanel">
+                {tab === "message" && (
+                  <div className="space-y-4">
+                    {(t.sourceText || t.sourceSenderName) && (
+                      <div>
+                        <div className={clsx(LABEL, "mb-1.5")}>
+                          {addedClient.length > 0 ? "Client's first message" : "Client's message"}
+                        </div>
+                        <ChatMessageLink
+                          chatId={t.chatId}
+                          messageId={t.sourceMessageId}
+                          className="block rounded-lg bg-bg-base border border-border-subtle px-3 py-2.5"
+                        >
+                          <div className="flex items-center gap-2 text-xs text-text-tertiary mb-1">
+                            <span className="font-medium text-text-secondary">{t.sourceSenderName ?? "Client"}</span>
+                            <span>{fullTime(t.clientMessageAt)}</span>
+                          </div>
+                          <MessageBody
+                            chatId={t.chatId}
+                            message={data.messages.find((m) => m.id === t.sourceMessageId) ?? null}
+                            text={renderMentionedText(t.sourceText, t.mentions, selfDigits)}
+                          />
+                        </ChatMessageLink>
+                      </div>
+                    )}
+                    <AddedMessages
+                      messages={addedClient}
+                      events={data.events}
+                      render={(text, mentions) => renderMentionedText(text, mentions, selfDigits)}
+                      ticketChatId={t.chatId}
+                    />
+                    {replies.length > 0 && (
+                      <div>
+                        <div className={clsx(LABEL, "mb-1.5")}>
+                          Team replies <span className="normal-case font-normal">({replies.length})</span>
+                        </div>
+                        <ol className="space-y-2">
+                          {replies.map((m) => (
+                            <li key={m.id}>
+                              <ChatMessageLink
+                                chatId={m.chatId}
+                                messageId={m.id}
+                                className="block rounded-lg px-3 py-2 border bg-[color-mix(in_srgb,var(--text-accent)_10%,var(--bg-surface))] border-[color-mix(in_srgb,var(--text-accent)_30%,transparent)]"
+                              >
+                                <div className="flex items-center gap-2 text-xs text-text-tertiary mb-0.5">
+                                  <span className="font-medium text-text-secondary truncate">{m.senderName ?? "Team"}</span>
+                                  <span className="shrink-0">{fullTime(m.ts)}</span>
+                                </div>
+                                <MessageBody chatId={m.chatId} message={m} text={renderMentionedText(m.text, m.mentions, selfDigits)} />
+                              </ChatMessageLink>
+                            </li>
+                          ))}
+                        </ol>
+                      </div>
+                    )}
+                    <AddedMessages
+                      team
+                      messages={teamMessages}
+                      events={data.events}
+                      ticketChatId={t.chatId}
+                      render={(text, mentions) => renderMentionedText(text, mentions, selfDigits)}
+                    />
+                    {t.description && (
+                      <div>
+                        <div className={clsx(LABEL, "mb-1.5")}>Details</div>
+                        <p className="text-sm text-text-primary whitespace-pre-wrap break-words">{t.description}</p>
+                      </div>
+                    )}
+                    {!t.sourceText && !t.sourceSenderName && addedClient.length === 0 && replies.length === 0 && teamMessages.length === 0 && !t.description && (
+                      <p className="text-sm text-text-tertiary">No client message on this ticket.</p>
+                    )}
+                  </div>
+                )}
                 {tab === "activity" && <Activity events={data.events} />}
-                {tab === "chat" &&
-                  (chatMessages.length === 0 ? (
-                    <p className="text-sm text-text-tertiary">No chat messages are linked to this ticket.</p>
-                  ) : (
-                    <ol className="space-y-2.5">
-                      {chatMessages.map((m) => {
-                        const reply = m.role === "reply";
-                        return (
-                          <li key={m.id} className={clsx("flex", reply ? "justify-end" : "justify-start")}>
-                            <ChatMessageLink
-                              chatId={m.chatId}
-                              messageId={m.id}
-                              className={clsx(
-                                "block max-w-[85%] rounded-lg px-3 py-2 border",
-                                reply
-                                  ? "bg-[color-mix(in_srgb,var(--text-accent)_10%,var(--bg-surface))] border-[color-mix(in_srgb,var(--text-accent)_30%,transparent)]"
-                                  : "bg-bg-base border-border-subtle"
-                              )}
-                            >
-                              <div className="flex items-center gap-2 text-xs text-text-tertiary mb-0.5">
-                                <span className="font-medium text-text-secondary truncate">
-                                  {m.senderName ?? (reply ? "Team" : "Client")}
-                                </span>
-                                <span className="shrink-0">{fullTime(m.ts)}</span>
-                              </div>
-                              <MessageBody chatId={m.chatId} message={m} text={renderMentionedText(m.text, m.mentions, selfDigits)} />
-                            </ChatMessageLink>
-                          </li>
-                        );
-                      })}
-                    </ol>
-                  ))}
                 {tab === "notes" && (
                   <>
                     <p className="text-xs text-text-tertiary mb-3">Only the team sees these.</p>
@@ -565,32 +565,14 @@ export function TicketDrawer({
                             <div className="text-xs text-text-tertiary mb-0.5">
                               <span className="font-medium text-text-secondary">{n.authorName ?? "—"}</span> · {fullTime(n.at)}
                             </div>
-                            <p className="text-sm text-text-primary whitespace-pre-wrap break-words">{n.body}</p>
+                            <p className="text-sm text-text-primary whitespace-pre-wrap break-words">
+                              <MentionRenderer body={n.body} mentions={n.mentions} />
+                            </p>
                           </li>
                         ))}
                       </ul>
                     )}
-                    {canWrite && (
-                      <form onSubmit={addNote} className="mt-3">
-                        <textarea
-                          value={note}
-                          onChange={(e) => setNote(e.target.value.slice(0, NOTE_MAX))}
-                          rows={3}
-                          maxLength={NOTE_MAX}
-                          placeholder="Add an internal note"
-                          aria-label="Internal note"
-                          className="w-full resize-y text-sm rounded-md bg-bg-base border border-border-subtle text-text-primary px-3 py-2 outline-none focus:border-text-accent placeholder:text-text-disabled"
-                        />
-                        <div className="mt-2 flex items-center justify-between gap-2">
-                          <span className="text-xs tabular-nums text-text-tertiary">
-                            {note.length}/{NOTE_MAX}
-                          </span>
-                          <button type="submit" disabled={busy || !note.trim()} className={BTN_PRIMARY}>
-                            Add note
-                          </button>
-                        </div>
-                      </form>
-                    )}
+                    {canWrite && <TicketNoteForm max={NOTE_MAX} busy={busy} buttonClassName={BTN_PRIMARY} onSubmit={addNote} />}
                   </>
                 )}
               </section>
@@ -612,52 +594,251 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
   );
 }
 
-function Activity({ events }: { events: TicketEvent[] }) {
-  if (events.length === 0) return <p className="text-sm text-text-tertiary">No activity yet.</p>;
+// How each event reads on the timeline: who did it (bold) and what, in plain
+// words. `who: null` = a sentence with no actor (the SLA, legacy entries).
+function eventSentence(e: TicketEvent): { who: string | null; text: string } {
+  const who = e.actorName ?? (e.actorId == null ? "System" : "Someone");
+  switch (e.type) {
+    case "opened":
+      return { who, text: "opened the ticket" };
+    case "status_changed":
+      return { who, text: "changed the status" };
+    case "priority_changed":
+      return { who, text: "changed the priority" };
+    case "category_changed":
+      return { who, text: "changed the category" };
+    case "note_added":
+      return { who, text: "added a note" };
+    case "closed":
+      return { who, text: e.note === "not_a_ticket" ? "marked it Not a ticket" : "closed the ticket" };
+    case "reopened":
+      return { who, text: "reopened the ticket" };
+    case "sla_breached":
+      return { who: null, text: "The SLA deadline passed" };
+    default:
+      return { who: null, text: eventTitle(e) };
+  }
+}
+
+// Icon chip colour per kind of event, from the shared tones.
+const EVENT_TONE: Record<TicketEventType, keyof typeof TONE> = {
+  opened: "success",
+  status_changed: "accent",
+  priority_changed: "secondary",
+  category_changed: "secondary",
+  note_added: "secondary",
+  closed: "success",
+  reopened: "accent",
+  sla_breached: "danger",
+  done_ignored: "danger",
+  message_linked: "tertiary",
+  message_moved: "tertiary",
+};
+
+// Kinds whose rapid repeats fold into one row ("changed the priority 8 times").
+const FOLDABLE: Partial<Record<TicketEventType, true>> = {
+  status_changed: true,
+  priority_changed: true,
+  category_changed: true,
+};
+const FOLD_WINDOW_MS = 10 * 60_000;
+
+/** A value as a coloured pill: priority / status in their own tones, anything else neutral. */
+function ValueChip({ type, value }: { type: TicketEventType; value: string | null }) {
+  const tone: keyof typeof TONE =
+    type === "priority_changed" && value && value in PRIORITY_TONE
+      ? PRIORITY_TONE[value as TicketPriority]
+      : type === "status_changed" && value && value in STATUS_TONE
+        ? STATUS_TONE[value as TicketStatus]
+        : "tertiary";
+  return <Pill tone={tone}>{valueLabel(type, value)}</Pill>;
+}
+
+function FromTo({ type, from, to }: { type: TicketEventType; from: string | null; to: string | null }) {
   return (
-    <ol className="space-y-3">
-      {events.map((e) => {
-        const Icon = EVENT_ICON[e.type] ?? CircleDot;
-        const showValues = e.fromValue != null || e.toValue != null;
-        const alert = e.type === "sla_breached" || e.type === "done_ignored";
-        return (
-          <li key={e.id} className="flex gap-3 text-sm">
-            <span
-              className={clsx(
-                "mt-0.5 w-7 h-7 shrink-0 rounded-full border flex items-center justify-center",
-                alert
-                  ? "text-[color-mix(in_srgb,var(--status-offline)_80%,var(--text-primary))] border-[color-mix(in_srgb,var(--status-offline)_35%,transparent)] bg-[color-mix(in_srgb,var(--status-offline)_10%,transparent)]"
-                  : "text-text-tertiary border-border-subtle bg-bg-base"
-              )}
-              aria-hidden
-            >
-              <Icon size={14} />
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="text-text-primary font-medium">{eventTitle(e)}</div>
-              {showValues && (
-                <div className="mt-0.5 flex items-center gap-1.5 flex-wrap text-text-secondary">
-                  {e.fromValue != null && <span>{valueLabel(e.type, e.fromValue)}</span>}
-                  {e.fromValue != null && <ArrowRight size={12} className="text-text-tertiary" aria-hidden />}
-                  <span>{valueLabel(e.type, e.toValue)}</span>
-                </div>
-              )}
-              {noteLabel(e) && <p className="mt-0.5 text-text-secondary whitespace-pre-wrap break-words">{noteLabel(e)}</p>}
-              <div className="mt-0.5 text-xs text-text-tertiary flex items-center gap-1.5 flex-wrap">
-                {e.type !== "done_ignored" && <span>{e.actorName ?? (e.actorId == null ? "System" : "Someone")}</span>}
-                {e.type !== "done_ignored" && <span aria-hidden>·</span>}
-                <span>{fullTime(e.at)}</span>
-                {e.messageId && e.type !== "message_linked" && e.type !== "message_moved" && (
-                  <span className="inline-flex items-center gap-1">
-                    · <MessageSquareReply size={11} aria-hidden /> from a chat reply
+    <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+      {from != null && <ValueChip type={type} value={from} />}
+      {from != null && <ArrowRight size={13} className="text-text-tertiary shrink-0" aria-hidden />}
+      <ValueChip type={type} value={to} />
+    </div>
+  );
+}
+
+function dayLabel(at: number, now: number): string {
+  const d = new Date(at);
+  const today = new Date(now);
+  const key = (x: Date) => `${x.getFullYear()}-${x.getMonth()}-${x.getDate()}`;
+  if (key(d) === key(today)) return "Today";
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  if (key(d) === key(yesterday)) return "Yesterday";
+  return d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+}
+
+function clockTime(at: number): string {
+  return new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+
+/**
+ * The ticket's history as a timeline: grouped by day (newest first), one
+ * plain-English line per change ("admin changed the priority"), values as
+ * coloured pills, and a burst of the same change by the same person within
+ * 10 minutes folded into one row showing where it started and ended, with
+ * the steps one click away.
+ */
+function Activity({ events }: { events: TicketEvent[] }) {
+  const [openGroups, setOpenGroups] = useState<Set<number>>(new Set());
+  if (events.length === 0) return <p className="text-sm text-text-tertiary">No activity yet.</p>;
+
+  // Events arrive newest first. Fold consecutive same-kind changes by one
+  // person; a group is [newest … oldest].
+  const groups: TicketEvent[][] = [];
+  for (const e of events) {
+    const last = groups[groups.length - 1];
+    const head = last?.[last.length - 1];
+    if (
+      head &&
+      FOLDABLE[e.type] &&
+      e.type === head.type &&
+      e.actorId === head.actorId &&
+      Math.abs(head.at - e.at) <= FOLD_WINDOW_MS
+    ) {
+      last.push(e);
+    } else {
+      groups.push([e]);
+    }
+  }
+  const now = Date.now();
+  const days: { label: string; groups: TicketEvent[][] }[] = [];
+  for (const g of groups) {
+    const label = dayLabel(g[0].at, now);
+    const day = days[days.length - 1];
+    if (day?.label === label) day.groups.push(g);
+    else days.push({ label, groups: [g] });
+  }
+
+  return (
+    <div className="space-y-5">
+      {days.map((day) => (
+        <section key={day.label}>
+          <h4 className={clsx(LABEL, "mb-2.5")}>{day.label}</h4>
+          <ol>
+            {day.groups.map((g, idx) => {
+              const e = g[0];
+              const oldest = g[g.length - 1];
+              const folded = g.length > 1;
+              const open = openGroups.has(e.id);
+              const Icon = EVENT_ICON[e.type] ?? CircleDot;
+              const { who, text } = eventSentence(e);
+              const changesValue = !!FOLDABLE[e.type];
+              const note = e.type === "status_changed" || e.type === "note_added" ? null : noteLabel(e);
+              return (
+                <li key={e.id} className="relative flex gap-3 pb-4 last:pb-0">
+                  {idx < day.groups.length - 1 && (
+                    <span className="absolute left-[13px] top-8 bottom-0 w-px bg-border-subtle" aria-hidden />
+                  )}
+                  <span
+                    className={clsx(
+                      "relative w-7 h-7 shrink-0 rounded-full border flex items-center justify-center",
+                      TONE[EVENT_TONE[e.type] ?? "tertiary"]
+                    )}
+                    aria-hidden
+                  >
+                    <Icon size={14} />
                   </span>
-                )}
-              </div>
-            </div>
-          </li>
-        );
-      })}
-    </ol>
+                  <div className="min-w-0 flex-1 pt-0.5">
+                    <div className="flex items-baseline justify-between gap-3">
+                      <p className="text-sm text-text-secondary leading-snug">
+                        {who && <span className="font-semibold text-text-primary">{who} </span>}
+                        {text}
+                        {folded && <span className="text-text-tertiary"> · {g.length} times</span>}
+                      </p>
+                      <time
+                        className="shrink-0 text-xs text-text-tertiary tabular-nums"
+                        dateTime={new Date(e.at).toISOString()}
+                        title={fullTime(e.at)}
+                      >
+                        {clockTime(e.at)}
+                      </time>
+                    </div>
+
+                    {changesValue &&
+                      (folded && oldest.fromValue === e.toValue ? (
+                        // Several changes that came back to the start: "Low → Low" reads as a
+                        // mistake, so say it plainly.
+                        <div className="mt-1.5 flex items-center gap-1.5 flex-wrap text-xs text-text-tertiary">
+                          <ValueChip type={e.type} value={e.toValue} />
+                          <span>ended where it started</span>
+                        </div>
+                      ) : (
+                        <FromTo type={e.type} from={oldest.fromValue} to={e.toValue} />
+                      ))}
+                    {e.type === "status_changed" && e.note === "status_retired" && (
+                      <p className="mt-1 text-xs text-text-tertiary">Waiting on finance was removed</p>
+                    )}
+                    {e.type === "sla_breached" && (
+                      <p className="mt-1 text-xs text-text-tertiary">{valueLabel(e.type, e.toValue).replace("Deadline", "Deadline was")}</p>
+                    )}
+                    {e.type === "note_added" && e.note && (
+                      <p className="mt-1.5 rounded-lg bg-bg-base border border-border-subtle px-3 py-2 text-sm text-text-primary whitespace-pre-wrap break-words">
+                        {e.note}
+                      </p>
+                    )}
+                    {note && <p className="mt-1 text-xs text-text-tertiary whitespace-pre-wrap break-words">{note}</p>}
+                    {e.messageId && e.type !== "message_linked" && e.type !== "message_moved" && (
+                      <p className="mt-1 text-xs text-text-tertiary inline-flex items-center gap-1">
+                        <MessageSquareReply size={11} aria-hidden /> From a chat reply
+                      </p>
+                    )}
+
+                    {folded && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOpenGroups((cur) => {
+                              const next = new Set(cur);
+                              if (next.has(e.id)) next.delete(e.id);
+                              else next.add(e.id);
+                              return next;
+                            })
+                          }
+                          aria-expanded={open}
+                          className={clsx(
+                            "mt-1.5 -ml-1.5 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-text-tertiary hover:text-text-primary transition-colors",
+                            HOVER_WASH,
+                            FOCUS
+                          )}
+                        >
+                          <ChevronDown size={13} className={clsx("transition-transform", open && "rotate-180")} aria-hidden />
+                          {open ? "Hide steps" : `Show all ${g.length} steps`}
+                        </button>
+                        {open && (
+                          <ol className="mt-1.5 space-y-1 border-l border-border-subtle pl-3">
+                            {g.map((s) => (
+                              <li key={s.id} className="flex items-center justify-between gap-3 text-xs">
+                                <span className="inline-flex items-center gap-1.5 flex-wrap">
+                                  <ValueChip type={s.type} value={s.fromValue} />
+                                  <ArrowRight size={11} className="text-text-tertiary" aria-hidden />
+                                  <ValueChip type={s.type} value={s.toValue} />
+                                </span>
+                                <span className="shrink-0 tabular-nums text-text-tertiary" title={fullTime(s.at)}>
+                                  {new Date(s.at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" })}
+                                </span>
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        </section>
+      ))}
+    </div>
   );
 }
 
@@ -685,7 +866,7 @@ function AddedMessages({
 }) {
   if (messages.length === 0) return null;
   return (
-    <div className="mt-4">
+    <div>
       <div className={clsx(LABEL, "mb-1.5")}>
         {team ? "From team chat" : "Added later"} <span className="normal-case font-normal">({messages.length})</span>
       </div>
@@ -797,6 +978,61 @@ function MessageBody({ chatId, message, text }: { chatId: string | null; message
 }
 
 /**
+ * Status as toggle buttons, like the priority row: Open · Waiting on client.
+ * Done is set only by Close ticket / Not a ticket, so it appears (pressed and
+ * locked) only on a closed ticket. Clicking the current one does nothing.
+ */
+function StatusPicker({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: TicketStatus;
+  disabled: boolean;
+  onChange: (s: TicketStatus) => void;
+}) {
+  const options: TicketStatus[] = value === "done" ? ["open", "waiting_client", "done"] : ["open", "waiting_client"];
+  return (
+    <div
+      role="group"
+      aria-labelledby="ticket-status-label"
+      className={clsx(
+        "grid gap-1 p-1 rounded-lg bg-bg-base border border-border-subtle",
+        options.length === 3 ? "grid-cols-3" : "grid-cols-2"
+      )}
+    >
+      {options.map((s) => {
+        const active = s === value;
+        return (
+          <button
+            key={s}
+            type="button"
+            aria-pressed={active}
+            disabled={disabled}
+            onClick={() => {
+              if (!active) onChange(s);
+            }}
+            className={clsx(
+              "min-w-0 inline-flex items-center justify-center gap-1.5 rounded-md border px-1.5 py-1 text-[13px] font-semibold transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--text-accent)] disabled:cursor-not-allowed",
+              active
+                ? TONE[STATUS_TONE[s]]
+                : clsx(
+                    "border-transparent text-text-tertiary hover:text-text-primary disabled:hover:bg-transparent disabled:hover:text-text-tertiary",
+                    HOVER_WASH
+                  ),
+              disabled && !active && "opacity-60"
+            )}
+          >
+            <span className="w-1.5 h-1.5 shrink-0 rounded-full bg-current" aria-hidden />
+            <span className="truncate">{STATUS_LABEL[s]}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
  * Priority as one row of toggle buttons (Urgent · High · Normal · Low): every
  * choice is visible and one click away. The pressed one wears its priority
  * colour, the same tones as PriorityPill. Clicking the current one does nothing.
@@ -831,7 +1067,10 @@ function PriorityPicker({
               "min-w-0 inline-flex items-center justify-center gap-1.5 rounded-md border px-1.5 py-1 text-[13px] font-semibold transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--text-accent)] disabled:cursor-not-allowed",
               active
                 ? TONE[PRIORITY_TONE[p]]
-                : "border-transparent text-text-tertiary hover:text-text-primary hover:bg-bg-elevated disabled:hover:bg-transparent disabled:hover:text-text-tertiary",
+                : clsx(
+                    "border-transparent text-text-tertiary hover:text-text-primary disabled:hover:bg-transparent disabled:hover:text-text-tertiary",
+                    HOVER_WASH
+                  ),
               disabled && !active && "opacity-60"
             )}
           >

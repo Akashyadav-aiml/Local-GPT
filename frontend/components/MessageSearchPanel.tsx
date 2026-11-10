@@ -65,7 +65,7 @@ function formatWhen(ts: number): string {
 /** Delivery ticks for outgoing rows. Mirrors the thread's StatusTick states. */
 function ResultTick({ status }: { status: number | null }) {
   if (status === null || status === undefined) return null;
-  if (status >= 4) return <CheckCheck size={13} className="text-wa-link shrink-0" />;
+  if (status >= 4) return <CheckCheck size={13} className="text-wa-out-tick shrink-0" />;
   if (status >= 3) return <CheckCheck size={13} className="text-wa-text-muted shrink-0" />;
   return <Check size={13} className="text-wa-text-muted shrink-0" />;
 }

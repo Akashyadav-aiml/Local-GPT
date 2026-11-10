@@ -59,15 +59,21 @@ export const TONE = {
   danger:
     "text-[color-mix(in_srgb,var(--status-offline)_80%,var(--text-primary))] bg-[color-mix(in_srgb,var(--status-offline)_12%,transparent)] border-[color-mix(in_srgb,var(--status-offline)_35%,transparent)]",
   away: "text-text-tertiary bg-[color-mix(in_srgb,var(--status-away)_14%,transparent)] border-[color-mix(in_srgb,var(--status-away)_40%,transparent)]",
-  secondary: "text-text-secondary bg-bg-elevated border-border-subtle",
-  tertiary: "text-text-tertiary bg-bg-elevated border-border-subtle",
+  secondary: "text-text-secondary bg-[color-mix(in_srgb,var(--text-primary)_8%,transparent)] border-border-subtle",
+  tertiary: "text-text-tertiary bg-[color-mix(in_srgb,var(--text-primary)_6%,transparent)] border-border-subtle",
 } as const;
 export type Tone = keyof typeof TONE;
+
+// Hover and selected fills for buttons, tabs and rows. A wash of the text
+// colour over whatever is underneath, so it shows on both themes: the light
+// theme's bg-elevated (#F0F0EE) is almost the same as its surfaces, which made
+// hover and the selected tab invisible there.
+export const HOVER_WASH = "hover:bg-[color-mix(in_srgb,var(--text-primary)_7%,transparent)]";
+export const SELECTED_WASH = "bg-[color-mix(in_srgb,var(--text-primary)_10%,transparent)]";
 
 export const STATUS_TONE: Record<TicketStatus, Tone> = {
   open: "accent",
   waiting_client: "away",
-  waiting_finance: "away",
   done: "success",
 };
 export const PRIORITY_TONE: Record<TicketPriority, Tone> = {
@@ -88,7 +94,7 @@ export function Pill({ tone, children, className }: { tone: Tone; children: Reac
   );
 }
 
-/** Open · Waiting on client · Waiting on finance · Done (or "Not a ticket"). */
+/** Open · Waiting on client · Done (or "Not a ticket"). */
 export function StatusPill({ ticket }: { ticket: Pick<Ticket, "status" | "closeReason"> }) {
   const notTicket = ticket.status === "done" && ticket.closeReason === "not_a_ticket";
   return (

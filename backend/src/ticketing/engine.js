@@ -4,7 +4,7 @@
 //
 //   every TICKET_ENGINE_TICK_MS (10 s)  a client's messages sent AFTER they got
 //       a not-done ticket in that group are linked to it (the newest one), so
-//       its Chat tab shows them. Questions sent before the ticket opened stay
+//       its Message tab lists them. Questions sent before the ticket opened stay
 //       free, so another employee can open their own ticket on each.
 //   every minute (./sla.js)             tickets past their deadline get one
 //       sla_breached event.

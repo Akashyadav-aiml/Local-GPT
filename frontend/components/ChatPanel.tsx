@@ -79,6 +79,7 @@ import {
   escapeRegExp,
   type MentionUser,
 } from "@/lib/mentions";
+import { getDraft, saveDraft } from "@/lib/drafts";
 import { useGroupParticipants } from "@/lib/hooks/useGroupParticipants";
 import type { MentionCandidate } from "@/lib/hooks/useMentionableUsers";
 import Avatar from "./Avatar";
@@ -162,12 +163,22 @@ function isAllowedFile(f: File) {
 }
 
 
+/** A WhatsApp participant @-picked in the composer, as /send/* expects it. */
+type CaptionMention = { jid: string; name: string };
+
 function prettyName(name: string) {
   if (!name) return "";
   if (!name.includes("@")) return name;
   const local = name.split("@")[0];
   if (/^\d+$/.test(local)) return "+" + local;
   return local;
+}
+
+// The text a reply shows for the message it quotes: its text or caption, a
+// document's file name (WhatsApp shows the name, not "Document"), or the
+// media marker.
+function replyPreview(m: Message): string {
+  return m.text || (m.type === "document" && m.filename) || m.preview || `[${m.type}]`;
 }
 
 // Renders the portal-side label on outgoing bubbles:
@@ -184,6 +195,17 @@ function portalSenderLabel(m: Message): string | null {
   return m.senderName || "Employee";
 }
 
+// WhatsApp colours each group participant's name by person. Hash the sender's
+// number (device suffix dropped) onto the 8 `--wa-sender-*` light-theme
+// colours; applied via `light:` classes, so the dark theme keeps its single
+// name colour.
+function senderColorVar(jid: string | null | undefined): string {
+  const key = String(jid || "").split("@")[0].split(":")[0];
+  let h = 0;
+  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+  return `var(--wa-sender-${h % 8})`;
+}
+
 function initials(name: string) {
   // Shared rule lives in @/lib/sender — names → first letters, phone-only
   // labels → last two digits, raw JIDs sanitized via prettyName first.
@@ -198,6 +220,7 @@ export default function ChatPanel({
   focusMessageId = null,
   onFocusHandled,
   onOpenChatAt,
+  onOpenContact,
 }: {
   sessionId: string;
   chat: Chat;
@@ -223,9 +246,16 @@ export default function ChatPanel({
    * like WhatsApp. Without it, quote taps stay inside this thread.
    */
   onOpenChatAt?: (chatId: string, messageId: string) => void;
+  /**
+   * Open a person's 1:1 chat with their Contact info showing (WhatsApp's
+   * "View"), by phone JID. Tapping someone in a reaction's "who reacted"
+   * sheet uses it; without it those rows aren't tappable.
+   */
+  onOpenContact?: (jid: string) => void;
 }) {
   const {
     messages,
+    ready: messagesReady,
     refetch,
     loadOlder,
     optimisticAdd,
@@ -246,7 +276,12 @@ export default function ChatPanel({
   const authorNameById = useMemo(() => {
     const byId = new Map<string, string>();
     for (const msg of messages) {
-      if (!msg.id || msg.fromMe) continue;
+      if (!msg.id) continue;
+      // WhatsApp names a quote of your own message "You".
+      if (msg.fromMe) {
+        byId.set(msg.id, "You");
+        continue;
+      }
       const n = (msg.senderName || msg.pushName || "").trim();
       if (n && !String(msg.sender || "").endsWith("@g.us")) byId.set(msg.id, n);
     }
@@ -294,6 +329,9 @@ export default function ChatPanel({
   // Reply state — `replyTo` is the message being replied to. Set via the
   // bubble "Reply" button (long-press / hover). Cleared on send or X-click.
   const [replyTo, setReplyTo] = useState<Message | null>(null);
+  // Read by the voice recorder's onstop, a closure made when recording began.
+  const replyToRef = useRef<Message | null>(null);
+  replyToRef.current = replyTo;
   // Avatar reload — admin-only header button. Reuses POST /api/whatsapp/resync
   // with refreshAvatars+forceAvatarCheck so the backend re-runs the existing
   // backfillSessionAvatars batch and emits `avatar:updated` per JID. Live
@@ -555,6 +593,9 @@ export default function ChatPanel({
         const durationSec = cur?.startedAt
           ? Math.max(1, Math.round((Date.now() - cur.startedAt) / 1000))
           : recElapsedSec;
+        // Replying? The voice note goes out as the reply, as on WhatsApp.
+        const reply = replyToRef.current;
+        setReplyTo(null);
         // Optimistic voice bubble — identical pattern to sendText/sendFile so
         // voice notes get instant feedback + the same failed/retry parity.
         const tempId = `local-${Date.now()}`;
@@ -571,6 +612,15 @@ export default function ChatPanel({
           senderRole: user?.role,
           senderId: user?.id,
           senderName: user?.username,
+          quoted: reply
+            ? {
+                id: reply.id,
+                chatId: reply.chatId,
+                sender: reply.sender || null,
+                preview: replyPreview(reply),
+                type: reply.type,
+              }
+            : null,
         };
         optimisticAdd(optimistic);
         const form = new FormData();
@@ -579,6 +629,12 @@ export default function ChatPanel({
           "file",
           new File([blob], `voice-${Date.now()}.webm`, { type: mime })
         );
+        if (reply) {
+          form.append(
+            "quoted",
+            JSON.stringify({ id: reply.id, chatId: reply.chatId, sender: reply.sender || null })
+          );
+        }
         try {
           const resp = (await postForm(`/api/wa/company/send/voice`, form)) as
             | { ok?: boolean; id?: string | null }
@@ -662,18 +718,33 @@ export default function ChatPanel({
     shortcut: string;
     body: string;
   }>>([]);
+  // Drafts (lib/drafts.ts), like WhatsApp: each chat keeps its own unsent
+  // text. The component stays MOUNTED across chat switches (only the `chat`
+  // prop swaps), so on a switch the previous chat's pending text is saved
+  // first, then this chat's draft and its tracked @mentions are restored;
+  // never the previous chat's text leaking in. Typing saves after a short
+  // pause; a send clears the text, which deletes the draft.
+  const draftUserId = user?.id ?? null;
+  const pendingDraftRef = useRef<{ chatId: string; text: string; mentions: MentionUser[] } | null>(null);
+  // The render right after a switch still holds the old chat's text: don't record it.
+  const skipDraftRecordRef = useRef(false);
+  const flushDraftRef = useRef(() => {});
+  flushDraftRef.current = () => {
+    const p = pendingDraftRef.current;
+    pendingDraftRef.current = null;
+    if (p && draftUserId != null) saveDraft(draftUserId, p.chatId, p.text, p.mentions);
+  };
   // Reset the composer + transient chat-scoped UI whenever the active chat
-  // changes. Clearing `text` and the mention state here is load-bearing: the
-  // component stays MOUNTED across chat switches (only the `chat` prop swaps),
-  // so a half-typed draft (and its tracked @mentions) from the previous
-  // conversation would otherwise leak into the chat the user just opened.
-  // Mirrors the post-send clear in `sendComposer`.
+  // changes, restoring this chat's draft. Mirrors the post-send clear in `sendComposer`.
   useEffect(() => {
+    flushDraftRef.current();
+    skipDraftRecordRef.current = true;
+    const draft = draftUserId != null ? getDraft(draftUserId, chat.id) : null;
     setFirstUnreadAnchor(chat.lastReadTs || 0);
     setReplyTo(null);
     setEmojiOpen(false);
-    setText("");
-    setMentionTracked([]);
+    setText(draft?.text ?? "");
+    setMentionTracked(draft?.mentions ?? []);
     setMentionTok(null);
   }, [chat.id]);
   useEffect(() => {
@@ -768,9 +839,9 @@ export default function ChatPanel({
   // A failed media send must be retryable, so the File has to outlive the
   // failed attempt — the retry path re-reads it from here (m.mediaUrl is not
   // usable: nothing was ever persisted server-side).
-  const pendingUploadsRef = useRef<Map<string, { file: File; caption: string }>>(
-    new Map()
-  );
+  const pendingUploadsRef = useRef<
+    Map<string, { file: File; caption: string; mentions: CaptionMention[]; reply: Message | null }>
+  >(new Map());
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   // --- Clipboard paste attachments (additive) -------------------------------
@@ -857,6 +928,25 @@ export default function ChatPanel({
   );
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionTracked, setMentionTracked] = useState<MentionUser[]>([]);
+  // Record the composer text as this chat's draft; saved after a 400 ms pause
+  // (the chat list re-renders on each save), and flushed at once on a chat
+  // switch or when the panel unmounts.
+  useEffect(() => {
+    if (skipDraftRecordRef.current) {
+      skipDraftRecordRef.current = false;
+      return;
+    }
+    pendingDraftRef.current = { chatId: chat.id, text, mentions: mentionTracked };
+    const t = window.setTimeout(() => flushDraftRef.current(), 400);
+    return () => window.clearTimeout(t);
+  }, [text, mentionTracked, chat.id]);
+  useEffect(() => () => flushDraftRef.current(), []);
+  // Participants still @-named in a media caption → the `mentions` field of
+  // /send/media (the same filter sendText applies before /send/text).
+  const captionMentions = (caption: string): CaptionMention[] =>
+    reconcileMentions(caption, mentionTracked)
+      .filter((m) => !!m.jid)
+      .map((m) => ({ jid: m.jid as string, name: m.displayName }));
 
   const mentionCandidates = useMemo(
     () => (mentionTok ? filterMentions(mentionTok.query, 10) : []),
@@ -1255,7 +1345,7 @@ export default function ChatPanel({
             id: replyingTo.id,
             chatId: replyingTo.chatId,
             sender: replyingTo.sender || null,
-            preview: replyingTo.text || replyingTo.preview || `[${replyingTo.type}]`,
+            preview: replyPreview(replyingTo),
             type: replyingTo.type,
           }
         : null,
@@ -1356,7 +1446,7 @@ export default function ChatPanel({
           );
           return;
         }
-        await uploadOneFile(held.file, held.caption, 0, String(m.id));
+        await uploadOneFile(held.file, held.caption, 0, String(m.id), held.mentions, held.reply);
         return;
       }
       markPending(m.id);
@@ -1369,6 +1459,12 @@ export default function ChatPanel({
             quoted: m.quoted
               ? { id: m.quoted.id, chatId: m.quoted.chatId, sender: m.quoted.sender || null }
               : null,
+            // The optimistic text is already "@<digits>"; resend the tags with it.
+            ...(m.mentions?.length
+              ? {
+                  mentions: m.mentions.map((mm) => ({ jid: mm.jid, name: mm.name || mm.digits })),
+                }
+              : {}),
           }
         );
         if (resp?.id) reconcileId(m.id, resp.id);
@@ -1592,7 +1688,10 @@ export default function ChatPanel({
     original: File,
     caption: string,
     tsOffset = 0,
-    reuseId?: string
+    reuseId?: string,
+    mentions: CaptionMention[] = [],
+    /** The message this file replies to (WhatsApp shows it quoted above). */
+    reply: Message | null = null
   ): Promise<void> {
     // Trim see-through margins and paint leftover transparency white: WhatsApp
     // phones show transparent pixels as black (lib/image-prep.ts).
@@ -1604,7 +1703,7 @@ export default function ChatPanel({
         .slice(2, 7)}`;
     // Retry re-enters with the SAME id so the existing failed bubble flips back
     // to uploading in place instead of a second bubble appearing.
-    pendingUploadsRef.current.set(tempId, { file, caption });
+    pendingUploadsRef.current.set(tempId, { file, caption, mentions, reply });
     setUploads((cur) => ({ ...cur, [tempId]: { pct: 0, size: file.size } }));
     const mimeKind = (file.type || "").startsWith("image/")
       ? "image"
@@ -1627,6 +1726,15 @@ export default function ChatPanel({
       senderRole: user?.role,
       senderId: user?.id,
       senderName: user?.username,
+      quoted: reply
+        ? {
+            id: reply.id,
+            chatId: reply.chatId,
+            sender: reply.sender || null,
+            preview: replyPreview(reply),
+            type: reply.type,
+          }
+        : null,
     };
     if (!reuseId) optimisticAdd(optimistic);
     else markPending(tempId);
@@ -1641,6 +1749,15 @@ export default function ChatPanel({
         fd.append("chatId", chat.id);
         fd.append("file", file);
         if (caption) fd.append("caption", caption);
+        // Participants @-picked in the composer, so the caption's "@Name"
+        // becomes a real WhatsApp mention (same contract as /send/text).
+        if (caption && mentions.length) fd.append("mentions", JSON.stringify(mentions));
+        if (reply) {
+          fd.append(
+            "quoted",
+            JSON.stringify({ id: reply.id, chatId: reply.chatId, sender: reply.sender || null })
+          );
+        }
         const resp = (await postFormWithProgress(
           `/api/wa/company/send/media`,
           fd,
@@ -1701,9 +1818,15 @@ export default function ChatPanel({
     notifyTyping(false);
     setSending(true);
     const caption = text.trim();
+    const mentions = captionMentions(caption);
+    // Replying? The file goes out as the reply, as on WhatsApp.
+    const reply = replyTo;
     setText("");
+    setReplyTo(null);
+    setMentionTracked([]);
+    setMentionTok(null);
     try {
-      await uploadOneFile(file, caption);
+      await uploadOneFile(file, caption, 0, undefined, mentions, reply);
     } finally {
       setSending(false);
       if (fileRef.current) fileRef.current.value = "";
@@ -1773,13 +1896,23 @@ export default function ChatPanel({
   // around the whole batch.
   async function sendStagedAttachments(
     list: PastedAttachment[],
-    caption: string
+    caption: string,
+    mentions: CaptionMention[],
+    reply: Message | null
   ) {
     notifyTyping(false);
     setSending(true);
     try {
       for (let i = 0; i < list.length; i++) {
-        await uploadOneFile(list[i].file, i === 0 ? caption : "", i);
+        // Caption, tags and the reply ride on the first file, as on WhatsApp.
+        await uploadOneFile(
+          list[i].file,
+          i === 0 ? caption : "",
+          i,
+          undefined,
+          i === 0 ? mentions : [],
+          i === 0 ? reply : null
+        );
       }
     } finally {
       setSending(false);
@@ -1798,8 +1931,12 @@ export default function ChatPanel({
       setPastedAttachments([]);
       for (const a of staged) if (a.url) URL.revokeObjectURL(a.url);
       const caption = text.trim();
+      const mentions = captionMentions(caption);
       setText("");
-      sendStagedAttachments(staged, caption);
+      setReplyTo(null);
+      setMentionTracked([]);
+      setMentionTok(null);
+      sendStagedAttachments(staged, caption, mentions, replyTo);
       return;
     }
     sendText();
@@ -1866,7 +2003,7 @@ export default function ChatPanel({
     <MediaViewerProvider sessionId={sessionId} messages={messages}>
     <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-wa-chat">
       {!embedded && (
-        <div className="h-[60px] px-4 flex items-center gap-3 border-b border-wa-divider bg-wa-header">
+        <div className="h-[60px] px-4 flex items-center gap-3 border-b border-wa-divider bg-wa-header light:bg-wa-panel">
           <Avatar
             src={chat.avatarUrl}
             alt={displayName}
@@ -1967,11 +2104,14 @@ export default function ChatPanel({
             </button>
           </div>
         )}
-        {messages.length === 0 && (
-          <div className="h-full flex items-center justify-center text-wa-text-muted text-sm">
-            No messages yet
-          </div>
-        )}
+        {messages.length === 0 &&
+          (messagesReady ? (
+            <div className="h-full flex items-center justify-center text-wa-text-muted text-sm">
+              No messages yet
+            </div>
+          ) : (
+            <MessageListSkeleton />
+          ))}
         <div className="space-y-1">
           {messages
             .filter((m) => {
@@ -2003,20 +2143,23 @@ export default function ChatPanel({
             const albumRun = getAlbumRun(arr, i);
             if (albumRun && albumRun[0].id !== m.id) return null;
             const showDate = shouldShowDateSeparator(m, prev);
-            // Day boundary breaks the visual grouping — a "TODAY" pill in
-            // the middle of a same-author run would look wrong if the
-            // bubble below it inherited the tail-less rounded-bubble shape
-            // from its predecessor.
-            const grouped =
-              !!prev &&
-              !showDate &&
-              prev.fromMe === m.fromMe &&
-              m.ts - prev.ts < 60_000;
+            // WhatsApp groups consecutive messages by AUTHOR: only the first
+            // of a run gets the tail, the group sender's name and avatar.
+            // Incoming runs key on the participant, outgoing ones on the
+            // portal user who sent them (both undefined = phone sends). A day
+            // pill or a "pinned a message" notice ends the run.
             const isFirstUnread =
               !m.fromMe &&
               firstUnreadAnchor > 0 &&
               m.ts > firstUnreadAnchor &&
               (!prev || prev.ts <= firstUnreadAnchor);
+            const grouped =
+              !!prev &&
+              !showDate &&
+              !isFirstUnread &&
+              !(prev.type === "text" && prev.text === "[pinned a message]") &&
+              prev.fromMe === m.fromMe &&
+              (m.fromMe ? prev.senderId === m.senderId : prev.sender === m.sender);
             // WhatsApp's "X pinned a message" line: a centred notice, not a
             // bubble (the backend stores the pin envelope as this marker).
             if (m.type === "text" && m.text === "[pinned a message]") {
@@ -2025,8 +2168,7 @@ export default function ChatPanel({
                 <Fragment key={m.id}>
                   {showDate && <DateSeparator label={formatDateSeparator(m.ts)} />}
                   <div data-msg-id={m.id} className="flex justify-center my-2">
-                    <div className="px-3 py-1 rounded-md bg-wa-panel/80 text-[12px] text-wa-text-muted shadow-sm inline-flex items-center gap-1.5">
-                      <Pin size={12} className="rotate-45" />
+                    <div className="px-3 py-1.5 rounded-lg bg-wa-panel/80 light:bg-wa-panel shadow-[var(--wa-bubble-shadow)] text-[12.5px] text-wa-text-muted">
                       {who} pinned a message
                     </div>
                   </div>
@@ -2060,6 +2202,7 @@ export default function ChatPanel({
                     me={m.fromMe}
                     grouped={grouped}
                     sessionId={sessionId}
+                    indent={!m.fromMe && !!chat.isGroup}
                   />
                 ) : (
                 <Bubble
@@ -2072,6 +2215,7 @@ export default function ChatPanel({
                   teamNames={teamNameSet}
                   memberByDigits={memberByDigits}
                   senderNameByDigits={senderNameByDigits}
+                  onOpenContact={onOpenContact}
                   authorNameById={authorNameById}
                   onReply={() => startReply(m)}
                   onReact={(emoji) =>
@@ -2330,36 +2474,43 @@ export default function ChatPanel({
           </div>
         </div>
       )}
-      {replyTo && (
-        <div className="wa-chat-bg px-2 sm:px-4 pt-2">
-          <div className="bg-wa-composer rounded-2xl shadow-[var(--wa-bubble-shadow)] p-1.5 flex items-start gap-1">
-            <div className="flex-1 min-w-0 rounded-lg bg-wa-hover border-l-4 border-status-online pl-2.5 pr-2 py-1.5">
-              <div className="text-[12.5px] font-semibold text-status-online truncate">
-                Replying to{" "}
-                {replyTo.fromMe
-                  ? "yourself"
-                  : replyTo.senderName || replyTo.pushName || replyTo.sender || "contact"}
+      {/* WhatsApp Web composer: the bar shows the wallpaper and holds one
+          rounded box with attach, emoji, the text box, AI and mic/send. A
+          reply's quote sits INSIDE that box, above the text line, as in
+          WhatsApp: the person's name (no "Replying to"), their message, and
+          the X at the quote's right edge. */}
+      <div className="wa-chat-bg flex items-end px-2 sm:px-4 pt-1.5 pb-[max(env(safe-area-inset-bottom),0.625rem)]">
+        <div
+          className={clsx(
+            "relative flex-1 min-w-0 flex flex-col bg-wa-composer shadow-[var(--wa-bubble-shadow)] p-1",
+            replyTo ? "rounded-[20px]" : "rounded-[26px]"
+          )}
+        >
+        {replyTo && (
+          <div
+            className="mx-1 mt-1 mb-0.5 flex items-center rounded-lg bg-wa-hover light:bg-[var(--wa-quote-bg)] border-l-4 border-status-online light:border-[var(--wa-sender)]"
+            style={{ "--wa-sender": senderColorVar(replyTo.sender) } as React.CSSProperties}
+          >
+            <div className="flex-1 min-w-0 pl-2.5 pr-2 py-1.5">
+              <div className="text-[13px] font-semibold text-status-online light:text-[var(--wa-sender)] truncate">
+                {replyTo.fromMe ? "You" : replyTo.senderName || replyTo.pushName || replyTo.sender || "Contact"}
               </div>
-              <div className="text-[13px] text-wa-text-muted truncate">
-                {replyTo.text || replyTo.preview || `[${replyTo.type}]`}
+              <div className="text-[14px] text-wa-text-muted truncate">
+                {replyPreview(replyTo)}
               </div>
             </div>
             <button
               type="button"
               onClick={() => setReplyTo(null)}
-              className="w-9 h-9 shrink-0 inline-flex items-center justify-center rounded-full text-wa-text-muted hover:text-wa-text hover:bg-wa-hover"
+              className="w-9 h-9 mr-1.5 shrink-0 inline-flex items-center justify-center rounded-full text-wa-text-muted hover:text-wa-text hover:bg-wa-emoji-line"
               aria-label="cancel reply"
               title="cancel reply"
             >
-              <X size={18} />
+              <X size={20} />
             </button>
           </div>
-        </div>
-      )}
-      {/* WhatsApp Web composer: the bar shows the wallpaper and holds one
-          rounded pill with attach, emoji, the text box, AI and mic/send. */}
-      <div className="wa-chat-bg flex items-end px-2 sm:px-4 pt-1.5 pb-[max(env(safe-area-inset-bottom),0.625rem)]">
-        <div className="relative flex-1 min-w-0 flex items-end gap-0.5 bg-wa-composer rounded-[26px] shadow-[var(--wa-bubble-shadow)] p-1">
+        )}
+        <div className="flex items-end gap-0.5">
         <div className="relative shrink-0">
           <button
             onClick={() => setAttachMenuOpen((v) => !v)}
@@ -2761,6 +2912,7 @@ export default function ChatPanel({
         </button>
         )}
         </div>
+        </div>
       </div>
       {forwardTarget && (
         <ForwardModal
@@ -2828,6 +2980,36 @@ export default function ChatPanel({
       )}
     </div>
     </MediaViewerProvider>
+  );
+}
+
+// Bubble-shaped placeholders shown while a chat's messages load for the first
+// time, so opening a chat never flashes "No messages yet".
+const SKELETON_BUBBLES: Array<{ me: boolean; w: string; h: string }> = [
+  { me: false, w: "w-[46%]", h: "h-10" },
+  { me: false, w: "w-[30%]", h: "h-8" },
+  { me: true, w: "w-[40%]", h: "h-10" },
+  { me: false, w: "w-[56%]", h: "h-14" },
+  { me: true, w: "w-[28%]", h: "h-8" },
+  { me: true, w: "w-[50%]", h: "h-12" },
+  { me: false, w: "w-[36%]", h: "h-8" },
+];
+function MessageListSkeleton() {
+  return (
+    <div className="space-y-2 pt-2" aria-busy="true" aria-label="Loading messages">
+      {SKELETON_BUBBLES.map((b, i) => (
+        <div key={i} className={clsx("flex", b.me ? "justify-end" : "justify-start")}>
+          <div
+            className={clsx(
+              "rounded-bubble animate-pulse shadow-[var(--wa-bubble-shadow)] opacity-70",
+              b.me ? "bg-wa-out" : "bg-wa-in",
+              b.w,
+              b.h
+            )}
+          />
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -3354,7 +3536,7 @@ function DateSeparator({ label }: { label: string }) {
   if (!label) return null;
   return (
     <div className="flex justify-center my-3">
-      <div className="px-3 py-1 rounded-md bg-wa-panel/80 text-[12px] tracking-wide text-wa-text-muted font-medium shadow-sm">
+      <div className="px-3 py-1 rounded-md bg-wa-panel/80 light:bg-wa-panel light:shadow-[var(--wa-bubble-shadow)] text-[12px] tracking-wide text-wa-text-muted font-medium shadow-sm">
         {label}
       </div>
     </div>
@@ -3543,6 +3725,7 @@ function Bubble({
   teamNames,
   memberByDigits,
   senderNameByDigits,
+  onOpenContact,
   authorNameById,
 }: {
   sessionId: string;
@@ -3584,6 +3767,8 @@ function Bubble({
   senderNameByDigits?: Map<string, string>;
   /** Message id -> its author's display name (see ChatPanel), for quotes. */
   authorNameById?: Map<string, string>;
+  /** Tap a person in the "who reacted" sheet: their chat + Contact info. */
+  onOpenContact?: (jid: string) => void;
 }) {
   const me = m.fromMe;
   const time = formatMessageTime(m.ts);
@@ -3668,7 +3853,7 @@ function Bubble({
     !!resolvedSenderName &&
     !!m.senderIsSaved;
 
-  return (
+  const column = (
     // Column layout so the reactions chip rendered as a sibling below
     // the bubble (NOT absolute) participates in the document flow and
     // pushes the next message down instead of overlapping it. Side
@@ -3677,7 +3862,8 @@ function Bubble({
     <div
       className={clsx(
         "group/bubble flex flex-col",
-        me ? "items-end" : "items-start"
+        me ? "items-end" : "items-start",
+        !me && isGroup && "flex-1 min-w-0"
       )}
     >
       <div
@@ -3702,7 +3888,13 @@ function Bubble({
           // wide monitor; caption wraps to the image's width below it.
           // Text bubbles keep the roomier text padding and looser cap.
           isMedia
-            ? "p-1 w-fit max-w-[85%] md:max-w-[400px]"
+            ? clsx(
+                "p-1 w-fit max-w-[85%] md:max-w-[400px]",
+                // A caption must not widen the bubble past its photo (it
+                // wraps to the photo's width, below); this floor keeps the
+                // bubble readable while the image loads or for tiny images.
+                m.text && "min-w-[min(240px,85%)]"
+              )
             : "pl-[9px] pr-[7px] pt-1.5 pb-2 max-w-[85%] md:max-w-[65%]",
           "shadow-[var(--wa-bubble-shadow)]",
           me ? "bg-wa-out text-wa-text" : "bg-wa-in text-wa-text",
@@ -3719,15 +3911,21 @@ function Bubble({
             <span>Forwarded</span>
           </div>
         )}
-        {m.quoted && (
-          <QuotedBlock
-            quoted={m.quoted}
-            me={me}
-            onJump={onJumpToQuoted}
-            senderNameByDigits={senderNameByDigits}
-            authorNameById={authorNameById}
-          />
-        )}
+        {m.quoted &&
+          (() => {
+            const quote = (
+              <QuotedBlock
+                quoted={m.quoted}
+                me={me}
+                onJump={onJumpToQuoted}
+                senderNameByDigits={senderNameByDigits}
+                authorNameById={authorNameById}
+              />
+            );
+            // Same width rule as the caption: a long quote must not widen a
+            // photo bubble.
+            return isMedia ? <div className="w-0 min-w-full">{quote}</div> : quote;
+          })()}
         {isTouch && touchActionsOpen && (
           <div
             className="fixed inset-0 z-20"
@@ -3970,18 +4168,21 @@ function Bubble({
             </AnchoredPopover>
           </div>
         )}
-        {senderLabel && (savedSender || senderLabel.phone || senderLabel.name) && (
-          <div className="mb-0.5 flex items-baseline gap-1.5 text-[13px] leading-tight">
+        {!grouped && senderLabel && (savedSender || senderLabel.phone || senderLabel.name) && (
+          <div
+            className="mb-0.5 flex items-baseline gap-1.5 text-[13px] leading-tight"
+            style={{ "--wa-sender": senderColorVar(m.sender) } as React.CSSProperties}
+          >
             {savedSender ? (
               // Address-book / renamed contact → clean name (custom_name first),
               // no phone and no "~" marker, matching WhatsApp's saved-contact UI.
-              <span className="font-semibold text-wa-out-tick">
+              <span className="font-semibold text-wa-out-tick light:text-[var(--wa-sender)]">
                 {resolvedSenderName}
               </span>
             ) : (
               <>
                 {senderLabel.phone && (
-                  <span className="font-semibold text-wa-out-tick">
+                  <span className="font-semibold text-wa-out-tick light:text-[var(--wa-sender)]">
                     {senderLabel.phone}
                   </span>
                 )}
@@ -4003,8 +4204,8 @@ function Bubble({
             )}
           </div>
         )}
-        {me && portalSenderLabel(m) && (
-          <div className="text-[12px] font-semibold text-wa-out-tick mb-0.5">
+        {me && !grouped && portalSenderLabel(m) && (
+          <div className="text-[12px] font-semibold text-wa-out-tick light:text-wa-link mb-0.5">
             {portalSenderLabel(m)}
           </div>
         )}
@@ -4026,7 +4227,10 @@ function Bubble({
               // from the bubble) so wrapping is guaranteed. Display-only — the
               // DOM text is unchanged, so a copy stays byte-identical.
               "whitespace-pre-wrap [overflow-wrap:anywhere] [word-break:break-word]",
-              isMedia && "px-1.5 pb-0.5",
+              // w-0 + min-w-full: the caption adds nothing to the bubble's
+              // width, then fills whatever the media set, so it wraps at the
+              // photo's edge as on WhatsApp instead of stretching the bubble.
+              isMedia && "px-1.5 pb-0.5 w-0 min-w-full",
               jumbo === 1 && "text-[36px] leading-[44px]",
               jumbo === 2 && "text-[30px] leading-[38px]",
               jumbo === 3 && "text-[26px] leading-[34px]"
@@ -4046,7 +4250,7 @@ function Bubble({
               aria-hidden
               className="invisible select-none inline-flex items-center gap-1 ml-2.5 text-[11px] leading-none"
             >
-              <BubbleMeta m={m} me={me} time={time} starred={starred} onRetry={onRetry} />
+              <BubbleMeta m={m} me={me} time={time} pinned={pinned} starred={starred} onRetry={onRetry} />
             </span>
           </div>
         )}
@@ -4060,7 +4264,7 @@ function Bubble({
             the video while the timestamp still sits flush right. */}
         {isMedia && !m.text ? (
           <div className="flex justify-end items-center gap-1 px-1.5 pb-0.5 pt-0.5 text-[11px] text-wa-text-muted leading-none">
-            <BubbleMeta m={m} me={me} time={time} starred={starred} onRetry={onRetry} />
+            <BubbleMeta m={m} me={me} time={time} pinned={pinned} starred={starred} onRetry={onRetry} />
           </div>
         ) : m.text ? (
           <div
@@ -4069,12 +4273,12 @@ function Bubble({
               isMedia ? "bottom-[7px] right-[10px]" : "bottom-[5px] right-[7px]"
             )}
           >
-            <BubbleMeta m={m} me={me} time={time} starred={starred} onRetry={onRetry} />
+            <BubbleMeta m={m} me={me} time={time} pinned={pinned} starred={starred} onRetry={onRetry} />
           </div>
         ) : (
           <>
             <div className="float-right -mb-1 ml-2 mt-0.5 flex items-center gap-1 text-[11px] text-wa-text-muted leading-none">
-              <BubbleMeta m={m} me={me} time={time} starred={starred} onRetry={onRetry} />
+              <BubbleMeta m={m} me={me} time={time} pinned={pinned} starred={starred} onRetry={onRetry} />
             </div>
             <div className="clear-both" />
           </>
@@ -4087,12 +4291,36 @@ function Bubble({
           the next message down instead of floating over it. */}
       {m.reactions && m.reactions.length > 0 && (
         <ReactionsChip
+          chatId={m.chatId}
           reactions={m.reactions}
           me={me}
           memberByDigits={memberByDigits}
           senderNameByDigits={senderNameByDigits}
+          onOpenContact={onOpenContact}
         />
       )}
+    </div>
+  );
+  if (me || !isGroup) return column;
+  // Group chats: WhatsApp puts the sender's photo beside the first bubble of
+  // their run and keeps the later bubbles in the same column.
+  return (
+    <div
+      className="flex items-start gap-1.5"
+      style={{ "--wa-sender": senderColorVar(m.sender) } as React.CSSProperties}
+    >
+      <div className="w-7 shrink-0">
+        {!grouped && (
+          <Avatar
+            src={senderIsGroupItself ? null : m.senderAvatarUrl}
+            alt={resolvedSenderName || m.pushName || ""}
+            initials={initials(resolvedSenderName || m.pushName || m.sender || "")}
+            size={28}
+            className="light:bg-[color-mix(in_srgb,var(--wa-sender)_16%,var(--wa-panel))] light:text-[var(--wa-sender)]"
+          />
+        )}
+      </div>
+      {column}
     </div>
   );
 }
@@ -4202,7 +4430,9 @@ function renderTextSegment(
     .filter(Boolean)
     .sort((a, b) => b.length - a.length);
   if (names.length === 0) return formatWhatsAppText(segment, keyPrefix);
-  const re = new RegExp(`@(${names.map(escapeRegExp).join("|")})`, "g");
+  // Whole names only ("@all" must not light up inside "@allowance"); any case,
+  // since people type "@All" too.
+  const re = new RegExp(`@(${names.map(escapeRegExp).join("|")})(?![\\p{L}\\p{N}_])`, "giu");
   const out: React.ReactNode[] = [];
   let last = 0;
   let key = 0;
@@ -4211,7 +4441,7 @@ function renderTextSegment(
     if (m.index > last)
       out.push(...formatWhatsAppText(segment.slice(last, m.index), `${keyPrefix}-t${key}`));
     out.push(
-      <span key={`${keyPrefix}-tm${key++}`} className="font-semibold text-wa-out-tick">
+      <span key={`${keyPrefix}-tm${key++}`} className="font-semibold text-wa-link">
         {m[0]}
       </span>
     );
@@ -4227,12 +4457,15 @@ function BubbleMeta({
   m,
   me,
   time,
+  pinned = false,
   starred = false,
   onRetry,
 }: {
   m: Message;
   me: boolean;
   time: string;
+  /** Pinned in this chat right now: WhatsApp shows a pin before the time. */
+  pinned?: boolean;
   starred?: boolean;
   onRetry?: () => void;
 }) {
@@ -4250,6 +4483,7 @@ function BubbleMeta({
       ) : null}
       {me && m.failed && <RetryButton onRetry={onRetry} />}
       {starred ? <Star size={11} className="-mt-px fill-current" aria-label="Starred" /> : null}
+      {pinned ? <Pin size={11} className="-mt-px" aria-label="Pinned" /> : null}
       <span>{time}</span>
       <StatusTick status={m.status} me={me} failed={m.failed} />
     </>
@@ -4312,7 +4546,7 @@ function MessageBodyText({
           formatPhoneNumber(digits) ||
           `+${digits}`;
       nodes.push(
-        <span key={`mention-${key++}`} className="font-semibold text-wa-out-tick">
+        <span key={`mention-${key++}`} className="font-semibold text-wa-link">
           @{display}
         </span>
       );
@@ -4389,13 +4623,15 @@ function QuotedBlock({
             title: "Go to the replied message",
           }
         : {})}
+      style={{ "--wa-sender": senderColorVar(quoted.sender) } as React.CSSProperties}
       className={clsx(
         "mb-1 rounded-md px-2 py-1 border-l-4 text-[12.5px] bg-black/10 dark:bg-white/5 block w-full text-left",
+        "light:bg-[var(--wa-quote-bg)] light:border-[var(--wa-sender)]",
         canJump && "cursor-pointer hover:bg-black/20 dark:hover:bg-white/10 transition-colors",
         me ? "border-status-online" : "border-text-accent"
       )}
     >
-      <div className="text-[11px] font-semibold opacity-80 truncate">
+      <div className="text-[11px] font-semibold opacity-80 light:opacity-100 light:text-[var(--wa-sender)] truncate">
         {quotedAuthor}
       </div>
       <div className="text-wa-text-muted truncate">{body}</div>
@@ -4404,15 +4640,19 @@ function QuotedBlock({
 }
 
 function ReactionsChip({
+  chatId,
   reactions,
   me,
   memberByDigits,
   senderNameByDigits,
+  onOpenContact,
 }: {
+  chatId: string;
   reactions: NonNullable<Message["reactions"]>;
   me: boolean;
   memberByDigits?: Map<string, string>;
   senderNameByDigits?: Map<string, string>;
+  onOpenContact?: (jid: string) => void;
 }) {
   // Tapping the chip opens the "who reacted" sheet, like WhatsApp.
   const [whoOpen, setWhoOpen] = useState(false);
@@ -4460,9 +4700,11 @@ function ReactionsChip({
       </button>
       {whoOpen && (
         <ReactionDetails
+          chatId={chatId}
           reactions={reactions}
           memberByDigits={memberByDigits}
           senderNameByDigits={senderNameByDigits}
+          onOpenContact={onOpenContact}
           onClose={() => setWhoOpen(false)}
         />
       )}
@@ -4470,26 +4712,43 @@ function ReactionsChip({
   );
 }
 
+/** One reactor, as `GET /chats/:chatId/people` names them. */
+type Reactor = {
+  jid: string;
+  self: boolean;
+  name: string | null;
+  /** Digits only; null when WhatsApp hides the number (a privacy LID with no known phone). */
+  phone: string | null;
+  /** Their phone JID, to open their chat; null when the number is unknown. */
+  pnJid: string | null;
+  avatarUrl: string | null;
+};
+
 /**
  * "Who reacted" sheet — the list behind a reaction chip.
  *
  * Grouped by emoji, newest first within each group, matching WhatsApp.
  *
- * Naming a reactor reuses the SAME two lookups the bubbles use for group
- * sender names (`memberByDigits` from the participant roster, then
- * `senderNameByDigits` harvested from messages WhatsApp already named), so a
- * person is labelled identically here and on their own messages. When neither
- * knows them we fall back to the formatted phone number — never "Unknown".
+ * A reaction is stored under whatever JID WhatsApp sent, often a privacy
+ * `<digits>@lid` whose digits are not a phone number, so the server names the
+ * reactors (`/people`, the same resolution as the group's member list). Until
+ * that answers, and for anyone it can't name, the bubbles' own lookups
+ * (`memberByDigits`, `senderNameByDigits`) and a real phone number fill in.
+ * Tapping a person opens their chat with Contact info, like WhatsApp.
  */
 function ReactionDetails({
+  chatId,
   reactions,
   memberByDigits,
   senderNameByDigits,
+  onOpenContact,
   onClose,
 }: {
+  chatId: string;
   reactions: NonNullable<Message["reactions"]>;
   memberByDigits?: Map<string, string>;
   senderNameByDigits?: Map<string, string>;
+  onOpenContact?: (jid: string) => void;
   onClose: () => void;
 }) {
   // Esc closes the sheet, not the chat — claim the key so the widget's
@@ -4505,17 +4764,41 @@ function ReactionDetails({
     return () => document.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  function nameFor(sender: string | null): string {
-    if (!sender) return "Unknown";
-    // Strip the :device suffix and the @domain — both roster maps key on the
-    // bare digits, because the same person arrives under several JID forms.
-    const digits = String(sender).split("@")[0].split(":")[0];
-    return (
-      memberByDigits?.get(digits) ||
-      senderNameByDigits?.get(digits) ||
-      formatPhoneNumber(digits) ||
-      digits
-    );
+  const senderKey = reactions
+    .map((r) => (r?.emoji && r.sender ? r.sender : ""))
+    .filter(Boolean)
+    .sort()
+    .join(",");
+  const [people, setPeople] = useState<Map<string, Reactor> | null>(null);
+  useEffect(() => {
+    if (!senderKey) return;
+    let alive = true;
+    const jids = [...new Set(senderKey.split(","))].join(",");
+    getJSON<{ people: Reactor[] }>(
+      `/api/wa/company/chats/${encodeURIComponent(chatId)}/people?jids=${encodeURIComponent(jids)}`
+    )
+      .then((r) => {
+        if (alive) setPeople(new Map(r.people.map((p) => [p.jid, p])));
+      })
+      .catch(() => {
+        if (alive) setPeople(new Map());
+      });
+    return () => {
+      alive = false;
+    };
+  }, [chatId, senderKey]);
+
+  function who(sender: string | null): { name: string; phoneLabel: string | null; person: Reactor | null } {
+    const person = (sender && people?.get(sender)) || null;
+    if (person?.self) return { name: "You", phoneLabel: null, person };
+    // Strip the :device suffix and the @domain: the local maps key on bare digits.
+    const digits = String(sender || "").split("@")[0].split(":")[0];
+    const phone = person?.phone || (String(sender || "").endsWith("@s.whatsapp.net") ? digits : null);
+    const phoneLabel = phone ? formatPhoneNumber(phone) || `+${phone}` : null;
+    const named = person?.name || memberByDigits?.get(digits) || senderNameByDigits?.get(digits) || null;
+    if (named) return { name: named, phoneLabel, person };
+    // A privacy ID's digits are not a number: never show them as one.
+    return { name: phoneLabel || (people ? "Hidden number" : "…"), phoneLabel: null, person };
   }
 
   const groups = new Map<string, NonNullable<Message["reactions"]>>();
@@ -4545,23 +4828,57 @@ function ReactionDetails({
         </div>
         <ul className="py-1">
           {[...groups.entries()].map(([emoji, list]) =>
-            list.map((r, i) => (
-              <li
-                key={`${emoji}-${r.sender || i}-${r.ts}`}
-                className="flex items-center gap-3 px-4 py-2"
-              >
-                <span className="text-[20px] leading-none shrink-0">{emoji}</span>
-                <span className="min-w-0 flex-1 text-[13.5px] text-wa-text truncate">
-                  {nameFor(r.sender)}
-                </span>
-                <span className="shrink-0 text-[11px] text-wa-text-muted">
-                  {new Date(r.ts).toLocaleTimeString([], {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  })}
-                </span>
-              </li>
-            ))
+            list.map((r, i) => {
+              const { name, phoneLabel, person } = who(r.sender);
+              const openJid = person && !person.self && onOpenContact ? person.pnJid : null;
+              const row = (
+                <>
+                  <Avatar
+                    src={person?.avatarUrl ? mediaUrl(person.avatarUrl) : null}
+                    alt=""
+                    initials={chatInitials(name)}
+                    size={36}
+                    className="shrink-0"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[14px] text-wa-text truncate">{name}</span>
+                    {phoneLabel && (
+                      <span className="block text-[12px] text-wa-text-muted truncate">
+                        {phoneLabel}
+                      </span>
+                    )}
+                  </span>
+                  <span className="shrink-0 flex flex-col items-end gap-0.5">
+                    <span className="text-[20px] leading-none">{emoji}</span>
+                    <span className="text-[11px] text-wa-text-muted">
+                      {new Date(r.ts).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </span>
+                  </span>
+                </>
+              );
+              return (
+                <li key={`${emoji}-${r.sender || i}-${r.ts}`}>
+                  {openJid ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenContact?.(openJid);
+                      }}
+                      title={`View ${name}`}
+                      className="w-full flex items-center gap-3 px-4 py-2 text-left hover:bg-wa-hover transition-colors"
+                    >
+                      {row}
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-3 px-4 py-2">{row}</div>
+                  )}
+                </li>
+              );
+            })
           )}
         </ul>
       </div>
@@ -4608,21 +4925,14 @@ function UploadingTile({
   const R = 15;
   const C = 2 * Math.PI * R;
   return (
-    <div className="flex items-center gap-2.5 p-2.5 mb-1 bg-wa-panel w-[260px] max-w-full rounded">
-      <div className="w-9 h-9 shrink-0 rounded bg-wa-header flex flex-col items-center justify-center">
-        <FileText size={14} className="text-wa-text-muted" />
-        {ext ? (
-          <span className="text-[7px] font-bold leading-none text-wa-text-muted mt-0.5">
-            {ext}
-          </span>
-        ) : null}
-      </div>
+    <div className="flex items-center gap-3 p-2.5 mb-1 bg-wa-panel light:bg-[var(--wa-quote-bg)] w-[300px] max-w-full rounded-md">
+      <DocIcon filename={name} />
       <div className="min-w-0 flex-1">
-        <div className="text-[13px] text-wa-text break-words line-clamp-2">
+        <div className="text-[14px] leading-snug text-wa-text break-words line-clamp-2">
           {name}
         </div>
-        <div className="mt-0.5 text-[11px] text-wa-text-muted tabular-nums">
-          {formatBytes(size)}
+        <div className="mt-0.5 text-[12px] text-wa-text-muted tabular-nums">
+          {[ext, formatBytes(size)].filter(Boolean).join(" • ")}
         </div>
       </div>
       <button
@@ -4703,75 +5013,37 @@ function MediaSlot({
   const hasCached = !!m.mediaUrl && m.mediaDownloaded !== false;
   if (hasCached) return <CachedMedia m={m} me={me} />;
 
-  // Not cached on disk yet (older / TTL-expired media). Defer the on-demand
-  // byte fetch behind a tap — mirrors the prior image behavior, now for every
-  // viewable/playable type — then render the inline player from the lazy URL.
+  // Not cached on disk yet (outgoing sends, older / TTL-expired media). Like
+  // WhatsApp's auto-download, photos and stickers load straight away through
+  // the on-demand route (which caches them server-side), the same way album
+  // tiles do; documents and voice notes fetch only when opened or played; a
+  // video waits behind WhatsApp's play button.
   const lazy = lazyMediaUrl(sessionId, m.chatId, m.id);
-  const dl = lazyMediaUrl(sessionId, m.chatId, m.id, true);
-  if (loaded) return <InlineMedia m={m} src={lazy} />;
-
-  const playable =
-    m.type === "image" || m.type === "video" || m.type === "audio" || m.type === "sticker";
-  const isPlay = m.type === "video" || m.type === "audio";
-  const Icon =
-    m.type === "image" || m.type === "sticker"
-      ? ImageIcon
-      : m.type === "video"
-        ? Film
-        : m.type === "audio"
-          ? Music
-          : FileText;
-  const label =
-    m.filename ||
-    (m.type === "image"
-      ? "Photo"
-      : m.type === "video"
-        ? "Video"
-        : m.type === "audio"
-          ? "Audio"
-          : m.type === "sticker"
-            ? "Sticker"
-            : "Document");
-
-  return (
-    <div className="flex items-center gap-2.5 rounded-md p-2 mb-1 bg-wa-panel">
-      <Icon size={18} className="text-wa-text shrink-0" />
-      {/* min-w-0 + flex-1: a long file name truncates instead of squeezing
-          the buttons into two lines on a narrow phone bubble. */}
-      <span className="text-[13px] truncate min-w-0 flex-1 text-wa-text">{label}</span>
-      <div className="flex shrink-0 gap-1 whitespace-nowrap">
-        {playable && (
-          <button
-            onClick={() => setLoaded(true)}
-            className="text-[11.5px] font-medium px-2.5 py-1 rounded bg-wa-out text-wa-text hover:opacity-90 transition-opacity inline-flex items-center gap-1"
-            title={isPlay ? "play" : "open"}
-            type="button"
-          >
-            {isPlay ? (
-              <>
-                <Play size={12} /> Play
-              </>
-            ) : (
-              "Open"
-            )}
-          </button>
-        )}
-        <a
-          href={dl}
-          className="text-[11.5px] font-medium px-2.5 py-1 rounded bg-wa-header text-wa-text hover:bg-wa-out inline-flex items-center gap-1 transition-colors"
-          title="download"
-        >
-          <Download size={12} /> Download
-        </a>
-      </div>
-    </div>
-  );
+  if (m.type === "video" && !loaded) {
+    return (
+      <button
+        type="button"
+        onClick={() => setLoaded(true)}
+        className="relative mb-1 flex h-[180px] w-[260px] max-w-full items-center justify-center rounded-md bg-black/80"
+        title="Play video"
+        aria-label="Play video"
+      >
+        <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white shadow-lg">
+          <Play size={22} className="ml-0.5 fill-current" />
+        </span>
+        <span className="absolute bottom-1.5 left-2 flex items-center gap-1 text-[11px] text-white/90">
+          <Film size={12} /> Video
+        </span>
+      </button>
+    );
+  }
+  return <InlineMedia m={m} src={lazy} lazy />;
 }
 
 // Renders a downloaded/served media URL inline by type. Shared by CachedMedia
 // (disk-cached `/media/...` URL) and the tap-to-load lazy path so the per-type
 // markup lives in exactly one place.
-function InlineMedia({ m, src }: { m: Message; src: string }) {
+function InlineMedia({ m, src, lazy = false }: { m: Message; src: string; lazy?: boolean }) {
   if (m.type === "image") return <ImageMedia src={src} m={m} />;
   if (m.type === "sticker") return <StickerMedia src={src} m={m} />;
   if (m.type === "video") return <VideoMedia src={src} m={m} />;
@@ -4785,7 +5057,8 @@ function InlineMedia({ m, src }: { m: Message; src: string }) {
         <audio
           src={src}
           controls
-          preload="metadata"
+          // A not-yet-cached voice note downloads only when played.
+          preload={lazy ? "none" : "metadata"}
           className="flex-1 min-w-0"
         />
         {typeof m.durationSeconds === "number" && m.durationSeconds > 0 && (
@@ -4802,12 +5075,9 @@ function InlineMedia({ m, src }: { m: Message; src: string }) {
   // forces a save. Never a raw "Unsupported media type" label.
   const ext = String(m.filename || "").split(".").pop() || "";
   const kind = ext && ext.length <= 5 ? ext.toUpperCase() : "FILE";
-  // Width matches the audio tile so audio + doc render with consistent
-  // column edges in a mixed thread. WhatsApp keeps a subtle darker inner
-  // panel for documents (visual file-attachment hint) — preserved here as
-  // bg-wa-panel + p-2.5. No outer "rounded-md" because the parent bubble
-  // already supplies rounded corners; nesting compounded the radius.
-  return <DocumentTile m={m} src={src} kind={kind} />;
+  // A sent or received document: WhatsApp's tile (type icon, name, "KIND •
+  // size", download arrow). `lazy` = not on our disk yet; see DocumentTile.
+  return <DocumentTile m={m} src={src} kind={kind} lazy={lazy} />;
 }
 
 /** Human-readable byte count, WhatsApp-style ("70 kB", "1.4 MB"). */
@@ -4820,49 +5090,87 @@ function formatFileSize(bytes: number): string {
   return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
 }
 
-// File-type accent for the icon badge. Brand-ish colors rather than theme
-// tokens, deliberately: the point is instant recognition of the FILE KIND, and
-// that association (red = PDF, green = spreadsheet) must not invert with the
-// UI theme the way a semantic token would. Tailwind palette classes, so still
-// no raw hex in the component.
-const DOC_ACCENT: Record<string, string> = {
-  pdf: "bg-red-600",
-  doc: "bg-blue-600",
-  docx: "bg-blue-600",
-  xls: "bg-green-600",
-  xlsx: "bg-green-600",
-  csv: "bg-green-600",
-  ppt: "bg-orange-600",
-  pptx: "bg-orange-600",
-  zip: "bg-amber-600",
-  rar: "bg-amber-600",
-  apk: "bg-emerald-600",
-  exe: "bg-purple-600",
-  txt: "bg-slate-600",
-  json: "bg-slate-600",
-  xml: "bg-slate-600",
-  html: "bg-slate-600",
+// File-type colour for the document icon. Brand-ish colours rather than
+// theme tokens, deliberately: the point is instant recognition of the FILE
+// KIND, and that association (red = PDF, green = spreadsheet) must not invert
+// with the UI theme the way a semantic token would. Tailwind palette classes,
+// so still no raw hex in the component. `mark` is the letter WhatsApp prints
+// on the page (X = spreadsheet, W = Word, P = slides); else the extension.
+const DOC_KIND: Record<string, { color: string; mark?: string }> = {
+  pdf: { color: "text-red-600", mark: "PDF" },
+  doc: { color: "text-blue-600", mark: "W" },
+  docx: { color: "text-blue-600", mark: "W" },
+  xls: { color: "text-green-600", mark: "X" },
+  xlsx: { color: "text-green-600", mark: "X" },
+  csv: { color: "text-green-600", mark: "X" },
+  ppt: { color: "text-orange-600", mark: "P" },
+  pptx: { color: "text-orange-600", mark: "P" },
+  zip: { color: "text-amber-600" },
+  rar: { color: "text-amber-600" },
+  apk: { color: "text-emerald-600" },
+  exe: { color: "text-purple-600" },
+  txt: { color: "text-slate-500" },
+  json: { color: "text-slate-500" },
+  xml: { color: "text-slate-500" },
+  html: { color: "text-slate-500" },
 };
+
+/**
+ * WhatsApp's document icon: a page with a folded corner in the file kind's
+ * colour, its letter (X / W / P / PDF) or short extension printed on it.
+ * Shared by the sent/received tile and the in-flight upload tile.
+ */
+function DocIcon({ filename }: { filename: string }) {
+  const ext = (String(filename).split(".").pop() || "").toLowerCase();
+  const known = filename.includes(".") ? DOC_KIND[ext] : undefined;
+  const mark = known?.mark ?? (ext && ext.length <= 4 && filename.includes(".") ? ext.toUpperCase() : "");
+  return (
+    <span className={clsx("relative shrink-0 w-[30px] h-[38px]", known?.color ?? "text-slate-500")} aria-hidden="true">
+      <svg viewBox="0 0 30 38" className="absolute inset-0 w-full h-full">
+        <path d="M4 0h15l11 11v23a4 4 0 0 1-4 4H4a4 4 0 0 1-4-4V4a4 4 0 0 1 4-4z" fill="currentColor" />
+        <path d="M19 0l11 11h-7a4 4 0 0 1-4-4V0z" fill="white" fillOpacity="0.35" />
+      </svg>
+      {mark && (
+        <span
+          className={clsx(
+            "absolute inset-x-0 bottom-[7px] text-center font-bold text-white leading-none",
+            mark.length > 2 ? "text-[8px] tracking-tight" : "text-[13px]"
+          )}
+        >
+          {mark}
+        </span>
+      )}
+    </span>
+  );
+}
 
 function DocumentTile({
   m,
   src,
   kind,
+  lazy,
 }: {
   m: Message;
   src: string;
   kind: string;
+  /** The file isn't cached on our disk: `src` is the on-demand route. */
+  lazy: boolean;
 }) {
   // Size is not persisted on the message row, so read it from the response
-  // headers of the file we already serve. A HEAD costs no body bytes and the
+  // headers of the file we already serve: a HEAD costs no body bytes and the
   // /media route is the same auth-gated origin, so the session cookie rides
-  // along. Best-effort by design: on failure the meta line just shows the
-  // kind, exactly as it did before — no spinner, no error state for a label.
+  // along. Only for a file already on our disk: on the on-demand route a HEAD
+  // would make the server fetch the document from WhatsApp just to label it
+  // (documents download only when opened), and a failed fetch answers with a
+  // JSON error whose length used to show as the size ("33 B"). So only an OK,
+  // non-JSON answer counts; otherwise the line shows just the kind.
   const [size, setSize] = useState<number | null>(null);
   useEffect(() => {
+    if (lazy) return;
     let alive = true;
     fetch(src, { method: "HEAD", credentials: "include" })
       .then((r) => {
+        if (!r.ok || (r.headers.get("content-type") || "").includes("json")) return;
         const len = Number(r.headers.get("content-length"));
         if (alive && Number.isFinite(len) && len > 0) setSize(len);
       })
@@ -4870,10 +5178,8 @@ function DocumentTile({
     return () => {
       alive = false;
     };
-  }, [src]);
+  }, [src, lazy]);
 
-  const ext = String(m.filename || "").split(".").pop()?.toLowerCase() || "";
-  const accent = DOC_ACCENT[ext] || "bg-slate-600";
   const sizeLabel = size ? formatFileSize(size) : "";
 
   // Download-only, like WhatsApp: no "Open" for documents (only photos and
@@ -4882,32 +5188,21 @@ function DocumentTile({
   // anywhere (including on the filename you were just reading) fired a save,
   // with no way to interact with the tile without downloading it.
   return (
-    <div className="flex items-center gap-3 p-2.5 mb-1 bg-wa-panel w-[260px] max-w-full rounded">
-      {/* Extension badge — the colored chip WhatsApp uses instead of a generic
-          page glyph, so the file kind reads at a glance. */}
-      <span
-        className={clsx(
-          "shrink-0 w-9 h-11 rounded flex items-end justify-center pb-1",
-          accent
-        )}
-        aria-hidden="true"
-      >
-        <span className="text-[9px] font-bold text-white leading-none tracking-tight">
-          {kind.slice(0, 4)}
-        </span>
-      </span>
+    <div className="flex items-center gap-3 p-2.5 mb-1 bg-wa-panel light:bg-[var(--wa-quote-bg)] w-[300px] max-w-full rounded-md">
+      <DocIcon filename={m.filename || ""} />
       <div className="min-w-0 flex-1">
         {/* Two-line clamp, not truncate: a long filename's tail (the date, the
             extension) is what tells two exports apart, so showing a second
             line beats "MT5_Accounts_Today_…". */}
         <div
-          className="text-[13px] leading-snug text-wa-text line-clamp-2 break-all"
+          className="text-[14px] leading-snug text-wa-text line-clamp-2 break-all"
           title={m.filename || "Document"}
         >
           {m.filename || (m.type === "document" ? "Document" : "Attachment")}
         </div>
-        <div className="mt-0.5 text-[11px] text-wa-text-muted">
-          {sizeLabel ? `${sizeLabel} • ${kind}` : kind}
+        {/* WhatsApp's order: kind first, then size ("XLSX • 33 kB"). */}
+        <div className="mt-0.5 text-[12px] text-wa-text-muted">
+          {sizeLabel ? `${kind} • ${sizeLabel}` : kind}
         </div>
       </div>
       {/* Circular download button, WhatsApp's affordance. A real <a download>
@@ -4920,9 +5215,9 @@ function DocumentTile({
         download={m.filename || ""}
         title="Download"
         aria-label={`Download ${m.filename || "document"}`}
-        className="shrink-0 w-9 h-9 rounded-full border border-wa-divider flex items-center justify-center text-wa-text-muted hover:text-wa-text hover:bg-wa-hover hover:border-wa-out transition-colors"
+        className="shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-wa-text-muted hover:text-wa-text hover:bg-wa-hover transition-colors"
       >
-        <Download size={16} />
+        <Download size={22} strokeWidth={1.75} />
       </a>
     </div>
   );
@@ -5016,19 +5311,73 @@ function DeleteMessageDialog({
 
 function ImageMedia({ src, m }: { src: string; m: Message }) {
   const viewer = useMediaViewer();
+  // WhatsApp shows a fixed grey tile with a spinning ring while a photo
+  // downloads, and a download circle to try again when it fails, instead of
+  // a collapsed or broken <img>. `attempt` busts the browser's cached failure.
+  const [state, setState] = useState<"loading" | "ok" | "error">("loading");
+  const [attempt, setAttempt] = useState(0);
+  // Right after your own send the photo can be asked for a moment before
+  // WhatsApp's copy is stored on the server, so a failure is retried twice
+  // (after 1.5 s, then 3 s) behind the spinner before the retry circle shows.
+  const autoRetries = useRef(0);
+  if (state === "error") {
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          autoRetries.current = 0;
+          setState("loading");
+          setAttempt((a) => a + 1);
+        }}
+        className="mb-1 flex h-[200px] w-[260px] max-w-full flex-col items-center justify-center gap-2 rounded-md bg-black/10 text-wa-text-muted"
+        title="Download photo"
+      >
+        <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/40 text-white">
+          <Download size={22} />
+        </span>
+        <span className="text-[12.5px]">Photo not loaded · tap to retry</span>
+      </button>
+    );
+  }
+  const url = attempt ? `${src}${src.includes("?") ? "&" : "?"}r=${attempt}` : src;
   return (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img
-      src={src}
-      alt=""
-      loading="lazy"
-      onClick={() => viewer?.open(m)}
-      // `block` so caption + time flow below, not next to the image baseline.
-      // max-h-80 caps a portrait shot; max-w-full lets the bubble's own
-      // max-w (~400px) drive the landscape upper bound. h-auto/w-auto keep
-      // the natural aspect ratio inside those clamps.
-      className="block rounded-md mb-1 h-auto w-auto max-h-80 max-w-full object-contain cursor-pointer"
-    />
+    <div
+      className={clsx(
+        "relative mb-1",
+        state === "loading" && "h-[260px] w-[260px] max-w-full rounded-md bg-black/10"
+      )}
+    >
+      {state === "loading" && (
+        <span className="absolute inset-0 flex items-center justify-center">
+          <span className="h-11 w-11 rounded-full border-[3px] border-white/80 border-t-transparent animate-spin" />
+        </span>
+      )}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={url}
+        alt=""
+        loading="lazy"
+        onLoad={() => setState("ok")}
+        onError={() => {
+          if (autoRetries.current < 2) {
+            autoRetries.current += 1;
+            window.setTimeout(() => setAttempt((a) => a + 1), 1500 * autoRetries.current);
+          } else {
+            setState("error");
+          }
+        }}
+        onClick={() => viewer?.open(m)}
+        // `block` so caption + time flow below, not next to the image baseline.
+        // max-h-80 caps a portrait shot; max-w-full lets the bubble's own
+        // max-w (~400px) drive the landscape upper bound. h-auto/w-auto keep
+        // the natural aspect ratio inside those clamps.
+        className={clsx(
+          "block rounded-md h-auto w-auto max-h-80 max-w-full object-contain cursor-pointer",
+          state === "loading" && "absolute inset-0 opacity-0"
+        )}
+      />
+    </div>
   );
 }
 
@@ -5271,11 +5620,14 @@ function AlbumBubble({
   me,
   grouped,
   sessionId,
+  indent = false,
 }: {
   items: Message[];
   me: boolean;
   grouped: boolean;
   sessionId: string;
+  /** Incoming in a group: line up with the bubbles beside the avatar gutter. */
+  indent?: boolean;
 }) {
   const n = items.length;
   const tiles = items.slice(0, 4);
@@ -5285,7 +5637,8 @@ function AlbumBubble({
       className={clsx(
         "flex px-1 sm:px-2",
         me ? "justify-end" : "justify-start",
-        grouped ? "mt-0.5" : "mt-2"
+        grouped ? "mt-0.5" : "mt-2",
+        indent && "ml-[34px]"
       )}
     >
       <div className="grid grid-cols-2 gap-0.5 w-full max-w-[320px] rounded-lg overflow-hidden">

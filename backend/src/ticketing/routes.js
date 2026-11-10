@@ -5,10 +5,10 @@
 //   GET    /config                       { enabled, canAdmin, canWrite }
 //
 // Tickets — everyone signed in reads; admin + operator write:
-//   GET    /tickets?tab=mine|open|waiting|overdue|done&q=&priority=&category=&openedBy=&closedBy=&tagId=&source=&from=&to=
+//   GET    /tickets?tab=mine|tagged|open|waiting|overdue|done&q=&priority=&category=&openedBy=&closedBy=&tagId=&source=&from=&to=
 //          { tickets, limited } — from/to (epoch ms, from inclusive, to exclusive)
 //          apply to the done tab only (by closed time); open tabs show everything
-//   GET    /tickets/summary?dayStart=&from=&to=   stats row + tab counts (`mine` = sidebar badge)
+//   GET    /tickets/summary?dayStart=&from=&to=   stats row + tab counts (`openNow` = sidebar badge)
 //   GET    /tickets/filter-options       { users, closers, tags } for the "Opened by", "Closed by" and "Tag" filters
 //   GET    /tickets/by-employee?from=&to=   { counts: [{ userId, done, pending }] }: done = tickets the
 //          person closed (closed time in from/to, epoch ms), pending = their own tickets not done
@@ -16,7 +16,8 @@
 //   POST   /tickets                      New ticket form, or { chatId, messageId } (chat menu)
 //   PATCH  /tickets/:id                  { status?, closeReason?, priority?, category? }
 //                                        closing: any writer; reopening: the owner, whoever closed it, or an admin
-//   POST   /tickets/:id/notes            { body }
+//   POST   /tickets/:id/notes            { body, mentions?: [{ userId }] }; each mentioned teammate
+//                                        (not the writer) gets `ticket:mention` in their user:<id> room
 //   POST   /tickets/:id/messages         { chatId, messageId, reopen? } "Attach to ticket" (chat menu):
 //                                        a client message onto a ticket of the same Group tag
 //   GET    /picker/groups                tagged groups (New ticket)
@@ -224,9 +225,28 @@ router.post(
   requireCsrf(),
   asyncRoute(async (req, res) => {
     const id = parseId(req.params.id, "ticket");
-    if (!(await addNote(req.companySessionId, id, req.user.id, req.body?.body))) return ticketNotFound(res);
+    const out = await addNote(req.companySessionId, id, req.user.id, req.body?.body, req.body?.mentions);
+    if (!out) return ticketNotFound(res);
     res.status(201).json(await ticketDetail(req.companySessionId, id));
     changed(req, [id]);
+    // A teammate @mentioned in the note hears about it in their own room only.
+    // The client alerts like a chat-note mention (sound + desktop card); this
+    // module never reaches the push / FCM fan-out.
+    const io = req.app.get("io");
+    const preview = out.body.length > 140 ? `${out.body.slice(0, 140)}…` : out.body;
+    for (const m of out.mentions) {
+      if (m.userId === req.user.id) continue;
+      io?.to(`user:${m.userId}`).emit("ticket:mention", {
+        sessionId: req.companySessionId,
+        ticketId: id,
+        ticketNo: out.ticketNo,
+        subject: out.subject,
+        fromUserId: req.user.id,
+        fromUserName: out.authorName,
+        preview,
+        ts: out.at,
+      });
+    }
   })
 );
 

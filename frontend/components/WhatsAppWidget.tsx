@@ -148,6 +148,16 @@ export default function WhatsAppWidget() {
       toast.error("Couldn't open that chat. Try again.");
     }
   }, []);
+  // A person tapped in a reaction's "who reacted" sheet: their chat + Contact
+  // info. Already in their chat (a 1:1 reaction) → just the Contact info: no
+  // chat switch happens, so the switch effect below wouldn't open it.
+  const openContact = useCallback(
+    (jid: string) => {
+      if (jid === activeChatId) setContactInfoOpen(true);
+      else void openMemberChat(jid, true);
+    },
+    [activeChatId, openMemberChat]
+  );
   // In-chat message search. `searchJumpRef` is filled by ChatPanel with its
   // own scroll-to-message function, so the panel can drive the thread without
   // this component holding any message state.
@@ -574,7 +584,7 @@ export default function WhatsAppWidget() {
                     hoists that same token onto the bar so the ring traces the
                     real control, magnifier included.
                   */}
-                  <div className="flex-1 min-w-0 flex items-center bg-wa-header rounded-lg px-3 gap-2 focus-within:shadow-[var(--focus-ring)] transition-shadow">
+                  <div className="flex-1 min-w-0 flex items-center bg-wa-header rounded-lg light:rounded-full px-3 gap-2 focus-within:shadow-[var(--focus-ring)] transition-shadow">
                     <Search size={16} className="text-wa-text-muted" />
                     <input
                       ref={filterInputRef}
@@ -733,7 +743,7 @@ export default function WhatsAppWidget() {
             >
               {activeChat ? (
                 <>
-                  <div className="h-[60px] px-2 sm:px-3 flex items-center gap-2 bg-wa-header border-b border-wa-divider sticky top-0 z-10">
+                  <div className="h-[60px] px-2 sm:px-3 flex items-center gap-2 bg-wa-header light:bg-wa-panel border-b border-wa-divider sticky top-0 z-10">
                     <button
                       onClick={() => setActiveChatId(null)}
                       className="min-w-11 min-h-11 inline-flex items-center justify-center rounded-full text-wa-text-muted hover:bg-wa-hover hover:text-wa-text transition-colors"
@@ -811,6 +821,7 @@ export default function WhatsAppWidget() {
                         setActiveChatId(chatId);
                         setFocusMessage({ chatId, messageId });
                       }}
+                      onOpenContact={openContact}
                     />
                     {searchOpen ? (
                       <MessageSearchPanel

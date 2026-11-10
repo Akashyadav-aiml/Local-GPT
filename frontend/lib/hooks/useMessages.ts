@@ -184,6 +184,10 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
   const rt = useRealtime();
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(false);
+  // The chat whose first REST load has finished (success or failure). Until
+  // it matches the open chat, an empty list means "not loaded yet", not
+  // "no messages" — the panel shows its skeleton instead.
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const keyRef = useRef<string | null>(null);
   keyRef.current = sessionId && chatId ? `${sessionId}::${chatId}` : null;
@@ -232,6 +236,7 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
       if (isFirstLoad && mountedRef.current && keyRef.current === myKey) {
         setLoading(false);
       }
+      if (mountedRef.current && keyRef.current === myKey) setLoadedKey(myKey);
     }
   }, [sessionId, chatId]);
 
@@ -526,6 +531,7 @@ export function useMessages(sessionId: string | null, chatId: string | null) {
   return {
     messages,
     loading,
+    ready: loadedKey !== null && loadedKey === keyRef.current,
     connection: rt?.state ?? "disconnected",
     refetch,
     loadOlder,

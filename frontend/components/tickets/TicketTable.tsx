@@ -3,7 +3,7 @@
 import clsx from "clsx";
 
 import { TagPill } from "@/components/ticketing/TagPill";
-import { PriorityPill, StatusPill } from "@/components/tickets/TicketBits";
+import { HOVER_WASH, PriorityPill, StatusPill } from "@/components/tickets/TicketBits";
 import { useSelfDigits } from "@/lib/company-session";
 import { prettifyMediaMarker, renderMentionedText } from "@/lib/sender";
 import { CHANNEL_LABEL, type Ticket } from "@/lib/ticketing";
@@ -63,7 +63,7 @@ export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (i
               <tr
                 key={t.id}
                 onClick={() => onOpen(t.id)}
-                className="cursor-pointer hover:bg-bg-elevated transition-colors focus-within:bg-bg-elevated"
+                className={clsx("cursor-pointer transition-colors focus-within:bg-bg-elevated", HOVER_WASH)}
               >
                 <td className={clsx(TD, "whitespace-nowrap")}>
                   <button
@@ -111,7 +111,7 @@ export function TicketTable({ tickets, onOpen }: { tickets: Ticket[]; onOpen: (i
             <button
               type="button"
               onClick={() => onOpen(t.id)}
-              className="w-full text-left rounded-xl bg-bg-surface border border-border-subtle px-3.5 py-3 hover:bg-bg-elevated transition-colors"
+              className={clsx("w-full text-left rounded-xl bg-bg-surface border border-border-subtle px-3.5 py-3 transition-colors", HOVER_WASH)}
             >
               <div className="flex items-center gap-2 min-w-0">
                 <span className="font-semibold tabular-nums text-text-primary">{t.key}</span>

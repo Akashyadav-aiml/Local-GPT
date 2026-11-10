@@ -2,5 +2,7 @@ node_modules
 .next
 .next-build
 .next-prev
+.next-run
+.next-verify
 .env*.local
 *.log

@@ -26,6 +26,20 @@ function isGroupChat(chatId: string | null): chatId is string {
   return !!chatId && chatId.endsWith("@g.us");
 }
 
+/** Picker key of WhatsApp's "@all" (tags every group member). */
+export const MENTION_ALL_KEY = "all";
+
+// "@all" heads the group picker. No JID: the backend sees the "@all" word in
+// a group text and sets WhatsApp's mention-everyone flag itself. Being in the
+// candidate list also puts "all" in `nameSet`, so bubbles highlight "@all".
+const MENTION_ALL: MentionCandidate = {
+  key: MENTION_ALL_KEY,
+  displayName: "all",
+  subtitle: "Mention everyone in this group",
+  photoUrl: null,
+  searchText: "everyone",
+};
+
 function toCandidate(p: GroupMember): MentionCandidate | null {
   const name = p.displayName || (p.phoneNumber ? `+${p.phoneNumber}` : null);
   if (!name) return null; // can't @ a nameless member
@@ -61,11 +75,14 @@ export function useGroupParticipants(chatId: string | null) {
       .then((list) => {
         if (!alive) return;
         const arr = Array.isArray(list) ? list : [];
-        setRows(arr.map(toCandidate).filter((c): c is MentionCandidate => !!c));
+        setRows([MENTION_ALL, ...arr.map(toCandidate).filter((c): c is MentionCandidate => !!c)]);
         setReady(true);
       })
       .catch(() => {
-        if (alive) setReady(true); // fail-soft: empty picker, never throws
+        // Fail-soft: members unknown, but "@all" needs none.
+        if (!alive) return;
+        setRows([MENTION_ALL]);
+        setReady(true);
       });
     return () => {
       alive = false;

@@ -54,21 +54,22 @@ const TOP_NAV: NavItem[] = [
   { href: "/credentials", label: "Credentials", icon: Lock, visible: canAccessCredentials },
   { href: "/meetings", label: "Meetings", icon: CalendarClock },
   { href: "/employees", label: "Employees", icon: Users },
-  // WhatsApp tickets (docs/ticketing-plan.md). Badge: my open tickets.
+  // WhatsApp tickets (docs/ticketing-plan.md). Badge: every open ticket, for everyone.
   { href: "/tickets", label: "Tickets", icon: Ticket, requiresTicketing: true },
 ];
 
 const TICKET_POLL_MS = 60_000;
 
-// My open tickets, for the Tickets badge. Refreshed on a timer, when the tab
+// Every not-done ticket (the Open now tile), for the Tickets badge, shown to
+// every employee whoever opened the ticket. Refreshed on a timer, when the tab
 // is shown again, on navigation, after a change in this tab
 // (TICKETS_CHANGED_EVENT) and on the server's `ticketing:changed`.
 function useTicketBadge(path: string, on: boolean) {
-  const [mine, setMine] = useState(0);
+  const [open, setOpen] = useState(0);
   const load = useCallback(() => {
     if (!on || document.hidden) return;
     getTicketCounts()
-      .then((c) => setMine(c.mine))
+      .then((c) => setOpen(c.openNow))
       .catch(() => {});
   }, [on]);
   useEffect(() => {
@@ -91,7 +92,7 @@ function useTicketBadge(path: string, on: boolean) {
     },
     [load]
   );
-  return mine;
+  return open;
 }
 // Everything else is pinned to the bottom of the sidebar.
 // Chat Tags (/admin/tags) and Canned Replies (/settings/canned-replies) are
@@ -149,7 +150,7 @@ export function Sidebar({
   const { unreadTotal } = useNotifications();
   const unreadLabel = unreadTotal > 99 ? "99+" : String(unreadTotal);
   const ticketingOn = useTicketingEnabled();
-  const myTickets = useTicketBadge(path, ticketingOn);
+  const openTickets = useTicketBadge(path, ticketingOn);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -197,7 +198,7 @@ export function Sidebar({
       >
         <span className="relative shrink-0">
           <MessageSquare
-            size={18}
+            size={22}
             strokeWidth={waActive ? 2.2 : 1.8}
           />
           {/* Collapsed rail: dot anchored to the icon since the label/count
@@ -231,10 +232,10 @@ export function Sidebar({
   function navLink(it: NavItem) {
     const Icon = it.icon;
     const active = isActive(it);
-    const count = it.href === "/tickets" ? myTickets : 0;
+    const count = it.href === "/tickets" ? openTickets : 0;
     const countLabel = count > 99 ? "99+" : String(count);
     const countCls = "bg-text-accent text-bg-base";
-    const countTitle = count > 0 ? `${count} open ticket${count === 1 ? "" : "s"} of yours` : undefined;
+    const countTitle = count > 0 ? `${count} open ticket${count === 1 ? "" : "s"}` : undefined;
     return (
       <Link
         key={it.href}
@@ -250,7 +251,7 @@ export function Sidebar({
         )}
       >
         <span className="relative shrink-0">
-          <Icon size={18} strokeWidth={active ? 2.2 : 1.8} />
+          <Icon size={22} strokeWidth={active ? 2.2 : 1.8} />
           {collapsed && count > 0 && (
             <span
               className={clsx(
@@ -301,7 +302,7 @@ export function Sidebar({
             : "text-text-secondary hover:bg-bg-elevated hover:text-text-primary",
         )}
       >
-        <Settings size={18} strokeWidth={settingsActive ? 2.2 : 1.8} className="shrink-0" />
+        <Settings size={22} strokeWidth={settingsActive ? 2.2 : 1.8} className="shrink-0" />
         {!collapsed && <span className="truncate">Settings</span>}
         {!collapsed && (
           <ChevronDown

@@ -32,6 +32,7 @@ import {
   useState,
 } from "react";
 import { useRouter } from "next/navigation";
+import { toast } from "sonner";
 
 import { getJSON, patchJSON, postForm, deleteJSON, mediaUrl } from "@/lib/api";
 import { useSocketEvent, useOnReconnect, useRealtime } from "@/lib/realtime";
@@ -44,6 +45,7 @@ import { useCompanySession } from "@/lib/company-session";
 import { useAuth } from "@/components/AuthGate";
 import { getMyPresence, type PresenceStatus, type PresenceBroadcast } from "@/lib/presence";
 import type { Chat } from "@/lib/types";
+import { OPEN_TICKET_NOTES_EVENT, ticketNotesHref } from "@/lib/ticketing";
 
 export type NotificationSettings = {
   soundEnabled: boolean;
@@ -99,6 +101,19 @@ type ChatMentionPayload = {
   sessionId?: string;
   chatId: string;
   messageId: string | null;
+  fromUserId: number;
+  fromUserName: string | null;
+  preview: string;
+  ts: number;
+};
+
+// Teammate @mention in a ticket's internal note (ticketing/routes.js), sent to
+// the mentioned user's room only. Independent of the paths above.
+type TicketMentionPayload = {
+  sessionId?: string;
+  ticketId: number;
+  ticketNo: string;
+  subject: string;
   fromUserId: number;
   fromUserName: string | null;
   preview: string;
@@ -648,6 +663,44 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       messageId: payload.messageId,
       suppressed: offline || muted || quiet || reading,
     });
+  });
+
+  // ----- teammate @mention in a ticket note -----
+  // A card that stays until dismissed (desktop alerts are often off, and the
+  // Android app has none), plus the chime and desktop alert under the same
+  // do-not-disturb rules as a chat-note mention. Offline = no alert at all.
+  useSocketEvent<TicketMentionPayload>("ticket:mention", (payload) => {
+    if (!payload || !user) return;
+    const s = settingsRef.current;
+    if (!s) return;
+    if (presenceStatusRef.current === "offline") return;
+
+    const muted = isMuted(s);
+    const quiet = inQuietHours(s.quietHoursStart, s.quietHoursEnd);
+    const from = payload.fromUserName || "A teammate";
+    const open = () => {
+      if (window.location.pathname === "/tickets") {
+        window.dispatchEvent(new CustomEvent(OPEN_TICKET_NOTES_EVENT, { detail: payload.ticketId }));
+      } else {
+        router.push(ticketNotesHref(payload.ticketId));
+      }
+    };
+
+    toast(`${from} tagged you on ${payload.ticketNo}`, {
+      id: `ticket-mention:${payload.ticketId}`,
+      description: payload.preview || payload.subject,
+      duration: Infinity,
+      action: { label: "Open", onClick: open },
+    });
+    if (s.soundEnabled && !muted && !quiet) notificationSound.play();
+    if (s.desktopEnabled && notificationDesktop.permission === "granted" && !muted && !quiet) {
+      notificationDesktop.show({
+        title: `You were tagged on ${payload.ticketNo}`,
+        body: `${from}: ${payload.preview || payload.subject}`.trim(),
+        tag: `ticket-mention:${payload.ticketId}`,
+        onClick: open,
+      });
+    }
   });
 
   const setActiveChatId = useCallback(

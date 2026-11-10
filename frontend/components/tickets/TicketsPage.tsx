@@ -16,11 +16,13 @@ import {
 } from "@/components/tickets/TicketDateRange";
 import { TicketDrawer } from "@/components/tickets/TicketDrawer";
 import { TicketFilters } from "@/components/tickets/TicketFilters";
+import { HOVER_WASH, SELECTED_WASH } from "@/components/tickets/TicketBits";
 import { TicketStats } from "@/components/tickets/TicketStats";
 import { TicketTable, TicketTableSkeleton } from "@/components/tickets/TicketTable";
 import { apiFailure } from "@/lib/employees";
 import { useSocketEvent } from "@/lib/realtime";
 import {
+  OPEN_TICKET_NOTES_EVENT,
   TICKETS_CHANGED_EVENT,
   getTicketCounts,
   getTicketingConfig,
@@ -37,6 +39,7 @@ import {
 const TABS: { tab: TicketTab; label: string }[] = [
   { tab: "open", label: "All open" },
   { tab: "mine", label: "My open" },
+  { tab: "tagged", label: "Tagged me" },
   { tab: "waiting", label: "Waiting" },
   { tab: "overdue", label: "Overdue" },
   { tab: "done", label: "Done" },
@@ -44,8 +47,9 @@ const TABS: { tab: TicketTab; label: string }[] = [
 
 const EMPTY: Record<TicketTab, string> = {
   mine: "You have no open tickets.",
+  tagged: "Nobody has tagged you on an open ticket.",
   open: "No open tickets.",
-  waiting: "No tickets are waiting on the client or finance.",
+  waiting: "No tickets are waiting on the client.",
   overdue: "Nothing is past its SLA.",
   done: "No tickets closed",
 };
@@ -64,6 +68,8 @@ export default function TicketsPage() {
   const [summary, setSummary] = useState<TicketSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
+  // Opened from a tag alert: the panel starts on its Notes tab.
+  const [openOnNotes, setOpenOnNotes] = useState(false);
   const [creating, setCreating] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
@@ -94,6 +100,32 @@ export default function TicketsPage() {
     const id = window.setTimeout(() => setQ(search.trim()), 300);
     return () => window.clearTimeout(id);
   }, [search]);
+
+  // A tag alert opens its ticket on the Notes tab, where the tag is:
+  // `?ticket=<id>` when the page loads (read once, then dropped from the URL),
+  // or OPEN_TICKET_NOTES_EVENT when the page is already showing. Runs before
+  // the Employees deep link below reads the URL.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const linked = Number(params.get("ticket"));
+    if (params.has("ticket")) {
+      if (Number.isInteger(linked) && linked > 0) {
+        setOpenOnNotes(true);
+        setOpenId(linked);
+      }
+      params.delete("ticket");
+      const rest = params.toString();
+      window.history.replaceState(null, "", rest ? `${window.location.pathname}?${rest}` : window.location.pathname);
+    }
+    function onOpen(e: Event) {
+      const ticketId = Number((e as CustomEvent<number>).detail);
+      if (!Number.isInteger(ticketId) || ticketId <= 0) return;
+      setOpenOnNotes(true);
+      setOpenId(ticketId);
+    }
+    window.addEventListener(OPEN_TICKET_NOTES_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_TICKET_NOTES_EVENT, onOpen);
+  }, []);
 
   // Deep link from the Employees page: `?openedBy=<userId>&tab=open` (their
   // pending tickets) or `?closedBy=<userId>&tab=done[&range=today|7d|30d|all|custom[&from=&to=]]`
@@ -134,8 +166,24 @@ export default function TicketsPage() {
   }, []);
 
   const seq = useRef(0);
+  // Which view the rows on screen belong to. A tap that changes the view
+  // (tab, stat tile, filter, search, Done's dates) shows the skeleton until
+  // its own rows arrive, so stale rows never pose as the new answer; a
+  // background refresh of the same view (socket, minute tick) keeps the rows.
+  const viewKey = JSON.stringify([
+    tab,
+    q,
+    priority,
+    openedBy,
+    tab === "done" ? closedBy : null,
+    tagId,
+    source,
+    tab === "done" ? range : null,
+  ]);
+  const [shownKey, setShownKey] = useState<string | null>(null);
   const load = useCallback(async () => {
     const mySeq = ++seq.current;
+    const key = viewKey;
     try {
       const [list, s] = await Promise.all([
         listTickets(tab, {
@@ -153,12 +201,13 @@ export default function TicketsPage() {
       setTickets(list.tickets);
       setLimited(list.limited);
       setSummary(s);
+      setShownKey(key);
       setError(null);
     } catch (e) {
       if (mySeq !== seq.current) return;
       setError(apiFailure(e, "Couldn't load the tickets.").message);
     }
-  }, [tab, q, priority, openedBy, closedBy, tagId, source, range, dayStart]);
+  }, [tab, q, priority, openedBy, closedBy, tagId, source, range, dayStart, viewKey]);
 
   const loadOptions = useCallback(() => {
     getTicketFilterOptions()
@@ -184,10 +233,8 @@ export default function TicketsPage() {
     void load();
   }, [enabled, load]);
 
-  // A new tab shows the skeleton; filter changes keep the old rows until the new ones arrive.
   function chooseTab(t: TicketTab) {
     if (t === tab) return;
-    setTickets(null);
     setLimited(false);
     setTab(t);
   }
@@ -258,7 +305,19 @@ export default function TicketsPage() {
           )}
         </div>
 
-        <TicketStats summary={summary} />
+        <TicketStats
+          summary={summary}
+          // A tile counts every ticket, so it is "showing" only when the list
+          // is unfiltered (and, for Closed today, on Done with today's range).
+          active={!filtered && (tab !== "done" || preset === "today") ? tab : null}
+          onPick={(t) => {
+            // Show exactly the tickets the tile counts: no filters, and Done
+            // limited to today.
+            clearFilters();
+            if (t === "done") setPreset("today");
+            chooseTab(t);
+          }}
+        />
 
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="max-w-full overflow-x-auto">
@@ -275,7 +334,7 @@ export default function TicketsPage() {
                     onClick={() => chooseTab(t.tab)}
                     className={clsx(
                       "px-2.5 sm:px-3 py-1.5 rounded-md text-sm font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap",
-                      active ? "bg-bg-elevated text-text-primary" : "text-text-tertiary hover:text-text-primary"
+                      active ? clsx(SELECTED_WASH, "text-text-primary") : clsx("text-text-tertiary hover:text-text-primary", HOVER_WASH)
                     )}
                   >
                     {t.label}
@@ -327,27 +386,37 @@ export default function TicketsPage() {
           </div>
         )}
 
-        {tab === "done" && limited && (
+        {tab === "done" && limited && shownKey === viewKey && (
           <p className="text-xs text-text-tertiary">Showing the latest 200. Narrow the dates or filters to see older ones.</p>
         )}
 
-        {!tickets ? (
+        {!tickets || (shownKey !== viewKey && !error) ? (
           !error && <TicketTableSkeleton />
         ) : tickets.length === 0 ? (
           <div className="rounded-xl bg-bg-surface border border-border-subtle px-6 py-12 text-center text-sm text-text-tertiary">
             {emptyText}
           </div>
         ) : (
-          <TicketTable tickets={tickets} onOpen={setOpenId} />
+          <TicketTable
+            tickets={tickets}
+            onOpen={(id) => {
+              setOpenOnNotes(false);
+              setOpenId(id);
+            }}
+          />
         )}
       </div>
 
       {openId != null && (
         <TicketDrawer
-          key={openId}
+          key={`${openId}-${openOnNotes}`}
           id={openId}
+          initialTab={openOnNotes ? "notes" : "message"}
           canWrite={canWrite}
-          onClose={() => setOpenId(null)}
+          onClose={() => {
+            setOpenId(null);
+            setOpenOnNotes(false);
+          }}
           onChanged={reloadSoon}
         />
       )}

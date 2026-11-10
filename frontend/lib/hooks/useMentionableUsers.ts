@@ -96,9 +96,9 @@ async function loadOnce(): Promise<MentionCandidate[]> {
 }
 
 /**
- * Full enabled-portal roster. Kept for completeness; the live pickers use the
- * chat-scoped (`useChatMembers`) or group-participant (`useGroupParticipants`)
- * variants. `ready` flips true once the roster has loaded.
+ * Full enabled-portal roster: the ticket note picker (TicketNoteForm). The
+ * chat's Internal Notes use the chat-scoped `useChatMembers`, the composer
+ * `useGroupParticipants`. `ready` flips true once the roster has loaded.
  */
 export function useMentionableUsers() {
   const [rows, setRows] = useState<MentionCandidate[]>(_cache || []);

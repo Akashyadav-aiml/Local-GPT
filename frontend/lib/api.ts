@@ -269,6 +269,16 @@ export function lazyMediaUrl(
 ) {
   // sessionId arg kept for back-compat; the shared inbox derives the
   // company session server-side. Path is now company-relative.
-  const qs = download ? "?download=1" : "";
+  // A download carries the browser's time zone so the server can name a
+  // photo like WhatsApp does ("WhatsApp Image <date> at <time>.jpeg").
+  const qs = download ? `?download=1&tz=${encodeURIComponent(browserTimeZone())}` : "";
   return `${API}/api/wa/company/media/${encodeURIComponent(chatId)}/${encodeURIComponent(msgId)}${qs}`;
+}
+
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
 }

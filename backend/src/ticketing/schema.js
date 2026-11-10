@@ -29,7 +29,9 @@ import { pool } from "../../db.js";
 
 const SKIP_DB = process.env.SKIP_DB === "1";
 
-export const STATUSES = ["open", "waiting_client", "waiting_finance", "done"];
+// "waiting_finance" (Waiting on finance) was retired on 2026-11-10; boot moves
+// any such ticket back to open (retireWaitingFinance below).
+export const STATUSES = ["open", "waiting_client", "done"];
 export const PRIORITIES = ["urgent", "high", "normal", "low"];
 export const SOURCES = ["chat", "manual"];
 export const CHANNELS = ["phone", "email", "tagged_group", "internal"];
@@ -155,6 +157,8 @@ async function migrate(db) {
       ADD COLUMN IF NOT EXISTS to_value    TEXT,
       ADD COLUMN IF NOT EXISTS note        TEXT,
       DROP CONSTRAINT IF EXISTS ticket_events_kind_chk;
+    -- Teammates @mentioned in the note (2026-11-10): [{ userId, displayName }], null when none.
+    ALTER TABLE ticket_notes ADD COLUMN IF NOT EXISTS mentions JSONB;
     CREATE TABLE IF NOT EXISTS ticket_messages (
       session_id  TEXT NOT NULL,
       chat_id     TEXT NOT NULL,
@@ -261,6 +265,8 @@ async function migrate(db) {
       WHERE t.subject IS NULL`
   );
 
+  await retireWaitingFinance(db);
+
   // ---- v2 constraints and indexes
   await db.query(`
     ALTER TABLE tickets
@@ -285,6 +291,7 @@ async function migrate(db) {
     CREATE INDEX IF NOT EXISTS ix_tickets_group ON tickets (session_id, chat_id);
     CREATE INDEX IF NOT EXISTS ix_tickets_client ON tickets (session_id, chat_id, source_sender) WHERE status <> 'done';
     CREATE UNIQUE INDEX IF NOT EXISTS ux_ticket_events_sla ON ticket_events (ticket_id) WHERE kind = 'sla_breached';
+    CREATE INDEX IF NOT EXISTS ix_ticket_notes_mentions ON ticket_notes USING GIN (mentions jsonb_path_ops);
   `);
 
   if (seedCategories) {
@@ -292,4 +299,21 @@ async function migrate(db) {
       DEFAULT_CATEGORIES,
     ]);
   }
+}
+
+// Waiting on finance was removed on 2026-11-10. A ticket still in it goes back
+// to open (the team is still on it) with one system status_changed event, so
+// its timeline says why. Runs before tickets_status_chk is re-added, which no
+// longer allows the value; a second run finds nothing.
+async function retireWaitingFinance(db) {
+  await db.query(
+    `WITH moved AS (
+       UPDATE tickets SET status = 'open', updated_at = $1
+        WHERE status = 'waiting_finance'
+       RETURNING id, session_id
+     )
+     INSERT INTO ticket_events (ticket_id, session_id, user_id, kind, from_value, to_value, note, created_at)
+     SELECT id, session_id, NULL, 'status_changed', 'waiting_finance', 'open', 'status_retired', $1 FROM moved`,
+    [Date.now()]
+  );
 }

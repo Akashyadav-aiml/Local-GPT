@@ -2,7 +2,7 @@
 
 import clsx from "clsx";
 
-import { dayStartOf } from "@/components/tickets/TicketBits";
+import { HOVER_WASH, dayStartOf } from "@/components/tickets/TicketBits";
 import type { TicketRange } from "@/lib/ticketing";
 
 export type RangePreset = "today" | "7d" | "30d" | "all" | "custom";
@@ -100,7 +100,7 @@ export function TicketDateRange({
               "px-3 py-1.5 rounded-md border text-xs font-medium transition-colors",
               value === p.value
                 ? "text-text-accent bg-[color-mix(in_srgb,var(--text-accent)_12%,transparent)] border-[color-mix(in_srgb,var(--text-accent)_45%,transparent)] font-semibold"
-                : "bg-bg-surface border-border-subtle text-text-secondary hover:bg-bg-elevated hover:text-text-primary"
+                : clsx("bg-bg-surface border-border-subtle text-text-secondary hover:text-text-primary", HOVER_WASH)
             )}
           >
             {p.label}

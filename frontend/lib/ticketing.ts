@@ -26,14 +26,14 @@ export type TicketingConfig = { enabled: boolean; canAdmin: boolean; canWrite: b
 
 // ---------- tickets ----------
 
-export type TicketStatus = "open" | "waiting_client" | "waiting_finance" | "done";
+export type TicketStatus = "open" | "waiting_client" | "done";
 export type TicketPriority = "urgent" | "high" | "normal" | "low";
 /** How a manual ticket came in; null on chat tickets. */
 export type TicketChannel = "phone" | "email" | "tagged_group" | "internal";
 /** manual = Open ticket in the chat menu or the New ticket form; chat = opened by a "checking" reply (before 2026-11-09). */
 export type TicketSource = "chat" | "manual";
 export type TicketCloseReason = "done" | "not_a_ticket";
-export type TicketTab = "mine" | "open" | "waiting" | "overdue" | "done";
+export type TicketTab = "mine" | "tagged" | "open" | "waiting" | "overdue" | "done";
 export type TicketEventType =
   | "opened"
   | "status_changed"
@@ -135,7 +135,22 @@ export function chatMessageHref(chatId: string, messageId: string): string {
   return `/whatsapp?chat=${encodeURIComponent(chatId)}&msg=${encodeURIComponent(messageId)}`;
 }
 
-export type TicketNote = { id: number; body: string; authorId: number | null; authorName: string | null; at: number };
+/** The Tickets page with this ticket's panel open on its Notes tab (TicketsPage reads `?ticket=`). */
+export function ticketNotesHref(id: number): string {
+  return `/tickets?ticket=${id}`;
+}
+/** Opens a ticket's panel on its Notes tab on a Tickets page that is already showing (detail = ticket id). */
+export const OPEN_TICKET_NOTES_EVENT = "ticketing:open-ticket-notes";
+
+/** `mentions` = the teammates @tagged in the note (server-checked), null when none. */
+export type TicketNote = {
+  id: number;
+  body: string;
+  mentions: { userId: number; displayName: string }[] | null;
+  authorId: number | null;
+  authorName: string | null;
+  at: number;
+};
 /** events newest first; messages and notes oldest first. */
 export type TicketDetail = { ticket: Ticket; events: TicketEvent[]; messages: TicketMessage[]; notes: TicketNote[] };
 
@@ -165,10 +180,10 @@ export type TicketList = { tickets: Ticket[]; /** Done: more than the latest 200
 export type TicketSummary = {
   openNow: number;
   pastSla: number;
-  /** waiting_client + waiting_finance */
+  /** waiting_client */
   waiting: number;
   closedToday: number;
-  /** My not-done tickets (the sidebar badge). */
+  /** My not-done tickets. */
   mine: number;
   tabs: Record<TicketTab, number>;
 };
@@ -229,15 +244,16 @@ export type TicketSla = Record<TicketPriority, number>;
 export type TicketSettings = { categories: string[]; sla: TicketSla };
 
 // Labels (plain data; components own the styling).
-export const STATUSES: TicketStatus[] = ["open", "waiting_client", "waiting_finance", "done"];
+export const STATUSES: TicketStatus[] = ["open", "waiting_client", "done"];
 export const PRIORITIES: TicketPriority[] = ["urgent", "high", "normal", "low"];
 export const CHANNELS: TicketChannel[] = ["phone", "email", "tagged_group", "internal"];
 export const STATUS_LABEL: Record<TicketStatus, string> = {
   open: "Open",
   waiting_client: "Waiting on client",
-  waiting_finance: "Waiting on finance",
   done: "Done",
 };
+/** Statuses no longer offered (removed 2026-11-10) that old timeline events still name. */
+export const RETIRED_STATUS_LABEL: Record<string, string> = { waiting_finance: "Waiting on finance" };
 export const PRIORITY_LABEL: Record<TicketPriority, string> = { urgent: "Urgent", high: "High", normal: "Normal", low: "Low" };
 export const CHANNEL_LABEL: Record<TicketChannel, string> = {
   phone: "Phone call",
@@ -292,7 +308,7 @@ export function listTickets(tab: TicketTab, filters: TicketFilters = {}) {
 
 /**
  * GET /tickets/summary. `dayStart` = the browser's local midnight
- * (closedToday); `from`/`to` only affect `tabs.done`. No args = the sidebar badge (`.mine`).
+ * (closedToday); `from`/`to` only affect `tabs.done`. No args = the sidebar badge (`.openNow`).
  */
 export function getTicketCounts(opts: { dayStart?: number } & Partial<TicketRange> = {}) {
   const path = `/api/ticketing/tickets/summary${query({ dayStart: opts.dayStart, from: opts.from, to: opts.to })}`;
@@ -374,8 +390,9 @@ export function updateTicket(id: number, patch: TicketPatch) {
   return patchJSON<TicketDetail>(`/api/ticketing/tickets/${id}`, patch);
 }
 
-export function addTicketNote(id: number, body: string) {
-  return postJSON<TicketDetail>(`/api/ticketing/tickets/${id}/notes`, { body });
+/** `mentions`: teammates @tagged in the note; each gets a `ticket:mention` alert. */
+export function addTicketNote(id: number, body: string, mentions: { userId: number }[] = []) {
+  return postJSON<TicketDetail>(`/api/ticketing/tickets/${id}/notes`, mentions.length ? { body, mentions } : { body });
 }
 
 export async function listPickerGroups(): Promise<PickerGroup[]> {

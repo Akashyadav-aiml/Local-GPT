@@ -2,6 +2,8 @@
 
 import { Search, X } from "lucide-react";
 
+import { HOVER_WASH } from "@/components/tickets/TicketBits";
+
 import {
   PRIORITIES,
   PRIORITY_LABEL,
@@ -143,7 +145,7 @@ export function TicketFilters({
           <button
             type="button"
             onClick={onClear}
-            className="inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-md text-sm text-text-tertiary hover:text-text-primary hover:bg-bg-elevated transition-colors"
+            className={`inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-md text-sm text-text-tertiary hover:text-text-primary transition-colors ${HOVER_WASH}`}
           >
             <X size={14} aria-hidden /> Clear filters
           </button>

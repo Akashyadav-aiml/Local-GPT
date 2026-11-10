@@ -9,6 +9,8 @@ import { useWaTyping } from "@/lib/hooks/useWaTyping";
 import { useNotifications } from "@/lib/hooks/useNotifications";
 import Avatar from "./Avatar";
 import { useSelfDigits } from "@/lib/company-session";
+import { useDrafts } from "@/lib/drafts";
+import { useAuth } from "./AuthGate";
 
 function PreviewTick({ status }: { status?: number }) {
   if (status === undefined) return null;
@@ -84,6 +86,9 @@ export default function ChatList({
   const { unreadByChat } = useNotifications();
   // Company number, so a tag of it previews as "@You".
   const selfDigits = useSelfDigits();
+  // Unsent composer text per chat (lib/drafts.ts): "Draft: …" like WhatsApp.
+  const { user } = useAuth();
+  const drafts = useDrafts(user?.id);
   return (
     <div className="flex-1 overflow-y-auto overflow-x-hidden bg-wa-panel">
       {chats.length === 0 && (
@@ -98,6 +103,8 @@ export default function ChatList({
           // Per-employee unread for this chat (falls back to the shared count
           // only if the per-user map hasn't seeded yet).
           const unread = unreadByChat.get(c.id) ?? c.unread ?? 0;
+          // Not on the open chat: its draft is right there in the composer.
+          const draft = !active ? drafts[c.id] : undefined;
           return (
             <li key={c.id}>
               <button
@@ -106,7 +113,7 @@ export default function ChatList({
                   else onSelect(c.id);
                 }}
                 className={clsx(
-                  "w-full text-left pl-4 pr-3 py-2.5 min-h-[68px] flex items-center gap-3 overflow-hidden transition-colors active:bg-wa-hover",
+                  "w-full text-left pl-4 pr-3 py-2.5 min-h-[72px] flex items-center gap-3 overflow-hidden transition-colors active:bg-wa-hover",
                   "hover:bg-wa-hover",
                   active && !selectMode ? "bg-wa-header" : "bg-transparent",
                   selectMode && selected && "bg-text-accent/10"
@@ -132,9 +139,9 @@ export default function ChatList({
                   isGroup={c.isGroup}
                   size={48}
                 />
-                <div className="flex-1 min-w-0 border-b border-wa-divider py-2 -my-2">
+                <div className="flex-1 min-w-0 border-b border-wa-divider light:border-transparent py-2 -my-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-[15px] min-w-0 truncate text-wa-text flex items-center gap-1.5">
+                    <span className="text-[16px] min-w-0 truncate text-wa-text flex items-center gap-1.5">
                       {/* Status dot only when not "open" so we don't pollute
                           every row's identity line. */}
                       {status !== "open" && (
@@ -152,7 +159,9 @@ export default function ChatList({
                       <span
                         className={clsx(
                           "text-[12px] shrink-0",
-                          unread ? "text-status-online font-semibold" : "text-wa-text-muted"
+                          unread
+                            ? "text-status-online light:text-[var(--wa-primary)] font-semibold"
+                            : "text-wa-text-muted"
                         )}
                       >
                         {formatTime(c.lastTs)}
@@ -160,9 +169,9 @@ export default function ChatList({
                     ) : null}
                   </div>
                   <div className="flex items-center justify-between mt-0.5 gap-2">
-                    <div className="flex items-center gap-1 min-w-0 flex-1 text-[13.5px] text-wa-text-muted">
+                    <div className="flex items-center gap-1 min-w-0 flex-1 text-[14px] text-wa-text-muted">
                       {waTyping[c.id]?.length ? (
-                        <span className="truncate text-status-online font-medium">
+                        <span className="truncate text-status-online light:text-[var(--wa-primary)] font-medium">
                           {(() => {
                             const list = waTyping[c.id];
                             const verb = list[0].recording
@@ -183,6 +192,11 @@ export default function ChatList({
                               return `${names[0]} and ${names[1]} are ${verb}`;
                             return `${names[0]} and ${names.length - 1} others are ${verb}`;
                           })()}
+                        </span>
+                      ) : draft ? (
+                        <span className="truncate" title={draft.text}>
+                          <span className="font-semibold text-status-online light:text-[var(--wa-primary)]">Draft:</span>{" "}
+                          {draft.text.replace(/\s+/g, " ")}
                         </span>
                       ) : (
                         <>
@@ -206,7 +220,7 @@ export default function ChatList({
                         </span>
                       )}
                       {unread ? (
-                        <span className="ml-1 bg-status-online text-wa-text text-[11px] font-semibold rounded-full px-1.5 py-0.5 min-w-[20px] h-5 inline-flex items-center justify-center">
+                        <span className="ml-1 bg-status-online text-wa-text light:bg-[var(--wa-primary)] light:text-[var(--wa-primary-fg)] text-[11px] font-semibold rounded-full px-1.5 py-0.5 min-w-[20px] h-5 inline-flex items-center justify-center">
                           {unread > 99 ? "99+" : unread}
                         </span>
                       ) : null}

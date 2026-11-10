@@ -59,6 +59,7 @@ import {
   setContactMeta,
   setDeletedForMe,
   ensureChat,
+  resolveMentionsForText,
 } from "../../db.js";
 import { listReceipts } from "./receipts.js";
 
@@ -223,6 +224,50 @@ function requireCompanyConnected(req, res, next) {
   const sess = req.companySession;
   if (!sess) return res.status(503).json({ error: "company WhatsApp not paired" });
   next();
+}
+
+/**
+ * Sanitize the optional `mentions: [{ jid, name }]` a send carries (WhatsApp
+ * participants picked in the composer). Accepts the array (JSON body) or its
+ * JSON string (multipart field on /send/media); anything malformed is [].
+ */
+function parseWaMentions(raw) {
+  let list = raw;
+  if (typeof list === "string") {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .slice(0, 50)
+    .map((m) => ({
+      jid: String(m?.jid || "").slice(0, 200),
+      name: String(m?.name || "").slice(0, 200),
+    }))
+    .filter((m) => /@(s\.whatsapp\.net|lid|c\.us)$/.test(m.jid) && m.name);
+}
+
+/**
+ * The optional `quoted` multipart field (JSON `{ id, chatId, sender? }`) on
+ * /send/media and /send/voice: the message a file or voice note replies to,
+ * as on /send/text. Malformed → null (sent as a plain message).
+ */
+function parseQuotedField(raw, chatId) {
+  if (!raw) return null;
+  try {
+    const q = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!q || typeof q !== "object" || !q.id) return null;
+    return {
+      id: String(q.id).slice(0, 200),
+      chatId: String(q.chatId || chatId).slice(0, 200),
+      sender: q.sender ? String(q.sender).slice(0, 200) : null,
+    };
+  } catch {
+    return null;
+  }
 }
 
 // ---------- meta ----------
@@ -410,16 +455,49 @@ router.get(
 
     const safePath = assertUnderMediaDir(result.localPath);
     if (req.query.download === "1") {
-      const fallback = `${result.type || "file"}-${msgId}`;
-      const name =
-        result.filename ||
-        `${fallback}.${path.extname(safePath).slice(1) || "bin"}`;
+      const ext = path.extname(safePath).slice(1) || "bin";
+      let name = result.filename;
+      if (!name) {
+        // The send time names the file, as on WhatsApp.
+        const { rows } = await pool.query(
+          `SELECT ts FROM messages WHERE session_id = $1 AND chat_id = $2 AND id = $3`,
+          [sess.id, chatId, msgId]
+        );
+        name = waDownloadName(result.type, rows[0]?.ts, ext, req.query.tz);
+      }
       res.setHeader("Content-Disposition", safeContentDispositionFilename(name));
     }
     if (result.mimetype) res.setHeader("Content-Type", result.mimetype);
     res.sendFile(safePath);
   })
 );
+
+// WhatsApp's own save name for media that has no file name of its own:
+// "WhatsApp Image 2026-11-10 at 21.49.12.jpeg" (Video / Audio likewise), in
+// the downloader's time zone (`tz`, an IANA name from the browser; an
+// unknown one falls back to the server's zone).
+const WA_MEDIA_WORD = { image: "Image", sticker: "Image", video: "Video", audio: "Audio" };
+function waDownloadName(type, ts, ext, tz) {
+  const word = WA_MEDIA_WORD[type] || "File";
+  const when = Number(ts) ? new Date(Number(ts)) : new Date();
+  const opts = {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  };
+  let fmt;
+  try {
+    fmt = new Intl.DateTimeFormat("en-GB", { ...opts, timeZone: String(tz || "") || undefined });
+  } catch {
+    fmt = new Intl.DateTimeFormat("en-GB", opts);
+  }
+  const p = Object.fromEntries(fmt.formatToParts(when).map((x) => [x.type, x.value]));
+  return `WhatsApp ${word} ${p.year}-${p.month}-${p.day} at ${p.hour}.${p.minute}.${p.second}.${ext}`;
+}
 
 // ---------------- GET /api/wa/company/messages/:chatId/:msgId/locate -------
 //
@@ -665,17 +743,7 @@ router.post(
     // the composer mention dropdown. Sanitized to well-formed JIDs; sendText
     // turns each `@name` in the text into the `@<number>` token WhatsApp needs
     // and attaches contextInfo.mentionedJid so the participant is really tagged.
-    const mentions = Array.isArray(req.body?.mentions)
-      ? req.body.mentions
-          .slice(0, 50)
-          .map((m) => ({
-            jid: String(m?.jid || "").slice(0, 200),
-            name: String(m?.name || "").slice(0, 200),
-          }))
-          .filter(
-            (m) => /@(s\.whatsapp\.net|lid|c\.us)$/.test(m.jid) && m.name
-          )
-      : [];
+    const mentions = parseWaMentions(req.body?.mentions);
     // ---- [Mention][Trace] stage: BACKEND RECEIVE (logging only) ----
     // Fires for any "@"-bearing send so we can see exactly what arrived, plus a
     // per-mention membership check against the chat's real senders.
@@ -816,11 +884,17 @@ router.post(
       // could let the Baileys echo race attribution and the persisted
       // row would land with NULL sender_name.
       const senderProfile = await getSenderProfile(req.user).catch(() => null);
+      // Optional `mentions` (JSON string field): participants picked in the
+      // composer, so "@Name" in the caption becomes a real WhatsApp mention.
+      const mentions = parseWaMentions(req.body?.mentions);
       const result = await sessionManager.sendMedia(
         sess.id,
         chatId,
         payload,
-        senderProfile
+        senderProfile,
+        mentions.length ? mentions : null,
+        // Optional `quoted`: the message this file replies to.
+        parseQuotedField(req.body?.quoted, chatId)
       );
       cleanup();
       if (result?.id) {
@@ -1177,6 +1251,123 @@ router.get(
   })
 );
 
+// Who a few WhatsApp JIDs in this chat are, for the "who reacted" sheet:
+// `?jids=<jid>,<jid>` (≤ 100). Reactions are stored under whatever JID
+// WhatsApp sent, often a privacy `<digits>@lid` that no client-side map can
+// name, and whose digits are NOT a phone number. Group members resolve like
+// the info drawer (resolveGroupParticipants: LID→phone, saved name, the
+// pushName they used here); anyone else (left the group, a 1:1 chat) through
+// the Signal LID→PN store and the contacts chain the mention chips use.
+// Returns { people: [{ jid, self, name, phone, pnJid, avatarUrl }] } in the
+// order asked; `pnJid` null = no known phone (their chat can't be opened).
+// Read-only.
+router.get(
+  "/chats/:chatId/people",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    const chatId = req.params.chatId;
+    const jids = [
+      ...new Set(
+        String(req.query.jids || "")
+          .split(",")
+          .map((j) => j.trim())
+          .filter((j) => /^\d{5,20}(:\d+)?@(s\.whatsapp\.net|lid)$/.test(j))
+      ),
+    ].slice(0, 100);
+    if (!jids.length) return res.json({ people: [] });
+    const digitsOf = (jid) => String(jid || "").split("@")[0].split(":")[0];
+    const onlyDigits = (v) => String(v || "").replace(/\D/g, "") || null;
+    const live = sessionManager.get(sess.id);
+    // The company number reacts under its phone JID or, in some groups, its LID.
+    const selfDigits = new Set(
+      [sess.phoneNumber, live?.sock?.user?.id, live?.sock?.user?.lid].map(digitsOf).filter(Boolean)
+    );
+
+    const byDigits = new Map();
+    if (chatId.endsWith("@g.us")) {
+      const meta = await getGroupMetadata(sess.id, chatId);
+      if (meta?.participants?.length) {
+        const { participants } = await resolveGroupParticipants(sess, chatId, meta);
+        for (const p of participants) {
+          const person = {
+            name: p.displayName || null,
+            phone: onlyDigits(p.phoneNumber),
+            pnJid: p.pnJid || null,
+            avatarUrl: p.profilePhotoUrl || null,
+          };
+          byDigits.set(digitsOf(p.jid), person);
+          if (p.pnJid) byDigits.set(digitsOf(p.pnJid), person);
+        }
+      }
+    }
+
+    const others = jids.filter((j) => !byDigits.has(digitsOf(j)) && !selfDigits.has(digitsOf(j)));
+    if (others.length) {
+      const lids = others.filter((j) => j.endsWith("@lid"));
+      const lidPn = lids.length
+        ? await sessionManager.resolveLidsToPns(sess.id, lids).catch(() => new Map())
+        : new Map();
+      const pnOf = (j) =>
+        j.endsWith("@lid") ? lidPn.get(j) || live?.lidToPn?.get(j) || null : `${digitsOf(j)}@s.whatsapp.net`;
+      const tokens = new Set();
+      for (const j of others) {
+        tokens.add(digitsOf(j));
+        if (pnOf(j)) tokens.add(digitsOf(pnOf(j)));
+      }
+      const rows = await resolveMentionsForText(
+        sess.id,
+        [...tokens].map((d) => `@${d}`).join(" "),
+        chatId
+      ).catch(() => []);
+      const rowOf = new Map(rows.map((r) => [r.digits, r]));
+      const resolved = others.map((j) => {
+        const pn = pnOf(j);
+        const own = rowOf.get(digitsOf(j)) || null;
+        const viaPhone = pn ? rowOf.get(digitsOf(pn)) || null : null;
+        // A LID row usually holds only a push_name; a saved name sits on the
+        // phone row, which the bubbles prefer too.
+        const phone = (pn && digitsOf(pn)) || onlyDigits(own?.phone);
+        return { j, name: viaPhone?.name || own?.name || null, phone, pnJid: phone ? `${phone}@s.whatsapp.net` : null };
+      });
+      // Their cached profile photo, under the phone or the LID contact row.
+      const photoJids = resolved.flatMap((p) => [p.pnJid, p.j.endsWith("@lid") ? p.j : null]).filter(Boolean);
+      const { rows: photos } = await pool.query(
+        `SELECT jid, avatar_url FROM contacts
+          WHERE session_id = $1 AND jid = ANY($2::text[]) AND avatar_url IS NOT NULL`,
+        [sess.id, photoJids]
+      );
+      const photoOf = new Map(photos.map((r) => [r.jid, r.avatar_url]));
+      for (const p of resolved) {
+        byDigits.set(digitsOf(p.j), {
+          name: p.name,
+          phone: p.phone,
+          pnJid: p.pnJid,
+          avatarUrl: (p.pnJid && photoOf.get(p.pnJid)) || photoOf.get(p.j) || null,
+        });
+      }
+    }
+
+    res.json({
+      people: jids.map((jid) => {
+        if (selfDigits.has(digitsOf(jid))) {
+          return { jid, self: true, name: null, phone: null, pnJid: null, avatarUrl: null };
+        }
+        const p = byDigits.get(digitsOf(jid)) || {};
+        return {
+          jid,
+          self: false,
+          name: p.name ?? null,
+          phone: p.phone ?? null,
+          pnJid: p.pnJid ?? null,
+          avatarUrl: p.avatarUrl ?? null,
+        };
+      }),
+    });
+  })
+);
+
 router.get(
   "/groups/:groupId/info",
   requireAuth(),
@@ -1344,7 +1535,10 @@ router.patch(
   })
 );
 
-// Admin-only CRM rename. PUT semantics: replace whatever custom_name is
+// CRM rename (admin + operator since 2026-11-10; it was admin-only while the
+// Contact info panel showed Rename to everyone, so employees' renames failed
+// silently; PATCH /meta already let operators set the same customName).
+// Viewers stay read-only. PUT semantics: replace whatever custom_name is
 // currently stored. Empty body / explicit null clears the override. Refuses
 // group jids — group subjects are owned by WhatsApp and must remain in
 // sync with the upstream metadata; UI hides the menu item for groups but
@@ -1352,7 +1546,7 @@ router.patch(
 router.put(
   "/contacts/:chatId/name",
   requireAuth(),
-  requireRole("admin"),
+  requireRole("admin", "operator"),
   requireCsrf(),
   loadCompanySession,
   asyncRoute(async (req, res) => {
@@ -1395,7 +1589,7 @@ router.put(
       "[CONTACT_UPDATED]"
     );
 
-    // Audit. Admin renames are worth recording for compliance + traceability.
+    // Audit: who renamed whom, for compliance + traceability.
     try {
       await recordActivity({
         userId: req.user.id,
@@ -1962,7 +2156,9 @@ router.post(
           ...(seconds ? { seconds } : {}),
           ...(waveform ? { waveform } : {}),
         },
-        senderProfile
+        senderProfile,
+        null,
+        parseQuotedField(req.body?.quoted, chatId)
       );
       cleanup();
       const ev = await recordActivity({

@@ -64,6 +64,8 @@
   --wa-text:         #E9EDEF;
   --wa-text-muted:   #8696A0;
   --wa-tick-read:    #53BDEB;
+  /* Links and @mentions inside the chat. */
+  --wa-link:         #53BDEB;
   --wa-hover:        rgba(255, 255, 255, 0.04);
   /* Emoji picker (WhatsApp Web parity). WhatsApp uses a panel one step
      lighter than --wa-header, and the same value for its border and hover
@@ -129,13 +131,16 @@ html[data-theme="light"] {
   --focus-ring:   0 0 0 2px rgba(181, 137, 0, 0.45);
 
   /* ---------- WhatsApp surface — light variants ----------
-     Mirrors the dark ramp above. Component classes (bg-wa-panel,
-     text-wa-text, border-wa-divider, etc.) point at these variables via
-     tailwind.config.js, so flipping the theme attribute restyles every
-     WhatsApp surface without touching any TSX. */
+     WhatsApp Web's current light theme (sampled from it): neutral warm
+     greys, #1DAA61 accent green, blue read ticks. Component classes
+     (bg-wa-panel, text-wa-text, border-wa-divider, etc.) point at these
+     variables via tailwind.config.js, so flipping the theme attribute
+     restyles every WhatsApp surface without touching any TSX. Details the
+     dark theme must not share use the `light:` Tailwind variant. */
   --wa-wallpaper:    #EFEAE2;
   --wa-panel:        #FFFFFF;
-  --wa-header:       #F0F2F5;
+  /* Search box, selected chat row, pinned bar, menus. */
+  --wa-header:       #F6F5F4;
   --wa-divider:      rgba(0, 0, 0, 0.08);
   /* Light outgoing bubble — WhatsApp Web's signature mint. */
   --wa-bubble-out:   #D9FDD3;
@@ -145,17 +150,34 @@ html[data-theme="light"] {
   --wa-attach-doc:   #7F66FF;
   --wa-attach-media: #007BFC;
   --wa-attach-audio: #FA6533;
-  --wa-text:         #111B21;
-  --wa-text-muted:   #667781;
-  /* Sender-phone label, read-ticks, accent links — all green in light. */
-  --wa-tick-read:    #00A884;
+  --wa-text:         #0A0A0A;
+  --wa-text-muted:   #636261;
+  /* Read ticks are blue in both WhatsApp themes. */
+  --wa-tick-read:    #53BDEB;
+  --wa-link:         #1B8755;
   --wa-hover:        rgba(0, 0, 0, 0.04);
   /* Light-theme equivalents — the spec only covered dark, but the portal
      ships both themes and the picker must not be unreadable in light. */
   --wa-emoji-panel:  #FFFFFF;
   --wa-emoji-line:   rgba(0, 0, 0, 0.08);
-  --wa-primary:      #00A884;
+  --wa-primary:      #1DAA61;
   --wa-primary-fg:   #FFFFFF;
+  /* Selected filter chip. */
+  --wa-chip-on-bg:   #D9FDD3;
+  --wa-chip-on-fg:   #15603E;
+  /* Reply-quote fill inside a bubble. */
+  --wa-quote-bg:     rgba(11, 20, 26, 0.05);
+  /* Group sender names: one colour per participant, as WhatsApp does
+     (senderColorVar in ChatPanel.tsx picks the index). All read on white
+     and on the mint outgoing bubble. */
+  --wa-sender-0:     #B80531;
+  --wa-sender-1:     #5E47DE;
+  --wa-sender-2:     #1B8755;
+  --wa-sender-3:     #027EB5;
+  --wa-sender-4:     #C4532D;
+  --wa-sender-5:     #A62C71;
+  --wa-sender-6:     #00786F;
+  --wa-sender-7:     #8A6100;
 }
 
 /* BrandLogo: square icon in light mode, transparent mark in dark mode. */

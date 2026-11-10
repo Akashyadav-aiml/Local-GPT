@@ -37,7 +37,7 @@ const MentionInputOverlay = forwardRef<HTMLDivElement, Props>(
         nodes.push(
           // Colour only: a bolder weight makes the glyphs wider than the
           // textarea's, so everything after a mention would drift from the caret.
-          <span key={`mo-${key++}`} className="text-wa-out-tick">
+          <span key={`mo-${key++}`} className="text-wa-link">
             {m[0]}
           </span>
         );

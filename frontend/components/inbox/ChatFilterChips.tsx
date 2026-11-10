@@ -22,10 +22,10 @@ const DOUBLE_TAP_MS = 350;
 export type ChipFilter = { kind: "all" } | { kind: "unread" } | { kind: "groups" } | { kind: "list"; id: number };
 
 const chip =
-  "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium transition-colors";
+  "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[14px] font-semibold transition-colors";
 const idle = "border-wa-divider text-wa-text-muted hover:bg-wa-hover hover:text-wa-text";
 const active =
-  "border-transparent bg-[color-mix(in_srgb,var(--wa-primary)_20%,transparent)] text-wa-text";
+  "border-transparent bg-[color-mix(in_srgb,var(--wa-primary)_20%,transparent)] text-wa-text light:bg-[var(--wa-chip-on-bg)] light:text-[var(--wa-chip-on-fg)]";
 
 export function ChatFilterChips({
   value,

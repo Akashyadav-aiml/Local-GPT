@@ -7,7 +7,7 @@
 // (opened_by never changes); any writer may close it by hand when done (the
 // ticket records who closed it), but only the opener, whoever closed it, or
 // an admin may reopen it.
-// Statuses: open → waiting_client / waiting_finance → done; a done ticket
+// Statuses: open → waiting_client → done; a done ticket
 // reopens as the same ticket (reopen_count + 1).
 //
 // Every change writes exactly one ticket_events row per changed field, in the
@@ -29,7 +29,8 @@ const LIST_MAX = 200;
 const DONE_LIMIT = 200;
 const SEARCH_MAX = 100;
 const SLA_MAX_MINUTES = 43_200;
-export const TABS = ["mine", "open", "waiting", "overdue", "done"];
+// "tagged": not-done tickets with a note that @mentions the viewer (2026-11-10).
+export const TABS = ["mine", "tagged", "open", "waiting", "overdue", "done"];
 
 export function clientError(status, message, extra = {}) {
   const e = new Error(message);
@@ -305,7 +306,8 @@ export async function listTickets(sessionId, userId, input = {}) {
   } else {
     where.push(`t.status <> 'done'`);
     if (tab === "mine") where.push(`t.opened_by_user_id = ${p(userId)}`);
-    if (tab === "waiting") where.push(`t.status IN ('waiting_client', 'waiting_finance')`);
+    if (tab === "tagged") where.push(`EXISTS (SELECT 1 FROM ticket_notes n WHERE n.ticket_id = t.id AND n.mentions @> ${p(taggedMatch(userId))}::jsonb)`);
+    if (tab === "waiting") where.push(`t.status = 'waiting_client'`);
     if (tab === "overdue") where.push(`t.sla_due_at < ${p(now)}`);
   }
   const q = String(input.q ?? "").trim().slice(0, SEARCH_MAX);
@@ -339,6 +341,9 @@ export async function listTickets(sessionId, userId, input = {}) {
   return { tickets, limited };
 }
 
+/** A `ticket_notes.mentions @>` value matching notes that @mention this user. */
+const taggedMatch = (userId) => JSON.stringify([{ userId: Number(userId) }]);
+
 /**
  * The stats row and tab counts. `dayStart` (the viewer's local midnight)
  * bounds "today"; `from`/`to` only bound the Done tab count.
@@ -347,13 +352,15 @@ export async function ticketSummary(sessionId, userId, { now = Date.now(), daySt
   const { rows } = await pool.query(
     `SELECT COUNT(*) FILTER (WHERE status <> 'done') AS open_now,
             COUNT(*) FILTER (WHERE status <> 'done' AND sla_due_at < $3) AS past_sla,
-            COUNT(*) FILTER (WHERE status IN ('waiting_client', 'waiting_finance')) AS waiting,
+            COUNT(*) FILTER (WHERE status = 'waiting_client') AS waiting,
             COUNT(*) FILTER (WHERE status <> 'done' AND opened_by_user_id = $2) AS mine,
+            COUNT(*) FILTER (WHERE status <> 'done' AND EXISTS (
+              SELECT 1 FROM ticket_notes n WHERE n.ticket_id = t.id AND n.mentions @> $7::jsonb)) AS tagged,
             COUNT(*) FILTER (WHERE status = 'done' AND closed_at >= $4) AS closed_today,
             COUNT(*) FILTER (WHERE status = 'done' AND ($5::bigint IS NULL OR closed_at >= $5)
                                                    AND ($6::bigint IS NULL OR closed_at < $6)) AS done
-       FROM tickets WHERE session_id = $1`,
-    [sessionId, userId, now, dayStart, from, to]
+       FROM tickets t WHERE session_id = $1`,
+    [sessionId, userId, now, dayStart, from, to, taggedMatch(userId)]
   );
   const r = rows[0];
   const n = (v) => Number(v);
@@ -363,7 +370,14 @@ export async function ticketSummary(sessionId, userId, { now = Date.now(), daySt
     waiting: n(r.waiting),
     closedToday: n(r.closed_today),
     mine: n(r.mine),
-    tabs: { mine: n(r.mine), open: n(r.open_now), waiting: n(r.waiting), overdue: n(r.past_sla), done: n(r.done) },
+    tabs: {
+      mine: n(r.mine),
+      tagged: n(r.tagged),
+      open: n(r.open_now),
+      waiting: n(r.waiting),
+      overdue: n(r.past_sla),
+      done: n(r.done),
+    },
   };
 }
 
@@ -458,7 +472,7 @@ export async function ticketDetail(sessionId, id) {
       [id]
     ),
     pool.query(
-      `SELECT n.id, n.body, n.created_at, n.author_user_id, ${NAME("u", "e")} AS author_name
+      `SELECT n.id, n.body, n.mentions, n.created_at, n.author_user_id, ${NAME("u", "e")} AS author_name
          FROM ticket_notes n
          LEFT JOIN auth_users u ON u.id = n.author_user_id
          LEFT JOIN hr_employees e ON e.user_id = n.author_user_id
@@ -503,6 +517,7 @@ export async function ticketDetail(sessionId, id) {
       id: r.id,
       body: r.body,
       authorId: r.author_user_id,
+      mentions: r.mentions ?? null,
       authorName: r.author_name,
       at: Number(r.created_at),
     })),
@@ -788,24 +803,61 @@ export async function updateTicket(sessionId, id, user, patch = {}) {
   });
 }
 
-/** Adds an internal note. null when the ticket doesn't exist. */
-export async function addNote(sessionId, id, userId, raw) {
+const MENTION_MAX = 50;
+
+/**
+ * The teammates a note @mentions: the client's `[{ userId }]`, kept only for
+ * enabled, not-deleted portal logins other than the note's author, in the
+ * order given, each once. The name is rebuilt here (never the client's label).
+ */
+async function noteMentions(db, raw, authorId) {
+  const ids = [];
+  for (const m of Array.isArray(raw) ? raw.slice(0, MENTION_MAX) : []) {
+    const id = Number(m?.userId);
+    if (Number.isInteger(id) && id > 0 && id !== Number(authorId) && !ids.includes(id)) ids.push(id);
+  }
+  if (!ids.length) return [];
+  const { rows } = await db.query(
+    `SELECT u.id, ${NAME("u", "e")} AS name
+       FROM auth_users u LEFT JOIN hr_employees e ON e.user_id = u.id
+      WHERE u.id = ANY($1::int[]) AND u.enabled = TRUE AND u.deleted_at IS NULL`,
+    [ids]
+  );
+  const byId = new Map(rows.map((r) => [Number(r.id), r.name]));
+  return ids.filter((id) => byId.has(id)).map((id) => ({ userId: id, displayName: byId.get(id) }));
+}
+
+/**
+ * Adds an internal note, with the teammates it @mentions (`rawMentions`, see
+ * noteMentions). Returns { ticketNo, subject, mentions } for the mention
+ * alerts, or null when the ticket doesn't exist.
+ */
+export async function addNote(sessionId, id, userId, raw, rawMentions = null) {
   const body = String(raw ?? "").replace(/\r\n?/g, "\n").trim();
   if (!body) throw clientError(400, "Write the note first.", { field: "body" });
   if (body.length > NOTE_MAX) throw clientError(400, `A note must be ≤ ${NOTE_MAX} characters.`, { field: "body" });
   const at = Date.now();
   return withTx(async (db) => {
-    const t = await db.query(`SELECT id FROM tickets WHERE session_id = $1 AND id = $2 FOR UPDATE`, [sessionId, id]);
-    if (!t.rowCount) return null;
-    await db.query(`INSERT INTO ticket_notes (ticket_id, author_user_id, body, created_at) VALUES ($1, $2, $3, $4)`, [
+    const t = await db.query(`SELECT ticket_no, subject FROM tickets WHERE session_id = $1 AND id = $2 FOR UPDATE`, [
+      sessionId,
       id,
-      userId,
-      body,
-      at,
     ]);
+    if (!t.rowCount) return null;
+    const mentions = await noteMentions(db, rawMentions, userId);
+    await db.query(
+      `INSERT INTO ticket_notes (ticket_id, author_user_id, body, mentions, created_at) VALUES ($1, $2, $3, $4, $5)`,
+      [id, userId, body, mentions.length ? JSON.stringify(mentions) : null, at]
+    );
     await db.query(`UPDATE tickets SET updated_at = $2 WHERE id = $1`, [id, at]);
     await addEvent(db, { ticketId: id, sessionId, userId, type: "note_added", at });
-    return true;
+    return {
+      ticketNo: t.rows[0].ticket_no,
+      subject: t.rows[0].subject,
+      body,
+      authorName: await userName(db, userId),
+      mentions,
+      at,
+    };
   });
 }
 

@@ -41,6 +41,7 @@ import {
   Star,
   ChevronRight,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { getJSON, postJSON, putJSON, mediaUrl, postForDownloadLink } from "@/lib/api";
 import { useSocketEvent } from "@/lib/realtime";
@@ -194,6 +195,8 @@ export default function ContactInfoPanel({
   const [memberQuery, setMemberQuery] = useState("");
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
+  // Renaming a contact: admins and employees (PUT /contacts/:chatId/name); viewers only read.
+  const canRename = isAdmin || user?.role === "operator";
   const [editingMemberJid, setEditingMemberJid] = useState<string | null>(null);
   const [memberNameDraft, setMemberNameDraft] = useState("");
   const [savingMember, setSavingMember] = useState(false);
@@ -351,9 +354,9 @@ export default function ContactInfoPanel({
             }
           : cur
       );
-    } catch (e: any) {
-      // eslint-disable-next-line no-console
-      console.warn("[ContactInfoPanel] rename failed:", e?.message);
+    } catch (e: unknown) {
+      // Say so instead of leaving the old name up as if it had saved.
+      toast.error(e instanceof Error && e.message ? `Couldn't rename: ${e.message}` : "Couldn't rename the contact.");
     }
   }
 
@@ -401,15 +404,19 @@ export default function ContactInfoPanel({
 
   // -------- derived display --------
 
-  // Resolution order, most-specific first. The last two rungs are what keep
-  // "Unknown contact" off the screen: the name the chat list already resolved,
-  // then the phone number derived from the JID. A chat always has a JID, so
-  // there is effectively no case left where we know nothing — and showing a
-  // number (what WhatsApp does for an unsaved contact) beats claiming the
-  // contact is unknown while the sidebar displays their name.
+  // Resolution order, most-specific first. The contact rungs mirror the chat
+  // list's `display_name` (getAllChats in backend/db.js): admin rename, their
+  // own WhatsApp name, the address-book name, verified, notify. This header
+  // used to put the address-book name first, so one chat showed two names
+  // (list "Unnati", Contact info "Unnatiii"). The last two rungs are what
+  // keep "Unknown contact" off the screen: the name the chat list already
+  // resolved, then the phone number derived from the JID.
   const displayName =
     info?.contact?.customName ||
+    info?.contact?.pushName ||
     info?.contact?.name ||
+    info?.contact?.verifiedName ||
+    info?.contact?.notify ||
     info?.chat.name ||
     fallbackName ||
     (chatId && !chatId.endsWith("@g.us")
@@ -549,7 +556,7 @@ export default function ContactInfoPanel({
               )}
 
               {/* ---- Quick actions — Rename only ---- */}
-              {!info?.isGroup && (
+              {!info?.isGroup && canRename && (
                 <section className="px-4 py-3 border-b border-wa-divider">
                   <button
                     type="button"
@@ -1030,7 +1037,7 @@ function CollabNotes({ chatId }: { chatId: string | null }) {
             type="button"
             onClick={() => clearMentionUnread(chatId)}
             title="Dismiss mention alert"
-            className="ml-2 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-wa-hover text-wa-out-tick"
+            className="ml-2 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-wa-hover text-wa-link"
           >
             @ you · {mentionUnread}
           </button>

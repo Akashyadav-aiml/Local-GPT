@@ -241,3 +241,20 @@ test("v1 tickets are backfilled to v2, and a second run changes nothing", async 
     /ux_ticket_events_sla/
   );
 });
+
+test("a ticket left in Waiting on finance goes back to open on boot, with a system event", async () => {
+  // As a database written before 2026-11-10 can hold it.
+  await pool.query(`ALTER TABLE tickets DROP CONSTRAINT tickets_status_chk`);
+  await pool.query(`UPDATE tickets SET status = 'waiting_finance' WHERE id = $1`, [uid.t1]);
+
+  await initTicketingSchema();
+  assert.equal((await all()).find((r) => r.id === uid.t1).status, "open");
+  assert.deepEqual((await kinds(uid.t1)).at(-1), ["status_changed", "waiting_finance", "open", "status_retired"]);
+  const actor = await pool.query(`SELECT user_id FROM ticket_events WHERE ticket_id = $1 AND note = 'status_retired'`, [uid.t1]);
+  assert.deepEqual(actor.rows, [{ user_id: null }]);
+
+  // A second boot adds nothing, and the database no longer accepts the status.
+  await initTicketingSchema();
+  assert.equal((await kinds(uid.t1)).filter((k) => k[3] === "status_retired").length, 1);
+  await assert.rejects(pool.query(`UPDATE tickets SET status = 'waiting_finance' WHERE id = $1`, [uid.t1]), /tickets_status_chk/);
+});

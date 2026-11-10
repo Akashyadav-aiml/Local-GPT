@@ -131,6 +131,14 @@ const AUTH_ROOT = process.env.AUTH_DIR
 const STATUS_BROADCAST = "status@broadcast";
 const isStatusJid = (jid) => jid === STATUS_BROADCAST || jid?.endsWith("@broadcast");
 
+// WhatsApp's "@all": in a group, the "@all" token tags every member (the
+// protocol flag is contextInfo.nonJidMentions = 1; Baileys' `mentionAll`
+// sets it). Any "@all" word in a group text / caption counts, typed or picked.
+const MENTION_ALL_RE = /(^|[^\p{L}\p{N}_])@all(?![\p{L}\p{N}_])/iu;
+function mentionsEveryone(chatId, text) {
+  return typeof chatId === "string" && chatId.endsWith("@g.us") && typeof text === "string" && MENTION_ALL_RE.test(text);
+}
+
 // WhatsApp's LID (linked identifier) and bot suffixes are not real chats —
 // LIDs are anonymous aliases assigned per-contact for group privacy, bot is
 // WA's internal assistant address. Storing them as standalone chats floods
@@ -3089,7 +3097,11 @@ class WhatsAppSession {
                 )
             );
           }
-        } else if (norm.pushName) {
+        } else if (norm.pushName && !norm.fromMe) {
+          // Only the contact's own messages name them. A message the company
+          // sent (from the portal or its phone) carries the COMPANY's own
+          // profile name, which used to overwrite the customer's push_name and
+          // chat name (5 contacts renamed "New" on the dev box, 2026-11-10).
           upsertContactPushName(this.id, norm.chatId, norm.pushName).catch(
             (e) =>
               this.log.error(
@@ -3996,6 +4008,9 @@ class SessionManager {
     // "reply to:" header immediately (no wait for the Baileys echo).
     let quotedSnapshot = null;
     let quotedMessageProto = null;
+    // Your own message: its author is this account, whatever `sender` the row
+    // holds (history rows can carry the group's JID there).
+    let quotedFromMe = false;
     if (quoted?.id && quoted?.chatId) {
       const orig = await getMessageRaw(sessionId, quoted.chatId, quoted.id);
       if (orig) {
@@ -4020,6 +4035,7 @@ class SessionManager {
         // Build the minimum WAMessage proto Baileys needs to attach
         // contextInfo on send. Falling back to a plain text echo when the
         // raw envelope was already cleared by markMediaDownloaded.
+        quotedFromMe = !!orig.fromMe;
         quotedMessageProto = orig.rawMessage
           ? orig.rawMessage
           : { conversation: orig.preview || orig.text || "" };
@@ -4033,58 +4049,12 @@ class SessionManager {
     // EDIT → a false "edited" tag. Storing the wire form makes the echo an exact
     // dup (no edit). The portal still shows the NAME because MessageBodyText
     // resolves the "@<number>" token back to the display name.
-    let wireText = text;
-    const mentionedJid = [];
-    if (typeof text === "string" && text.includes("@")) {
-      const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const candidates = [];
-      if (Array.isArray(mentions)) {
-        for (const m of mentions) {
-          if (m && m.jid && m.name) candidates.push({ jid: m.jid, name: String(m.name) });
-        }
-      }
-      // Group members as fallback candidates (only relevant for group chats).
-      if (chatId.endsWith("@g.us")) {
-        try {
-          const members = await getChatWaSenders(sessionId, chatId);
-          for (const mem of members) {
-            if (mem.jid && mem.displayName)
-              candidates.push({ jid: mem.jid, name: String(mem.displayName) });
-          }
-        } catch (e) {
-          appLogger.warn({ err: e?.message, chatId }, "[Mention] member lookup failed");
-        }
-      }
-      appLogger.info(
-        { chatId, candidateCount: candidates.length, candidates: candidates.slice(0, 20) },
-        "[Mention] Serialized mentions (candidates)"
-      );
-      // De-dup by name; longest name first so "@Ann Marie" wins over "@Ann".
-      const seenName = new Set();
-      const ordered = candidates
-        .filter((c) => {
-          const k = c.name.toLowerCase();
-          if (seenName.has(k)) return false;
-          seenName.add(k);
-          return true;
-        })
-        .sort((a, b) => b.name.length - a.name.length);
-      for (const c of ordered) {
-        const digits = String(c.jid).split("@")[0];
-        if (!digits) continue;
-        const next = wireText.replace(new RegExp("@" + esc(c.name), "g"), "@" + digits);
-        if (next !== wireText) {
-          wireText = next;
-          if (!mentionedJid.includes(c.jid)) {
-            mentionedJid.push(c.jid);
-            appLogger.info({ name: c.name, jid: c.jid }, "[Mention] WhatsApp JID resolved");
-          }
-        }
-      }
-      if (mentionedJid.length) {
-        appLogger.info({ chatId, mentionedJid }, "[Mention] Mention JIDs attached");
-      }
-    }
+    const { wireText, mentionedJid } = await this._resolveOutgoingMentions(
+      sessionId,
+      chatId,
+      text,
+      mentions
+    );
     // The text the pending row stores = the wire form when there are mentions,
     // so the WhatsApp echo is an exact dup (prevents the false "edited" flag).
     const storedText = mentionedJid.length ? wireText : text;
@@ -4133,7 +4103,9 @@ class SessionManager {
     if (quotedMessageProto && quoted?.id) {
       messageBody.contextInfo = {
         stanzaId: quoted.id,
-        participant: quoted.sender || me,
+        participant: quotedFromMe
+          ? (me ? me.replace(/:\d+(?=@)/, "") : null) || quoted.sender
+          : quoted.sender || me,
         quotedMessage: quotedMessageProto,
       };
     }
@@ -4147,6 +4119,9 @@ class SessionManager {
         { chatId, id, text: wireText, mentionedJid },
         "[Mention] Outbound payload"
       );
+    }
+    if (mentionsEveryone(chatId, text)) {
+      messageBody.contextInfo = { ...(messageBody.contextInfo || {}), nonJidMentions: 1 };
     }
 
     // ---- [Mention][Trace] stage: EXACT sendMessage PAYLOAD (logging only) ----
@@ -4200,6 +4175,128 @@ class SessionManager {
   }
 
   /**
+   * Turn every `@<name>` in an outgoing text or caption into the `@<digits>`
+   * token WhatsApp needs, and collect the JIDs for `contextInfo.mentionedJid`.
+   * Candidates: the composer's picked `mentions: [{ jid, name }]`, then (groups
+   * only) the chat's known WhatsApp senders by display name. Longest name wins
+   * ("@Ann Marie" over "@Ann"). Returns the text unchanged and no JIDs when
+   * nothing matches.
+   */
+  async _resolveOutgoingMentions(sessionId, chatId, text, mentions = null) {
+    let wireText = text;
+    const mentionedJid = [];
+    if (typeof text !== "string" || !text.includes("@")) {
+      return { wireText, mentionedJid };
+    }
+    const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const candidates = [];
+    if (Array.isArray(mentions)) {
+      for (const m of mentions) {
+        if (m && m.jid && m.name) candidates.push({ jid: m.jid, name: String(m.name) });
+      }
+    }
+    // Group members as fallback candidates (only relevant for group chats).
+    if (chatId.endsWith("@g.us")) {
+      try {
+        const members = await getChatWaSenders(sessionId, chatId);
+        for (const mem of members) {
+          if (mem.jid && mem.displayName)
+            candidates.push({ jid: mem.jid, name: String(mem.displayName) });
+        }
+      } catch (e) {
+        appLogger.warn({ err: e?.message, chatId }, "[Mention] member lookup failed");
+      }
+    }
+    appLogger.info(
+      { chatId, candidateCount: candidates.length, candidates: candidates.slice(0, 20) },
+      "[Mention] Serialized mentions (candidates)"
+    );
+    // De-dup by name; longest name first so "@Ann Marie" wins over "@Ann".
+    const seenName = new Set();
+    const ordered = candidates
+      .filter((c) => {
+        const k = c.name.toLowerCase();
+        if (seenName.has(k)) return false;
+        seenName.add(k);
+        return true;
+      })
+      .sort((a, b) => b.name.length - a.name.length);
+    for (const c of ordered) {
+      const digits = String(c.jid).split("@")[0];
+      if (!digits) continue;
+      const next = wireText.replace(new RegExp("@" + esc(c.name), "g"), "@" + digits);
+      if (next !== wireText) {
+        wireText = next;
+        if (!mentionedJid.includes(c.jid)) {
+          mentionedJid.push(c.jid);
+          appLogger.info({ name: c.name, jid: c.jid }, "[Mention] WhatsApp JID resolved");
+        }
+      }
+    }
+    // A picked mention whose text is already in wire form ("@<digits>", e.g. a
+    // client-side retry of a failed send) is still a tag.
+    for (const m of Array.isArray(mentions) ? mentions : []) {
+      const digits = String(m?.jid || "").split("@")[0];
+      if (
+        digits &&
+        new RegExp("@" + esc(digits) + "\\b").test(wireText) &&
+        !mentionedJid.includes(m.jid)
+      ) {
+        mentionedJid.push(m.jid);
+      }
+    }
+    if (mentionedJid.length) {
+      appLogger.info({ chatId, mentionedJid }, "[Mention] Mention JIDs attached");
+    }
+    return { wireText, mentionedJid };
+  }
+
+  /**
+   * JIDs for every "@<digits>" token in text that is already in WhatsApp wire
+   * form (a stored message or caption). Used where the original send's JIDs are
+   * gone: forwarding, and /send/retry of a dead-lettered send. Tokens resolve
+   * through `resolveMentionsForText`; an unresolved one is a known privacy LID
+   * (`@lid`) or else a phone. Group JIDs (120363…) are skipped.
+   */
+  async _mentionJidsFromWireText(sessionId, chatId, text) {
+    const jids = [];
+    if (typeof text !== "string" || !text.includes("@")) return jids;
+    const resolved = await resolveMentionsForText(sessionId, text, chatId).catch((e) => {
+      appLogger.warn({ err: e?.message, chatId }, "wa_mention_wire_resolve_failed");
+      return [];
+    });
+    const byDigits = new Map((resolved || []).map((r) => [r.digits, r.jid]));
+    const lidToPn = this.sessions.get(sessionId)?.lidToPn;
+    for (const [, d] of text.matchAll(/@(\d{8,15})\b/g)) {
+      if (d.startsWith("120363")) continue;
+      const jid =
+        byDigits.get(d) || (lidToPn?.has(`${d}@lid`) ? `${d}@lid` : `${d}@s.whatsapp.net`);
+      if (!jids.includes(jid)) jids.push(jid);
+    }
+    return jids;
+  }
+
+  /**
+   * contextInfo that makes an outgoing message a reply to `quoted`
+   * (`{ id, chatId, sender? }`), the same shape sendText attaches: the
+   * original's stored WAMessage, or a plain-text stand-in once its raw
+   * envelope was cleared. Null when there is no quote or the original is gone.
+   */
+  async _quoteContext(sessionId, quoted) {
+    if (!quoted?.id || !quoted?.chatId) return null;
+    const orig = await getMessageRaw(sessionId, quoted.chatId, quoted.id).catch(() => null);
+    if (!orig) return null;
+    // Device-less own JID ("91…:12@s.whatsapp.net" → "91…@s.whatsapp.net").
+    const me = (this.sessions.get(sessionId)?.sock?.user?.id || "").replace(/:\d+(?=@)/, "") || null;
+    return {
+      stanzaId: quoted.id,
+      // Your own message is authored by this account, whatever the row's sender.
+      participant: orig.fromMe ? me || quoted.sender : quoted.sender || me,
+      quotedMessage: orig.rawMessage || { conversation: orig.preview || orig.text || "" },
+    };
+  }
+
+  /**
    * Send a media payload (image or document). Throws if session is offline.
    *
    * Generates the WAMessage id locally + registers portal attribution
@@ -4214,12 +4311,36 @@ class SessionManager {
    * Caller passes the resolved portal profile so the registry entry is
    * keyed on the same generated id we pin onto sock.sendMessage.
    */
-  async sendMedia(sessionId, chatId, payload, senderProfile = null) {
+  async sendMedia(sessionId, chatId, payload, senderProfile = null, mentions = null, quoted = null) {
     const sess = this.sessions.get(sessionId);
     const id = generateMessageID();
     if (senderProfile?.userId) {
       registerPendingAttribution(id, senderProfile);
     }
+
+    // A caption tags people exactly like a text send: "@Name" becomes the
+    // "@<digits>" wire token and the JIDs ride Baileys' `mentions` shorthand
+    // (applied to the media message's own contextInfo). Without this the
+    // recipient sees a plain "@Name" that tags nobody. Resolved before the
+    // outbox stash so a queued send replays with the same caption + mentions.
+    if (typeof payload.caption === "string" && payload.caption.includes("@")) {
+      const { wireText, mentionedJid } = await this._resolveOutgoingMentions(
+        sessionId,
+        chatId,
+        payload.caption,
+        mentions
+      );
+      if (mentionedJid.length) {
+        payload = { ...payload, caption: wireText, mentions: mentionedJid };
+      }
+    }
+
+    // A reply: WhatsApp shows the quoted message above the photo / file.
+    // Baileys merges this contextInfo with the `mentions` above. The outbox
+    // keeps only the `quoted` reference and rebuilds it on replay.
+    const quoteCtx = await this._quoteContext(sessionId, quoted);
+    if (quoteCtx) payload = { ...payload, contextInfo: quoteCtx };
+    if (mentionsEveryone(chatId, payload.caption)) payload = { ...payload, mentionAll: true };
 
     // Only image/video/document/audio(voice) payloads carry a re-persistable buffer
     // the outbox can durably stash + replay. Other payload shapes (vCard
@@ -4241,7 +4362,7 @@ class SessionManager {
       // route holds is unlinked right after this returns, so the buffer MUST be
       // copied to the persistent outbox media dir now or a backend restart
       // would lose the attachment.
-      await this._enqueueMedia(sessionId, chatId, id, payload, senderProfile);
+      await this._enqueueMedia(sessionId, chatId, id, payload, senderProfile, quoteCtx ? quoted : null);
       return { id, queued: true };
     }
 
@@ -4255,7 +4376,7 @@ class SessionManager {
       // Transient upload/send failure → queue for bounded retry instead of
       // surfacing a hard error and dropping the attachment.
       sess.log?.error({ err: e?.message, id, chatId }, "send_media_failed");
-      await this._enqueueMedia(sessionId, chatId, id, payload, senderProfile);
+      await this._enqueueMedia(sessionId, chatId, id, payload, senderProfile, quoteCtx ? quoted : null);
       return { id, queued: true };
     }
   }
@@ -4268,7 +4389,7 @@ class SessionManager {
    * media path; a failed placeholder row is only materialized at dead-letter
    * (see _failQueuedSend) so we never block the echo's raw_message.
    */
-  async _enqueueMedia(sessionId, chatId, id, payload, senderProfile) {
+  async _enqueueMedia(sessionId, chatId, id, payload, senderProfile, quoted = null) {
     const isImage = !!payload.image;
     const isVideo = !!payload.video;
     const isAudio = !!payload.audio;
@@ -4311,6 +4432,15 @@ class SessionManager {
       mime,
       filename,
       caption,
+      // Caption mention JIDs (the caption above is already the wire form).
+      ...(Array.isArray(payload.mentions) && payload.mentions.length
+        ? { mentions: payload.mentions }
+        : {}),
+      ...(payload.mentionAll ? { mentionAll: true } : {}),
+      // The message this replies to; _executeQueuedSend rebuilds its quote.
+      ...(quoted?.id
+        ? { quoted: { id: quoted.id, chatId: quoted.chatId, sender: quoted.sender || null } }
+        : {}),
       // Carry the PTT flag so a replayed voice note is still sent as a true
       // WhatsApp push-to-talk bubble, not a generic audio attachment.
       ptt: !!payload.ptt,
@@ -4463,6 +4593,14 @@ class SessionManager {
           caption: entry.caption || "",
         };
       }
+      if (entry.mediaKind !== "audio" && Array.isArray(entry.mentions) && entry.mentions.length) {
+        payload.mentions = entry.mentions;
+      }
+      if (entry.mentionAll) payload.mentionAll = true;
+      if (entry.quoted?.id) {
+        const quoteCtx = await this._quoteContext(entry.sessionId, entry.quoted);
+        if (quoteCtx) payload.contextInfo = quoteCtx;
+      }
       if (entry.senderProfile?.userId) {
         registerPendingAttribution(entry.id, entry.senderProfile);
       }
@@ -4564,13 +4702,25 @@ class SessionManager {
     }
     let entry;
     if (row.type === "text") {
+      const text = row.text || row.preview || "";
+      // The stored text is the wire form; re-attach its tags or the retried
+      // send reaches WhatsApp as bare numbers.
+      const mentionedJid = await this._mentionJidsFromWireText(sessionId, chatId, text);
       entry = {
         kind: "text",
         id: msgId,
         sessionId,
         chatId,
         ts: Date.now(),
-        messageBody: { text: row.text || row.preview || "" },
+        messageBody: mentionedJid.length || mentionsEveryone(chatId, text)
+          ? {
+              text,
+              contextInfo: {
+                ...(mentionedJid.length ? { mentionedJid } : {}),
+                ...(mentionsEveryone(chatId, text) ? { nonJidMentions: 1 } : {}),
+              },
+            }
+          : { text },
         senderProfile: null,
       };
     } else if (["image", "document", "audio"].includes(row.type)) {
@@ -4596,6 +4746,10 @@ class SessionManager {
         mime: row.mimetype || null,
         filename: row.filename || null,
         caption: row.text || "",
+        ...(row.type !== "audio" && row.text
+          ? { mentions: await this._mentionJidsFromWireText(sessionId, chatId, row.text) }
+          : {}),
+        ...(row.type !== "audio" && mentionsEveryone(chatId, row.text) ? { mentionAll: true } : {}),
         // Voice notes must replay as PTT. Our only audio sends are voice, so
         // a retried audio row is always push-to-talk.
         ptt: row.type === "audio" ? true : undefined,
@@ -4740,25 +4894,15 @@ class SessionManager {
     if (!origin) {
       throw Object.assign(new Error("source message not found"), { status: 404 });
     }
-    // A forwarded text keeps its tags, as on WhatsApp: the stored text holds
-    // the wire form ("@<digits>"), so re-attach the mentioned JIDs or the
-    // recipient sees a bare number instead of a tag. Same resolver as edits.
+    // A forwarded message keeps its tags, as on WhatsApp: the stored text or
+    // caption holds the wire form ("@<digits>"), so re-attach the mentioned
+    // JIDs or the recipient sees a bare number instead of a tag.
     const fwdText = origin.type === "text" ? origin.text || "" : "";
-    const fwdMentions = [];
-    if (fwdText.includes("@")) {
-      const resolved = await resolveMentionsForText(sessionId, fwdText, sourceChatId).catch((e) => {
-        sess.log.warn({ err: e?.message, msgId: sourceMsgId }, "wa_forward_mention_resolve_failed");
-        return [];
-      });
-      const byDigits = new Map((resolved || []).map((r) => [r.digits, r.jid]));
-      for (const [, d] of fwdText.matchAll(/@(\d{8,15})\b/g)) {
-        if (d.startsWith("120363")) continue;
-        // Unresolved token: a known privacy LID stays @lid, anything else is a phone.
-        const jid =
-          byDigits.get(d) || (sess.lidToPn.has(`${d}@lid`) ? `${d}@lid` : `${d}@s.whatsapp.net`);
-        if (!fwdMentions.includes(jid)) fwdMentions.push(jid);
-      }
-    }
+    const fwdMentions = await this._mentionJidsFromWireText(
+      sessionId,
+      sourceChatId,
+      origin.text || ""
+    );
     const results = [];
     for (const target of targetChatIds) {
       try {
@@ -4780,12 +4924,15 @@ class SessionManager {
           // wrapped in { forward: WAMessage }. We reconstruct a minimal
           // WAMessage from the raw payload we still have on the row.
           // Baileys auto-stamps isForwarded + bumps forwardingScore on
-          // the inner proto — no manual contextInfo needed here.
+          // the inner proto, but it also REPLACES the caption's contextInfo,
+          // dropping its mentionedJid; the `mentions` shorthand puts the tags
+          // back after the forward is built.
           body = {
             forward: {
               key: { remoteJid: sourceChatId, fromMe: !!origin.fromMe, id: sourceMsgId },
               message: origin.rawMessage,
             },
+            ...(fwdMentions.length ? { mentions: fwdMentions } : {}),
           };
         } else {
           // Media payload missing (cache evicted) — best-effort fallback
@@ -4793,7 +4940,7 @@ class SessionManager {
           // Still tag as forwarded so the recipient sees the label.
           body = {
             text: `[${origin.type}] ${origin.text || ""}`.trim(),
-            contextInfo: fwdCtx,
+            contextInfo: fwdMentions.length ? { ...fwdCtx, mentionedJid: fwdMentions } : fwdCtx,
           };
         }
         const r = await sess.sock.sendMessage(target, body);
@@ -4941,6 +5088,7 @@ class SessionManager {
       editBody.mentions = mentionedJid;
       sess.log.info({ msgId, chatId, mentionedJid }, "wa_edit_mentions_attached");
     }
+    if (mentionsEveryone(chatId, newText)) editBody.mentionAll = true;
     await sess.sock.sendMessage(chatId, editBody);
     const editedAt = Date.now();
     try {

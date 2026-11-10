@@ -27,7 +27,7 @@ npm run dev           # concurrently: backend :4000 (node --watch) + frontend :3
 Use `npm run dev` locally rather than `start.bat`/PM2. Those run the prod profile (`NODE_ENV=production`: VAPID keys required, prod cookies unless `backend/.env` overrides them, `next start` needs a build).
 
 ## Verify Changes
-There is no backend lint; backend tests cover Credentials, Employees, Ticketing, notification sound and idle presence. Confirm behaviour by driving the actual flow.
+There is no backend lint; backend tests cover Credentials, Employees, Ticketing, pins/stars, notification sound and idle presence. Confirm behaviour by driving the actual flow.
 
 | Task | Command |
 |------|---------|

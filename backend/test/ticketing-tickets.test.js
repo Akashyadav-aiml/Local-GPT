@@ -488,7 +488,8 @@ describe("ticket API", () => {
     // Anyone who writes may move it between open and waiting.
     let r = await call("ravi", "PATCH", `/tickets/${id}`, { status: "waiting_client" });
     assert.equal(r.json.ticket.status, "waiting_client");
-    r = await call("ravi", "PATCH", `/tickets/${id}`, { status: "waiting_finance" });
+    // Waiting on finance was removed on 2026-11-10.
+    assert.equal((await call("ravi", "PATCH", `/tickets/${id}`, { status: "waiting_finance" })).status, 400);
     r = await call("priya", "PATCH", `/tickets/${id}`, { category: "Deposit" });
     assert.equal(r.json.ticket.category, "Deposit");
     r = await call("priya", "PATCH", `/tickets/${id}`, { priority: "low" });
@@ -533,11 +534,10 @@ describe("ticket API", () => {
       added.map((e) => [e.type, e.fromValue, e.toValue]),
       [
         ["status_changed", "open", "waiting_client"],
-        ["status_changed", "waiting_client", "waiting_finance"],
         ["category_changed", "Trading platform", "Deposit"],
         ["priority_changed", "urgent", "low"],
         ["note_added", null, null],
-        ["closed", "waiting_finance", "done"],
+        ["closed", "waiting_client", "done"],
         ["reopened", "done", "open"],
         ["closed", "open", "done"],
         ["reopened", "done", "open"],
@@ -545,6 +545,69 @@ describe("ticket API", () => {
     );
     assert.deepEqual(added.filter((e) => e.type === "closed").map((e) => e.note), ["not_a_ticket", "done"]);
     assert.deepEqual(added.filter((e) => e.type === "reopened").map((e) => e.actorName), ["Ravi Kumar", "Boss Admin"]);
+  });
+
+  test("a note's @mentions are checked server-side and alert only the tagged teammates", async () => {
+    const id = ids.manual;
+    const subject = (await call("priya", "GET", `/tickets/${id}`)).json.ticket.subject;
+    // Maya's login is disabled: she can't be tagged any more.
+    await pool.query(`UPDATE auth_users SET enabled = FALSE WHERE id = $1`, [users.maya.userId]);
+    emitted.length = 0;
+    try {
+      const r = await call("priya", "POST", `/tickets/${id}/notes`, {
+        body: "@Ravi Kumar @Vik Viewer please check the settings",
+        mentions: [
+          { userId: users.ravi.userId, displayName: "Fake label" },
+          { userId: users.vik.userId },
+          { userId: users.ravi.userId },
+          { userId: users.maya.userId },
+          { userId: users.priya.userId },
+          { userId: 999999 },
+          { userId: "x" },
+        ],
+      });
+      assert.equal(r.status, 201);
+      assert.deepEqual(r.json.notes.at(-1).mentions, [
+        { userId: users.ravi.userId, displayName: "Ravi Kumar" },
+        { userId: users.vik.userId, displayName: "Vik Viewer" },
+      ]);
+      // Ravi and Vik get one alert each, in their own rooms; the writer, who
+      // tagged herself, is neither stored nor alerted.
+      const alerts = emitted.filter((e) => e.event === "ticket:mention");
+      assert.deepEqual(
+        alerts.map((e) => e.room),
+        [`user:${users.ravi.userId}`, `user:${users.vik.userId}`]
+      );
+      assert.deepEqual(alerts[0].payload, {
+        sessionId: SID,
+        ticketId: id,
+        ticketNo: `TKT-${id}`,
+        subject,
+        fromUserId: users.priya.userId,
+        fromUserName: "Priya Shah",
+        preview: "@Ravi Kumar @Vik Viewer please check the settings",
+        ts: alerts[0].payload.ts,
+      });
+
+      // A note without mentions alerts nobody and stores none.
+      emitted.length = 0;
+      const plain = await call("priya", "POST", `/tickets/${id}/notes`, { body: "no tags here" });
+      assert.equal(plain.json.notes.at(-1).mentions, null);
+      assert.deepEqual(emitted.filter((e) => e.event === "ticket:mention"), []);
+      // Viewers still can't write notes at all.
+      assert.equal((await call("vik", "POST", `/tickets/${id}/notes`, { body: "hi", mentions: [{ userId: users.ravi.userId }] })).status, 403);
+
+      // "Tagged me" lists the open tickets a note tagged you on, with its count;
+      // Maya (not tagged) and Priya (the writer) don't get it.
+      const tagged = async (who) => (await call(who, "GET", "/tickets?tab=tagged")).json.tickets.map((t) => t.id);
+      assert.deepEqual(await tagged("ravi"), [id]);
+      assert.deepEqual(await tagged("vik"), [id]);
+      assert.deepEqual(await tagged("priya"), []);
+      assert.equal((await call("ravi", "GET", "/tickets/summary")).json.tabs.tagged, 1);
+      assert.equal((await call("priya", "GET", "/tickets/summary")).json.tabs.tagged, 0);
+    } finally {
+      await pool.query(`UPDATE auth_users SET enabled = TRUE WHERE id = $1`, [users.maya.userId]);
+    }
   });
 
   test("a priority change moves the SLA deadline unless the ticket is done", async () => {
@@ -588,6 +651,7 @@ describe("ticket API", () => {
     const s = (await call("ravi", "GET", `/tickets/summary?dayStart=${T0}&from=${T0}&to=${T0 + 60 * MIN}`)).json;
     assert.deepEqual(s.tabs, {
       mine: (await get("tab=mine")).tickets.length,
+      tagged: (await get("tab=tagged")).tickets.length,
       open: open.tickets.length,
       waiting: 1,
       overdue: overdue.tickets.length,

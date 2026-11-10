@@ -47,7 +47,7 @@ export default function MentionRenderer({
       <span
         key={`mn-${key}`}
         title={user ? `${user.displayName} (mentioned)` : undefined}
-        className="font-semibold text-wa-out-tick rounded px-0.5 hover:bg-wa-hover cursor-default"
+        className="font-semibold text-wa-link rounded px-0.5 hover:bg-wa-hover cursor-default"
       >
         @{name}
       </span>
