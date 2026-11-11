@@ -386,8 +386,8 @@ app.use("/api/ai", aiRouter);
 app.use("/api/credentials", credentialsRouter);
 
 // Ticketing (docs/ticketing-plan.md): admin-only Group tags (each client's
-// WhatsApp groups under one tag) and the tickets that employees' portal replies
-// in those groups open and close (src/ticketing/engine.js). Sends nothing, only
+// WhatsApp groups under one tag) and the tickets employees open, close and
+// attach chat messages to by hand (src/ticketing/tickets.js). Sends nothing, only
 // reads chats/messages/group_metadata. Not mounted unless TICKETING_ENABLED=1;
 // while off, only /config answers ({ enabled: false }) and the sidebar hides it.
 if (process.env.TICKETING_ENABLED === "1") app.use("/api/ticketing", ticketingRouter);
@@ -1490,8 +1490,8 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     );
   }, NEWS_SESSION_TICK_MS).unref?.();
 
-  // Ticketing engine: every TICKET_ENGINE_TICK_MS (10s) it reads new portal
-  // replies in tagged groups and opens / closes tickets. Read-only on chat
-  // tables, never sends; idempotent per message. Off with the feature flag.
+  // Ticketing engine: only the per-minute SLA check (src/ticketing/sla.js).
+  // Nothing opens, closes or links a ticket on its own; chat messages join a
+  // ticket only through Attach to ticket. Off with the feature flag.
   if (process.env.TICKETING_ENABLED === "1") startTicketEngine({ io });
 })();

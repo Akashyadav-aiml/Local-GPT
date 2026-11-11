@@ -123,7 +123,8 @@ function noteLabel(e: TicketEvent): string | null {
 function eventTitle(e: TicketEvent): string {
   const who = e.actorName ?? (e.actorId == null ? "System" : "Someone");
   if (e.type === "done_ignored") return `${who} replied done — ignored (not the owner)`;
-  // A person's link is Attach to ticket; the system's is the client writing again.
+  // A person's link is Attach to ticket. A system link (no actor) is history:
+  // the follow-up linker that added the client's later messages was removed on 2026-11-10.
   if (e.type === "message_linked") {
     if (e.note === "internal") return "Team chat message tagged";
     return e.actorId != null ? "Message attached" : "Client wrote again (message added)";
@@ -174,7 +175,7 @@ export function TicketDrawer({
   useEffect(() => {
     void load();
   }, [load]);
-  // Someone else changed this ticket (closed it, the client wrote again, an
+  // Someone else changed this ticket (closed it, attached a message, an
   // SLA breach): show it now, so no button acts on a stale status.
   useSocketEvent<{ ids?: number[] }>(
     "ticketing:changed",
@@ -845,8 +846,8 @@ function Activity({ events }: { events: TicketEvent[] }) {
 /**
  * Messages put on the ticket besides its first one, oldest first: who wrote
  * each and when, its text, and how it got here. Default: the client's own
- * ("Attached by Akash" from Attach to ticket, or "Added automatically" when
- * the same client wrote again while the ticket was open). `team`: messages
+ * ("Attached by Akash" from Attach to ticket, or "Added automatically" on
+ * links the retired follow-up linker made before 2026-11-10). `team`: messages
  * from the team's own groups, tagged on with Attach to ticket, with the group
  * they were sent in. Each opens the chat at that message.
  */

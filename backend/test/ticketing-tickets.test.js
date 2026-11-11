@@ -1,8 +1,8 @@
-// Tickets opened by hand (the chat menu's Open ticket, New ticket), the
-// follow-up linker and SLA job (src/ticketing/engine.js, sla.js) and the ticket
-// API, against a throwaway Postgres database. Messages are inserted straight
-// into `messages`, as the WhatsApp pipeline would leave them. No chat reply
-// opens or closes a ticket. Needs DATABASE_URL (or TEST_DATABASE_URL) on a
+// Tickets opened by hand (the chat menu's Open ticket, New ticket), messages
+// attached by hand (Attach to ticket), the SLA job (src/ticketing/sla.js) and
+// the ticket API, against a throwaway Postgres database. Messages are inserted
+// straight into `messages`, as the WhatsApp pipeline would leave them. Nothing
+// opens, closes or links on its own. Needs DATABASE_URL (or TEST_DATABASE_URL) on a
 // server where the user may CREATE DATABASE; the real database is never touched.
 
 import { after, before, describe, mock, test } from "node:test";
@@ -33,7 +33,6 @@ const NORMAL_SLA = 240 * MIN;
 let server;
 let base;
 let pool;
-let runTicketTick;
 let runSlaTick;
 let closeTicket;
 let withTx;
@@ -90,7 +89,15 @@ async function msg({ chat = TAGGED, client = "A", text, at, by, phone = false, q
   return id;
 }
 
-const tick = (now) => runTicketTick({ io: fakeIo, now });
+/** The chat menu's Attach to ticket on a client message of TAGGED, clicked at test time `at`. */
+async function attachAt(who, ticketId, messageId, at) {
+  mock.timers.enable({ apis: ["Date"], now: at });
+  try {
+    return await call(who, "POST", `/tickets/${ticketId}/messages`, { chatId: TAGGED, messageId });
+  } finally {
+    mock.timers.reset();
+  }
+}
 /** The chat menu's Open ticket on a client message, clicked at test time `at`. */
 async function openFromChat(who, messageId, at) {
   mock.timers.enable({ apis: ["Date"], now: at });
@@ -126,7 +133,6 @@ const eventKinds = async (id) =>
 const lastEvent = async (id) =>
   (await pool.query(`SELECT kind, user_id, message_id FROM ticket_events WHERE ticket_id = $1 ORDER BY id DESC LIMIT 1`, [id]))
     .rows[0];
-const eventCount = async () => Number((await pool.query(`SELECT COUNT(*) AS n FROM ticket_events`)).rows[0].n);
 const links = async (id) =>
   (await pool.query(`SELECT message_id, role FROM ticket_messages WHERE ticket_id = $1 ORDER BY linked_at, message_id`, [id]))
     .rows.map((r) => [r.message_id, r.role]);
@@ -153,7 +159,6 @@ before(async () => {
   const { initWhatsAppSessionSchema } = await import("../src/whatsapp/db.js");
   const { initTicketingSchema } = await import("../src/ticketing/db.js");
   const { createSession } = await import("../src/auth/sessions.js");
-  ({ runTicketTick } = await import("../src/ticketing/engine.js"));
   ({ runSlaTick } = await import("../src/ticketing/sla.js"));
   ({ closeTicket, withTx } = await import("../src/ticketing/tickets.js"));
   const router = (await import("../src/ticketing/routes.js")).default;
@@ -229,19 +234,11 @@ after(async () => {
 const ids = {};
 
 describe("opening and linking", () => {
-  test("no chat reply opens a ticket: 'checking', 'on it' and the rest are plain chat", async () => {
+  test("Open ticket in the chat menu opens one ticket, owned by whoever clicked", async () => {
     ids.a1 = await msg({ client: "A", text: "I want an account\nwith 20k deposit", at: T0 + 1 * MIN });
-    ids.r1 = await msg({ text: "Checking 👍", at: T0 + 2 * MIN, by: "ravi", quoted: ids.a1 });
+    await msg({ text: "Checking 👍", at: T0 + 2 * MIN, by: "ravi", quoted: ids.a1 });
     await msg({ text: "on it too", at: T0 + 2.5 * MIN, by: "priya", quoted: ids.a1 });
     await msg({ text: "checking", at: T0 + 2.6 * MIN, phone: true, quoted: ids.a1 });
-    const u1 = await msg({ chat: UNTAGGED, client: "B", text: "hi", at: T0 + 2 * MIN });
-    await msg({ chat: UNTAGGED, text: "checking", at: T0 + 3 * MIN, by: "ravi", quoted: u1 });
-    await tick(T0 + 10 * MIN);
-    assert.deepEqual(await tickets(), []);
-    assert.equal(await eventCount(), 0);
-  });
-
-  test("Open ticket in the chat menu opens one ticket, owned by whoever clicked", async () => {
     emitted.length = 0;
     const r = await openFromChat("ravi", ids.a1, T0 + 11 * MIN);
     assert.equal(r.status, 201);
@@ -269,16 +266,13 @@ describe("opening and linking", () => {
     assert.equal((await tickets()).length, 1);
   });
 
-  test("the client's later messages link to their open ticket on their own; only its owner can split one off", async () => {
+  test("a message attached to someone's open ticket stays theirs; only its owner can split it off", async () => {
     ids.a2 = await msg({ client: "A", text: "any update?", at: T0 + 14 * MIN });
     ids.a3 = await msg({ client: "A", text: "also change my leverage", at: T0 + 14.5 * MIN });
-    emitted.length = 0;
-    const out = await tick(T0 + 15 * MIN);
-    assert.deepEqual(out.changed, [ids.tA]);
-    assert.deepEqual(emitted, [{ room: `wa:${SID}`, event: "ticketing:changed", payload: { ids: [ids.tA] } }]);
+    assert.equal((await attachAt("ravi", ids.tA, ids.a2, T0 + 15 * MIN)).status, 200);
+    assert.equal((await attachAt("ravi", ids.tA, ids.a3, T0 + 15.2 * MIN)).status, 200);
     assert.deepEqual(await eventKinds(ids.tA), ["opened", "message_linked", "message_linked"]);
-    assert.deepEqual(await lastEvent(ids.tA), { kind: "message_linked", user_id: null, message_id: ids.a3 });
-    assert.deepEqual((await tick(T0 + 15.5 * MIN)).changed, [], "linked once");
+    assert.deepEqual(await lastEvent(ids.tA), { kind: "message_linked", user_id: users.ravi.userId, message_id: ids.a3 });
 
     // TKT-A is Ravi's: Priya can't open a ticket on its follow-up.
     const menu = await openFromChat("priya", ids.a3, T0 + 16 * MIN);
@@ -297,47 +291,24 @@ describe("opening and linking", () => {
     assert.deepEqual(await links(tA3.id), [[ids.a3, "client"]]);
   });
 
-  test("questions a client sent before a ticket opened stay free: each can go to a different employee", async () => {
+  test("opening a ticket takes only its own message: the client's other questions can go to a different employee", async () => {
     const q1 = await msg({ client: "P", text: "Deposit not credited", at: T0 + 18 * MIN });
     const q2 = await msg({ client: "P", text: "Also my withdrawal is pending", at: T0 + 18.1 * MIN });
     await openFromChat("ravi", q1, T0 + 18.5 * MIN);
-    await tick(T0 + 19 * MIN);
     const t1 = await ticketOf(q1);
-    assert.ok(!(await links(t1.id)).some(([id]) => id === q2), "q2 was sent before the ticket opened, so it is not linked");
+    assert.deepEqual(await links(t1.id), [[q1, "client"]]);
     assert.equal((await openFromChat("priya", q2, T0 + 19.5 * MIN)).status, 201);
     assert.deepEqual([(await ticketOf(q2))?.by, t1.by], [users.priya.userId, users.ravi.userId]);
   });
 
-  test("a ticket closes only by hand; 'done' in the chat changes nothing", async () => {
+  test("Close ticket closes it, recording who closed it", async () => {
     ids.c1 = await msg({ client: "C", text: "Bonus not credited", at: T0 + 31 * MIN });
     await openFromChat("priya", ids.c1, T0 + 32 * MIN);
     ids.tC = (await ticketOf(ids.c1)).id;
-    const before = await eventCount();
-    const linksBefore = await links(ids.tA);
-    await msg({ text: "done", at: T0 + 39 * MIN, by: "ravi", quoted: ids.a1 }); // the owner
-    await msg({ text: "Done ✅", at: T0 + 39.2 * MIN, by: "ravi", quoted: ids.a2 });
-    await msg({ text: "resolved", at: T0 + 39.4 * MIN, by: "ravi" });
-    await msg({ text: "done", at: T0 + 39.8 * MIN, by: "boss", quoted: ids.c1 }); // an admin
-    await tick(T0 + 45 * MIN);
-    assert.equal((await ticketOf(ids.a1)).status, "open");
-    assert.equal((await ticketOf(ids.c1)).status, "open");
-    assert.equal(await eventCount(), before, "no events");
-    assert.deepEqual(await links(ids.tA), linksBefore, "the replies are not linked either");
-
-    // Closed by hand (the Close ticket button), here by its owner.
+    // The Close ticket button, here by its owner.
     await closeByHand(ids.tA, "ravi", T0 + 46 * MIN);
     const t = await ticketOf(ids.a1);
     assert.deepEqual([t.status, t.closedBy, t.reason], ["done", users.ravi.userId, "done"]);
-  });
-
-  test("the linker never changes a chat message", async () => {
-    const snapshot = async () =>
-      (await pool.query(`SELECT md5(string_agg(m::text, '|' ORDER BY id)) AS h FROM messages m`)).rows[0].h;
-    await msg({ client: "C", text: "any news on the bonus?", at: T0 + 50 * MIN });
-    const withNew = await snapshot();
-    await tick(T0 + 55 * MIN);
-    assert.equal(await snapshot(), withNew);
-    assert.equal((await links(ids.tC)).length, 2, "the follow-up joined TKT-C");
   });
 });
 

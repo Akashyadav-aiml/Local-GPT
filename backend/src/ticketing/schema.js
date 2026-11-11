@@ -16,11 +16,11 @@
 //   ticket_notes       internal notes, never sent anywhere
 //   ticket_sla         minutes to the SLA deadline per priority (Settings)
 //   ticket_categories  the admin-editable category list
-//   ticket_engine_state   when the follow-up linker first ran (./engine.js)
 //
 // Tickets open only by hand since 2026-11-09. The tables the old "checking"
-// reply engine used (ticket_keywords, ticket_engine_seen) are no longer
-// created or read; an existing database keeps them, untouched.
+// reply engine used (ticket_keywords, ticket_engine_seen) and the follow-up
+// linker's ticket_engine_state (retired 2026-11-10) are no longer created or
+// read; an existing database keeps them, untouched.
 //
 // Invariants: one ticket per client message (ux_tickets_chat_message); at
 // most one sla_breached event per ticket (ux_ticket_events_sla).
@@ -125,10 +125,6 @@ async function migrate(db) {
     CREATE INDEX IF NOT EXISTS ix_ticket_notes_ticket ON ticket_notes (ticket_id, created_at);
     CREATE TABLE IF NOT EXISTS ticket_categories (
       name  TEXT PRIMARY KEY
-    );
-    CREATE TABLE IF NOT EXISTS ticket_engine_state (
-      session_id  TEXT PRIMARY KEY,
-      enabled_at  BIGINT NOT NULL
     );
   `);
 
