@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import clsx from "clsx";
 import { AlarmClock, CheckCircle2, Hourglass, Inbox } from "lucide-react";
 
@@ -5,20 +6,29 @@ import type { TicketSummary, TicketTab } from "@/lib/ticketing";
 
 type Tile = {
   label: string;
-  value: (s: TicketSummary) => string;
+  count: (s: TicketSummary) => number;
   icon: typeof Inbox;
   /** The list that shows exactly these tickets (Done = closed today). */
   tab: TicketTab;
-  /** Highlights the tile when it needs attention. */
-  alert?: (s: TicketSummary) => boolean;
+  /**
+   * The tile's colour, a theme token. Same meaning as the pills in TicketBits:
+   * gold = open, red = past SLA, grey = waiting, green = done.
+   */
+  tone: string;
+  /** Turns the number the tile's colour and deepens the tint while it is above zero. */
+  alert?: boolean;
 };
 
 const TILES: Tile[] = [
-  { label: "Open now", value: (s) => String(s.openNow), icon: Inbox, tab: "open" },
-  { label: "Past SLA", value: (s) => String(s.pastSla), icon: AlarmClock, tab: "overdue", alert: (s) => s.pastSla > 0 },
-  { label: "Waiting on client", value: (s) => String(s.waiting), icon: Hourglass, tab: "waiting" },
-  { label: "Closed today", value: (s) => String(s.closedToday), icon: CheckCircle2, tab: "done" },
+  { label: "Open now", count: (s) => s.openNow, icon: Inbox, tab: "open", tone: "var(--text-accent)" },
+  { label: "Past SLA", count: (s) => s.pastSla, icon: AlarmClock, tab: "overdue", tone: "var(--status-offline)", alert: true },
+  { label: "Waiting on client", count: (s) => s.waiting, icon: Hourglass, tab: "waiting", tone: "var(--status-away)" },
+  { label: "Closed today", count: (s) => s.closedToday, icon: CheckCircle2, tab: "done", tone: "var(--status-online)" },
 ];
+
+// Every colour below is the tile's `--tone` mixed into the theme's surface or
+// text colour, so both themes stay readable.
+const TONED_TEXT = "text-[color-mix(in_srgb,var(--tone)_80%,var(--text-primary))]";
 
 /**
  * The four headline numbers from /tickets/summary. Each tile is a button that
@@ -38,7 +48,8 @@ export function TicketStats({
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
       {TILES.map((t) => {
         const Icon = t.icon;
-        const alert = summary != null && t.alert?.(summary);
+        const n = summary ? t.count(summary) : null;
+        const alert = Boolean(t.alert && n);
         const on = active === t.tab;
         return (
           <button
@@ -47,37 +58,43 @@ export function TicketStats({
             onClick={() => onPick(t.tab)}
             aria-pressed={on}
             title={`Show ${t.label.toLowerCase()}`}
+            style={{ "--tone": t.tone } as CSSProperties}
             className={clsx(
-              "rounded-xl border px-4 py-3 min-w-0 text-left transition-colors",
+              "relative overflow-hidden rounded-xl border pl-5 pr-4 py-3 min-w-0 text-left transition-colors",
+              "border-[color-mix(in_srgb,var(--tone)_28%,transparent)] hover:border-[color-mix(in_srgb,var(--tone)_55%,transparent)]",
               alert
-                ? "bg-[color-mix(in_srgb,var(--status-offline)_8%,var(--bg-surface))] border-[color-mix(in_srgb,var(--status-offline)_35%,transparent)] hover:bg-[color-mix(in_srgb,var(--status-offline)_12%,var(--bg-surface))]"
-                : "bg-bg-surface border-border-subtle hover:bg-[color-mix(in_srgb,var(--text-primary)_5%,var(--bg-surface))]",
-              on && "ring-2 ring-text-accent/60"
+                ? "bg-[linear-gradient(135deg,color-mix(in_srgb,var(--tone)_24%,var(--bg-surface)),color-mix(in_srgb,var(--tone)_8%,var(--bg-surface)))]"
+                : "bg-[linear-gradient(135deg,color-mix(in_srgb,var(--tone)_13%,var(--bg-surface)),var(--bg-surface)_70%)]",
+              on && "ring-2 ring-[color-mix(in_srgb,var(--tone)_60%,transparent)]"
             )}
           >
-            <div className="flex items-start gap-2 text-xs text-text-tertiary">
-              <Icon
-                size={14}
+            <span className="absolute inset-y-0 left-0 w-1 bg-[color:var(--tone)]" aria-hidden />
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-medium leading-snug text-text-tertiary">{t.label}</div>
+                {n != null ? (
+                  <div
+                    className={clsx(
+                      "mt-1 text-2xl font-semibold tabular-nums tracking-tight",
+                      alert ? TONED_TEXT : "text-text-primary"
+                    )}
+                  >
+                    {n}
+                  </div>
+                ) : (
+                  <div className="mt-1.5 h-7 w-12 rounded bg-bg-elevated animate-pulse" aria-hidden />
+                )}
+              </div>
+              <span
                 className={clsx(
-                  "shrink-0 mt-px",
-                  alert && "text-[color-mix(in_srgb,var(--status-offline)_80%,var(--text-primary))]"
+                  "shrink-0 w-9 h-9 rounded-lg flex items-center justify-center bg-[color-mix(in_srgb,var(--tone)_16%,transparent)]",
+                  TONED_TEXT
                 )}
                 aria-hidden
-              />
-              <span className="leading-snug">{t.label}</span>
-            </div>
-            {summary ? (
-              <div
-                className={clsx(
-                  "mt-1.5 text-2xl font-semibold tabular-nums tracking-tight",
-                  alert ? "text-[color-mix(in_srgb,var(--status-offline)_80%,var(--text-primary))]" : "text-text-primary"
-                )}
               >
-                {t.value(summary)}
-              </div>
-            ) : (
-              <div className="mt-2 h-7 w-12 rounded bg-bg-elevated animate-pulse" aria-hidden />
-            )}
+                <Icon size={18} />
+              </span>
+            </div>
           </button>
         );
       })}

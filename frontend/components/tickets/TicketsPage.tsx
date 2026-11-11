@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import { Plus } from "lucide-react";
+import { CheckCircle2, Inbox, Plus, SearchX, Ticket as TicketIcon } from "lucide-react";
 
 import { NewTicketDialog } from "@/components/tickets/NewTicketDialog";
 import { dayStartOf } from "@/components/tickets/TicketBits";
@@ -16,7 +16,7 @@ import {
 } from "@/components/tickets/TicketDateRange";
 import { TicketDrawer } from "@/components/tickets/TicketDrawer";
 import { TicketFilters } from "@/components/tickets/TicketFilters";
-import { HOVER_WASH, SELECTED_WASH } from "@/components/tickets/TicketBits";
+import { HOVER_WASH, TONE, type Tone } from "@/components/tickets/TicketBits";
 import { TicketStats } from "@/components/tickets/TicketStats";
 import { TicketTable, TicketTableSkeleton } from "@/components/tickets/TicketTable";
 import { apiFailure } from "@/lib/employees";
@@ -36,13 +36,14 @@ import {
   type TicketTab,
 } from "@/lib/ticketing";
 
-const TABS: { tab: TicketTab; label: string }[] = [
-  { tab: "open", label: "All open" },
-  { tab: "mine", label: "My open" },
-  { tab: "tagged", label: "Tagged me" },
-  { tab: "waiting", label: "Waiting" },
-  { tab: "overdue", label: "Overdue" },
-  { tab: "done", label: "Done" },
+// `tone` colours the tab's count while it is above zero (same meanings as the pills).
+const TABS: { tab: TicketTab; label: string; tone: Tone }[] = [
+  { tab: "open", label: "All open", tone: "accent" },
+  { tab: "mine", label: "My open", tone: "accent" },
+  { tab: "tagged", label: "Tagged me", tone: "accent" },
+  { tab: "waiting", label: "Waiting", tone: "away" },
+  { tab: "overdue", label: "Overdue", tone: "danger" },
+  { tab: "done", label: "Done", tone: "success" },
 ];
 
 const EMPTY: Record<TicketTab, string> = {
@@ -290,9 +291,17 @@ export default function TicketsPage() {
     <div className="h-full overflow-y-auto bg-bg-base">
       <div className="max-w-7xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-4">
         <div className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="min-w-0">
-            <h1 className="text-2xl font-semibold text-text-primary tracking-tight">Tickets</h1>
-            <p className="text-sm text-text-tertiary mt-0.5">Client issues the team is working on. Clients never see this.</p>
+          <div className="min-w-0 flex items-center gap-3">
+            <span
+              className={clsx("shrink-0 w-10 h-10 rounded-xl border flex items-center justify-center", TONE.accent)}
+              aria-hidden
+            >
+              <TicketIcon size={20} />
+            </span>
+            <div className="min-w-0">
+              <h1 className="text-2xl font-semibold text-text-primary tracking-tight">Tickets</h1>
+              <p className="text-sm text-text-tertiary mt-0.5">Client issues the team is working on. Clients never see this.</p>
+            </div>
           </div>
           {canWrite && (
             <button
@@ -333,18 +342,18 @@ export default function TicketsPage() {
                     aria-selected={active}
                     onClick={() => chooseTab(t.tab)}
                     className={clsx(
-                      "px-2.5 sm:px-3 py-1.5 rounded-md text-sm font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap",
-                      active ? clsx(SELECTED_WASH, "text-text-primary") : clsx("text-text-tertiary hover:text-text-primary", HOVER_WASH)
+                      "px-2.5 sm:px-3 py-1.5 rounded-md border text-sm font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap",
+                      active
+                        ? "text-text-primary bg-[color-mix(in_srgb,var(--text-accent)_14%,transparent)] border-[color-mix(in_srgb,var(--text-accent)_40%,transparent)]"
+                        : clsx("border-transparent text-text-tertiary hover:text-text-primary", HOVER_WASH)
                     )}
                   >
                     {t.label}
                     {n != null && (
                       <span
                         className={clsx(
-                          "text-xs tabular-nums",
-                          t.tab === "overdue" && n > 0
-                            ? "font-semibold text-[color-mix(in_srgb,var(--status-offline)_80%,var(--text-primary))]"
-                            : "text-text-tertiary"
+                          "min-w-5 px-1.5 rounded-full border text-[11px] leading-[18px] font-semibold tabular-nums text-center",
+                          TONE[n > 0 ? t.tone : "tertiary"]
                         )}
                       >
                         {n}
@@ -393,7 +402,17 @@ export default function TicketsPage() {
         {!tickets || (shownKey !== viewKey && !error) ? (
           !error && <TicketTableSkeleton />
         ) : tickets.length === 0 ? (
-          <div className="rounded-xl bg-bg-surface border border-border-subtle px-6 py-12 text-center text-sm text-text-tertiary">
+          <div className="rounded-xl bg-bg-surface border border-border-subtle px-6 py-12 flex flex-col items-center gap-3 text-center text-sm text-text-tertiary">
+            <span
+              className={clsx(
+                "w-11 h-11 rounded-xl border flex items-center justify-center",
+                // Nothing left to do on an open tab is good news; an empty Done tab or search is just empty.
+                TONE[filtered || tab === "done" ? "tertiary" : "success"]
+              )}
+              aria-hidden
+            >
+              {filtered ? <SearchX size={20} /> : tab === "done" ? <Inbox size={20} /> : <CheckCircle2 size={20} />}
+            </span>
             {emptyText}
           </div>
         ) : (
