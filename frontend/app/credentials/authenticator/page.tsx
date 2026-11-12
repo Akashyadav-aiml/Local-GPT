@@ -18,7 +18,6 @@ import { useRouter, useSearchParams } from "next/navigation";
 import clsx from "clsx";
 import {
   ArrowLeft,
-  ChevronRight,
   FolderPlus,
   KeyRound,
   Loader2,
@@ -26,7 +25,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Trash2,
 } from "lucide-react";
@@ -39,7 +37,6 @@ import {
 } from "@/components/credentials/AuthenticatorFormModal";
 import { Modal, ghostButton, primaryButton, secondaryButton, textInput } from "@/components/credentials/Modal";
 import { PageHeader, Panel } from "@/components/credentials/ui";
-import { useVault } from "@/components/credentials/VaultProvider";
 import { notify } from "@/lib/notify";
 import {
   AUTHENTICATOR_LIMITS,
@@ -53,15 +50,12 @@ import {
   deleteAuthenticatorSection,
   groupOtp,
   listAuthenticators,
-  listDeletedAuthenticators,
   renameAuthenticatorSection,
   reportAuthenticatorCopy,
-  restoreAuthenticator,
   updateAuthenticator,
   type AuthenticatorEntry,
   type AuthenticatorPatch,
   type AuthenticatorSection,
-  type DeletedAuthenticator,
 } from "@/lib/credentials";
 
 type Load =
@@ -102,7 +96,6 @@ export default function AuthenticatorRoute() {
 function AuthenticatorPage() {
   const { user } = useAuth();
   const allowed = canAccessCredentials(user?.role);
-  const isAdmin = useVault().status?.role === "admin";
   const router = useRouter();
   const sectionParam = useSearchParams().get("section");
 
@@ -112,8 +105,6 @@ function AuthenticatorPage() {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<AuthenticatorEntry | null>(null);
   const [sectionForm, setSectionForm] = useState<null | { section: AuthenticatorSection | null }>(null);
-  const [deleted, setDeleted] = useState<DeletedAuthenticator[] | null>(null);
-  const [showDeleted, setShowDeleted] = useState(false);
   const [refreshFailed, setRefreshFailed] = useState(false);
   const [confirm, confirmDialog] = useConfirm();
   const timer = useRef<number | undefined>(undefined);
@@ -151,19 +142,9 @@ function AuthenticatorPage() {
     }
   }, []);
 
-  const loadDeleted = useCallback(async () => {
-    if (!isAdmin) return;
-    try {
-      setDeleted(await listDeletedAuthenticators());
-    } catch {
-      setDeleted([]);
-    }
-  }, [isAdmin]);
-
   useEffect(() => {
     if (!allowed) return;
     void load();
-    void loadDeleted();
     const onVisible = () => {
       if (document.visibilityState === "visible") void load();
       else window.clearTimeout(timer.current);
@@ -173,7 +154,7 @@ function AuthenticatorPage() {
       document.removeEventListener("visibilitychange", onVisible);
       window.clearTimeout(timer.current);
     };
-  }, [allowed, load, loadDeleted]);
+  }, [allowed, load]);
 
   // Countdown clock.
   useEffect(() => {
@@ -239,26 +220,16 @@ function AuthenticatorPage() {
     const ok = await confirm({
       title: `Delete ‘${entry.name}’?`,
       body:
-        "Its codes disappear for everyone. Make sure the account still has another way to sign in. A Credentials admin can restore it from Recently deleted.",
+        "Its codes disappear for everyone and can’t be brought back here; Activity keeps a record of the delete. Make sure the account still has another way to sign in.",
       confirmLabel: "Delete",
     });
     if (!ok) return;
     try {
       await deleteAuthenticator(entry.id);
       notify.success("Account deleted");
-      await Promise.all([load(), loadDeleted()]);
+      await load();
     } catch (e) {
       notify.error("Couldn’t delete", { description: e instanceof Error ? e.message : undefined });
-    }
-  }
-
-  async function restore(d: DeletedAuthenticator) {
-    try {
-      await restoreAuthenticator(d.id);
-      notify.success(`Restored ‘${d.name}’`);
-      await Promise.all([load(), loadDeleted()]);
-    } catch (e) {
-      notify.error("Couldn’t restore", { description: e instanceof Error ? e.message : undefined });
     }
   }
 
@@ -503,48 +474,6 @@ function AuthenticatorPage() {
     <Page>
       {header}
       {body}
-
-      {open === undefined && isAdmin && deleted && deleted.length > 0 && (
-        <section className="mt-8">
-          <button
-            type="button"
-            onClick={() => setShowDeleted((s) => !s)}
-            aria-expanded={showDeleted}
-            className="flex items-center gap-2 text-sm font-medium text-text-secondary hover:text-text-primary"
-          >
-            <ChevronRight size={15} aria-hidden className={clsx("transition-transform", showDeleted && "rotate-90")} />
-            Recently deleted <span className="text-text-tertiary">({deleted.length})</span>
-          </button>
-          {showDeleted && (
-            <ul className="mt-3 space-y-2">
-              {deleted.map((d) => (
-                <li
-                  key={d.id}
-                  className="flex items-center gap-3 rounded-xl border border-border-subtle bg-bg-surface px-4 py-3 opacity-70"
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-medium text-text-primary truncate">{d.name}</p>
-                    <p className="text-[12px] text-text-tertiary">
-                      {d.account ? `${d.account} · ` : ""}
-                      {d.sectionId !== null && sectionName.has(d.sectionId) ? `${sectionName.get(d.sectionId)} · ` : ""}
-                      deleted {new Date(d.deletedAt).toLocaleString()}
-                      {d.deletedBy ? ` by ${d.deletedBy}` : ""}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void restore(d)}
-                    aria-label={`Restore ${d.name}`}
-                    className={secondaryButton}
-                  >
-                    <RotateCcw size={14} aria-hidden /> Restore
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      )}
 
       <AuthenticatorAddModal
         open={adding}

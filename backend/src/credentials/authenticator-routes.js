@@ -6,9 +6,7 @@
 //   GET    /                    live entries WITH current + next codes, plus every section (audited `otp_view`, throttled)
 //   POST   /                    add { name?, account?, issuer?, secret | uri, algorithm?, digits?, period?, sectionId? }
 //   PATCH  /:aid                rename / change account or section; secret or uri replaces the key
-//   DELETE /:aid                any vault user: soft delete
-//   GET    /deleted             Credentials admin: soft-deleted entries (no keys, no codes)
-//   POST   /:aid/restore        Credentials admin: undo a delete
+//   DELETE /:aid                any vault user: soft delete (audited `otp_delete`; there is no restore)
 //   POST   /:aid/audit          browser-reported copy { action: "copy" }
 //   POST   /sections            any vault user: new section { name }
 //   PATCH  /sections/:sid       any vault user: rename { name }
@@ -30,17 +28,13 @@ import {
   deleteAuthenticator,
   deleteSection,
   getAuthenticatorCodes,
-  listDeletedAuthenticators,
   renameSection,
-  restoreAuthenticator,
   updateAuthenticator,
 } from "./authenticators.js";
 import { recordAudit } from "./db.js";
-import { requireVaultAdmin } from "./vault.js";
 import { pool } from "../../db.js";
 
 const router = express.Router();
-const adminOnly = requireVaultAdmin();
 
 // The page refetches about once per code period (30 s) plus on tab focus.
 const codesLimit = rateLimit({ capacity: 20, refillPerSec: 1 / 3, scope: "cred-otp" });
@@ -74,16 +68,7 @@ router.post(
   })
 );
 
-// Before /:aid routes, which would read "deleted" as an id.
-router.get(
-  "/deleted",
-  adminOnly,
-  asyncRoute(async (_req, res) => {
-    res.json(await listDeletedAuthenticators());
-  })
-);
-
-// Sections, also before /:aid.
+// Sections, before /:aid.
 function sectionNotFound() {
   const e = new Error("Section not found");
   e.status = 404;
@@ -144,19 +129,6 @@ router.delete(
     const { actor, ip } = ctx(req);
     if (!(await deleteAuthenticator(actor, ip, id))) throw notFound();
     res.status(204).end();
-  })
-);
-
-router.post(
-  "/:aid/restore",
-  requireCsrf(),
-  adminOnly,
-  asyncRoute(async (req, res) => {
-    const id = parseId(req.params.aid, "authenticator id");
-    const { actor, ip } = ctx(req);
-    const out = await restoreAuthenticator(actor, ip, id);
-    if (!out) throw notFound();
-    res.json(out);
   })
 );
 

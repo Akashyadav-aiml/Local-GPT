@@ -388,11 +388,6 @@ export type AuthenticatorPatch = {
 /** A group on the Authenticator page (TFB, Centroid, Internal…). */
 export type AuthenticatorSection = { id: number; name: string };
 
-export type DeletedAuthenticator = Omit<AuthenticatorEntry, "code" | "next" | "expiresAt"> & {
-  deletedAt: number;
-  deletedBy: string | null;
-};
-
 const OTP = `${BASE}/authenticators`;
 
 /** Live codes and every section. The server records an `otp_view` (at most every 10 minutes per user). */
@@ -402,8 +397,6 @@ export const createAuthenticator = (input: AuthenticatorCreate) => guarded(postJ
 export const updateAuthenticator = (id: number, patch: AuthenticatorPatch) =>
   guarded(patchJSON<{ id: number }>(`${OTP}/${id}`, patch));
 export const deleteAuthenticator = (id: number) => guarded(deleteJSON<void>(`${OTP}/${id}`));
-export const listDeletedAuthenticators = () => guarded(getJSON<DeletedAuthenticator[]>(`${OTP}/deleted`, noStore));
-export const restoreAuthenticator = (id: number) => guarded(postJSON<{ id: number }>(`${OTP}/${id}/restore`, {}));
 export const createAuthenticatorSection = (name: string) =>
   guarded(postJSON<AuthenticatorSection>(`${OTP}/sections`, { name }));
 export const renameAuthenticatorSection = (id: number, name: string) =>

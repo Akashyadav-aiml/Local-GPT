@@ -198,42 +198,21 @@ export async function updateAuthenticator(actor, ip, id, input) {
   });
 }
 
-async function setDeleted(actor, ip, id, deleted) {
+/**
+ * Soft delete: the row stays (Activity keeps showing its name) but nothing in
+ * the UI lists or restores it; the `otp_delete` audit row records who and when.
+ */
+export async function deleteAuthenticator(actor, ip, id) {
   return inTransaction(async (db) => {
     const { rows } = await db.query(
-      deleted
-        ? `UPDATE credential_authenticators SET deleted_at = $2, deleted_by_user_id = $3
-            WHERE id = $1 AND deleted_at IS NULL RETURNING id, name`
-        : `UPDATE credential_authenticators
-              SET deleted_at = NULL, deleted_by_user_id = NULL, updated_at = $2, updated_by_user_id = $3
-            WHERE id = $1 AND deleted_at IS NOT NULL RETURNING id, name`,
+      `UPDATE credential_authenticators SET deleted_at = $2, deleted_by_user_id = $3
+        WHERE id = $1 AND deleted_at IS NULL RETURNING id, name`,
       [id, Date.now(), actor.id]
     );
     if (!rows[0]) return null;
-    await recordAudit(db, {
-      actor,
-      ip,
-      action: deleted ? "otp_delete" : "otp_restore",
-      authenticatorId: id,
-      detail: { name: rows[0].name },
-    });
+    await recordAudit(db, { actor, ip, action: "otp_delete", authenticatorId: id, detail: { name: rows[0].name } });
     return { id };
   });
-}
-
-export const deleteAuthenticator = (actor, ip, id) => setDeleted(actor, ip, id, true);
-export const restoreAuthenticator = (actor, ip, id) => setDeleted(actor, ip, id, false);
-
-/** Soft-deleted entries, newest first, for a Credentials admin to restore. No keys. */
-export async function listDeletedAuthenticators() {
-  const { rows } = await pool.query(
-    `SELECT ${SUMMARY_COLS}, a.deleted_at, u.username AS deleted_by
-       FROM credential_authenticators a
-       LEFT JOIN auth_users u ON u.id = a.deleted_by_user_id
-      WHERE a.deleted_at IS NOT NULL
-      ORDER BY a.deleted_at DESC`
-  );
-  return rows.map((r) => ({ ...toSummary(r), deletedAt: Number(r.deleted_at), deletedBy: r.deleted_by ?? null }));
 }
 
 /** For browser-reported copies: the entry must be live. */

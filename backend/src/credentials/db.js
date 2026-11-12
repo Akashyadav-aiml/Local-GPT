@@ -49,7 +49,7 @@ export const AUDIT_ACTIONS = [
   "otp_create",
   "otp_update",
   "otp_delete",
-  "otp_restore",
+  "otp_restore", // no longer written (restore was removed); kept so old rows stay valid
   "otp_view",
   "otp_copy",
   "otp_section_create",

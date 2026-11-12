@@ -257,22 +257,20 @@ describe("authenticator API", () => {
     assert.equal((await auditRows("otp_copy")).length, 1);
   });
 
-  test("any vault user deletes; only a Credentials admin lists and restores", async () => {
+  test("any vault user deletes; nothing lists or restores it, Activity records it", async () => {
     assert.equal((await call("operator", "DELETE", `/${linkId}`)).status, 204);
     assert.equal((await call("operator", "DELETE", `/${linkId}`)).status, 404, "already deleted");
     const live = await call("second", "GET", "/");
     assert.deepEqual(live.json.items.map((i) => i.id), [centroidId]);
     assert.equal((await call("operator", "POST", `/${linkId}/audit`, { action: "copy" })).status, 404);
 
-    assert.equal((await call("operator", "GET", "/deleted")).status, 403);
-    assert.equal((await call("operator", "POST", `/${linkId}/restore`)).status, 403);
-    const deleted = await call("admin", "GET", "/deleted");
-    assert.equal(deleted.status, 200);
-    assert.deepEqual(deleted.json.map((d) => [d.id, d.deletedBy]), [[linkId, "operator"]]);
-    assert.ok(!deleted.text.includes(KEY2));
-
-    assert.equal((await call("admin", "POST", `/${linkId}/restore`)).status, 200);
-    assert.equal((await call("admin", "GET", "/")).json.items.length, 2);
+    assert.equal((await call("admin", "GET", "/deleted")).status, 404, "no deleted list");
+    assert.equal((await call("admin", "POST", `/${linkId}/restore`)).status, 404, "no restore");
+    const deletes = await auditRows("otp_delete");
+    assert.deepEqual(
+      deletes.map((a) => [a.user_id, a.authenticator_id, a.detail.name]),
+      [[users.operator.id, linkId, "4XBO Credentials"]]
+    );
   });
 
   test("the Activity feed names the key", async () => {
