@@ -48,6 +48,27 @@ function ensureSimulationDashboard(who) {
   link(who.id, dbm.ensureUser(store, `${local}@portal.local`, { hostName: who.name, notifyEmail: '' }).id);
 }
 
+const EMAIL_OK = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// The portal's Employees (its Employees page: active and on leave, the portal's own default) whose
+// name, email or role matches q, for the Co-hosts field: [{ name, email }], at most `limit`. Asked
+// with the signed-in person's own portal cookie (GET <CRM_API_URL>/api/employees), so the portal
+// decides what they may see; signed out there means an empty list. Throws when the portal cannot be
+// reached or answers with an error.
+async function people(raw, q, limit = 8) {
+  const params = new URLSearchParams({ page_size: String(limit) });
+  if (q) params.set('q', q);
+  const res = await fetch(`${config.crm.apiUrl}/api/employees?${params}`, {
+    headers: { accept: 'application/json', cookie: `${config.crm.sessionCookie}=${encodeURIComponent(raw)}` },
+    redirect: 'manual', signal: AbortSignal.timeout(5000),
+  });
+  if (res.status === 401 || res.status === 403) return [];
+  if (!res.ok) throw new Error(`the portal answered ${res.status}`);
+  const items = (await res.json().catch(() => null))?.items;
+  return (Array.isArray(items) ? items : [])
+    .map(e => ({ name: String(e?.name ?? '').trim().slice(0, 100), email: String(e?.email ?? '').trim().toLowerCase() }))
+    .filter(e => EMAIL_OK.test(e.email));
+}
+
 async function bridge(req, res, next) {
   const raw = auth.readCookie(req, config.crm.sessionCookie);
   // Google's redirect back to /auth/google/callback is a cross-site navigation, so a portal cookie with
@@ -73,4 +94,4 @@ async function bridge(req, res, next) {
   next();
 }
 
-module.exports = { useDb, bridge, link, dashboardOf };
+module.exports = { useDb, bridge, link, dashboardOf, people };

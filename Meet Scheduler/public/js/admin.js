@@ -99,6 +99,59 @@
   function fmtHost(iso, opts) { return MS.fmtTime(iso, hostTz(), opts); }
   const dateKeyHost = iso => new Intl.DateTimeFormat('en-CA', { timeZone: hostTz(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso));
 
+  // ---------- Message for WhatsApp ----------
+  // A ready-to-paste message for a meeting, shown after it is made so the host can copy it into a
+  // WhatsApp group. It copies Google's own wording: a booking reads like Google Calendar's joining
+  // info without its title line (the founder's call: the meeting type's name, e.g. "Introductory call",
+  // stays out), so "Friday, November 13 · 2:00 – 2:30pm", "Time zone: Asia/Kolkata", "Google Meet
+  // joining info", "Google Meet link: …" (Google says "Video call link"; the founder asked for this);
+  // an instant meeting like Google Meet's "To join the video meeting, click this link: …". Times are
+  // the host's. Notes stay out: they can be internal.
+  // "2:00 – 2:30pm", or "11:30am – 12:30pm" when the half of the day changes, as Google writes it.
+  function googleRange(startIso, endIso, tz) {
+    const parts = iso => {
+      const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit', hour12: true })
+        .formatToParts(new Date(iso)).map(x => [x.type, x.value]));
+      return { time: `${p.hour}:${p.minute}`, half: (p.dayPeriod || '').toLowerCase() };
+    };
+    const a = parts(startIso), b = parts(endIso);
+    return a.half === b.half ? `${a.time} – ${b.time}${b.half}` : `${a.time}${a.half} – ${b.time}${b.half}`;
+  }
+  function waMessage(m) {
+    if (m.kind === 'instant') return `To join the video meeting, click this link: ${m.meetLink}`;
+    const tz = hostTz();
+    const sameYear = new Date(m.start).getFullYear() === new Date().getFullYear();
+    const day = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', month: 'long', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }) })
+      .format(new Date(m.start));
+    const lines = [`${day} · ${googleRange(m.start, m.end, tz)}`, `Time zone: ${tz}`];
+    if (m.format === 'in_person') lines.push(`Location: ${m.location || 'address to follow'}`);
+    else if (m.meetLink) lines.push('Google Meet joining info', `Google Meet link: ${m.meetLink}`);
+    return lines.join('\n');
+  }
+  function waBlock(m) {
+    const text = waMessage(m);
+    const noLink = m.format !== 'in_person' && !m.meetLink;
+    return `<div class="wa-share">
+      <div class="wa-share-head"><span class="label" id="wa-label">Message for WhatsApp</span>
+        <button type="button" class="btn btn-small" data-copy-wa>Copy message</button></div>
+      <textarea class="wa-share-text" readonly rows="${text.split('\n').length}" aria-labelledby="wa-label">${esc(text)}</textarea>
+      <p class="hint">${noLink ? 'There is no Meet link in it yet: copy the link from Bookings once it shows, or paste the message without it.'
+        : 'Paste it in the client\'s WhatsApp group.'}</p>
+    </div>`;
+  }
+  // One handler for every Copy message button: copies the text beside it.
+  document.addEventListener('click', async e => {
+    const btn = e.target.closest('[data-copy-wa]');
+    if (!btn) return;
+    const box = btn.closest('.wa-share').querySelector('textarea');
+    try {
+      await navigator.clipboard.writeText(box.value);
+      toast('Message copied. Paste it in WhatsApp.');
+      btn.textContent = 'Copied'; btn.classList.add('is-done');
+      setTimeout(() => { btn.textContent = 'Copy message'; btn.classList.remove('is-done'); }, 1600);
+    } catch { box.select(); toast('Press Ctrl+C to copy the selected message.'); }
+  });
+
   // ---------- Signed out ----------
   // /admin decides on the server which page to send (the panel, or the page pointing to the 4XBO Portal
   // sign-in), so leaving the panel is a reload: replace() to the same address with a #section would only
@@ -484,6 +537,7 @@
         d.innerHTML = `<h2 id="instant-title">Your meeting is ready</h2>
           <p>Join it now and send the link to anyone you want in the meeting. It is on your Google Calendar from ${esc(fmtHost(m.start))} to ${esc(fmtHost(m.end))}, and in Bookings with your other meetings.</p>
           <div class="link-row"><label class="sr-only" for="instant-url">Meet link</label><input id="instant-url" type="text" readonly value="${esc(m.meetLink)}"><button type="button" class="btn btn-quiet btn-small" data-act="copy">Copy</button></div>
+          ${waBlock({ ...m, kind: 'instant' })}
           <div class="form-actions">
             <a class="btn" href="${esc(m.meetLink)}" target="_blank" rel="noopener" data-act="close">Join now</a>
             <button type="button" class="btn btn-quiet" data-act="close">Close</button>
@@ -582,14 +636,13 @@
           <div class="field"><label for="s-cohost">Co-hosts <span class="hint">(optional)</span></label>
             <div class="cohost-combo" id="s-cohost-combo">
               <div class="chips-input" id="s-cohosts"><ul class="chips" id="s-cohost-list" aria-label="Co-hosts added"></ul>
-                <input id="s-cohost" name="cohosts" type="email" maxlength="200" autocomplete="off" placeholder="Add co-host email"
+                <input id="s-cohost" name="cohosts" type="text" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Type a name or email"
                   role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="s-cohost-options">
                 <button type="button" class="btn btn-quiet btn-small cohost-add" id="s-cohost-add" disabled>Add</button>
-                <button type="button" class="icon-btn cohost-toggle" id="s-cohost-toggle" aria-label="Show recent co-hosts" title="Recent co-hosts"
+                <button type="button" class="icon-btn cohost-toggle" id="s-cohost-toggle" aria-label="Show co-host suggestions" title="Suggestions"
                   aria-controls="s-cohost-options" aria-expanded="false" hidden>${CHEVRON_DOWN}</button></div>
               <div class="picker-pop cohost-menu" id="s-cohost-menu" hidden>
-                <p class="cohost-menu-label" id="s-cohost-menu-label">Recent co-hosts</p>
-                <ul class="picker-list" role="listbox" id="s-cohost-options" aria-labelledby="s-cohost-menu-label"></ul></div>
+                <ul class="picker-list" role="listbox" id="s-cohost-options" aria-label="Co-host suggestions"></ul></div>
             </div>
             <span class="field-error" data-error-for="cohosts"></span></div>
           <div class="field"><label for="s-tz">Client time zone</label><select id="s-tz" name="timezone">${MS.timeZoneOptions(hostTz())}</select></div>
@@ -607,13 +660,30 @@
     f.email.addEventListener('input', () => { submitLabel(); sync(); });
     // Co-hosts as chips, like guests in Google Calendar. Add (or Enter, comma, space) adds the typed email,
     // pasting a list adds each address in it, and Backspace in the empty field removes the last chip.
-    // Recent co-hosts (GET /api/admin/cohosts) open from the toggle right of Add, or by typing, which narrows
-    // them; focusing the field alone opens nothing. A combobox: arrows move (Down also opens), Enter picks,
-    // Escape closes.
+    // Suggestions open from the toggle right of Add, or by typing, which narrows them: Recent co-hosts
+    // (GET /api/admin/cohosts), then Team, the 4XBO Portal's Employees (GET /api/admin/people, matched by
+    // name, email or role on the portal), so typing "akash" offers Akash by name. Focusing the field
+    // alone opens nothing. A combobox: arrows move (Down also opens), Enter picks, Escape closes.
     const cohosts = [];
-    let recent = [], active = -1;
+    let recent = [], team = [], active = -1, teamReq = 0, teamTimer;
+    // email -> employee name, from every Team answer, so chips and recent entries can show the name.
+    const names = new Map();
     // Typing before the list arrives shows the matches as soon as it does; the toggle appears then.
     api('GET', '/api/admin/cohosts').then(r => { recent = r; sync(); }).catch(e => console.warn('[cohosts] no suggestions:', e.message));
+    // Team for what is typed (the whole team, alphabetical, for an empty field). Only the newest answer
+    // counts; a portal that cannot be reached leaves Team empty (typing an email still works).
+    function loadTeam(q) {
+      const req = ++teamReq;
+      api('GET', `/api/admin/people?q=${encodeURIComponent(q)}`)
+        .then(r => {
+          if (req !== teamReq) return;
+          team = r;
+          for (const p of r) if (p.name) names.set(p.email, p.name);
+          drawCohosts(); sync();
+        })
+        .catch(e => console.warn('[cohosts] no team list:', e.message));
+    }
+    loadTeam('');
     const coInput = f.cohosts, coList = document.getElementById('s-cohost-list');
     const coMenu = document.getElementById('s-cohost-menu'), coOptions = document.getElementById('s-cohost-options');
     const coAdd = document.getElementById('s-cohost-add'), coToggle = document.getElementById('s-cohost-toggle');
@@ -622,34 +692,52 @@
       coErr.textContent = msg;
       if (msg) coInput.setAttribute('aria-invalid', 'true'); else coInput.removeAttribute('aria-invalid');
     };
+    // A chip shows the person's name when Team knows it, the email otherwise (and always on hover).
     const drawCohosts = () => {
-      coList.innerHTML = cohosts.map((e, i) => `<li class="chip"><span>${esc(e)}</span><button type="button" class="chip-x" data-remove="${i}" aria-label="Remove ${esc(e)}">${X_ICON}</button></li>`).join('');
+      coList.innerHTML = cohosts.map((e, i) => `<li class="chip"><span title="${esc(e)}">${esc(names.get(e) || e)}</span><button type="button" class="chip-x" data-remove="${i}" aria-label="Remove ${esc(names.get(e) || e)}">${X_ICON}</button></li>`).join('');
     };
-    // The recent co-hosts not added yet and not the client; suggestions() narrows them by what is typed.
-    const remaining = () => {
+    // What the list offers for text q: recent co-hosts (by email or known name), then teammates the
+    // portal matched, minus anyone already added, the client, and repeats.
+    function suggestionsFor(q) {
+      if (cohosts.length >= MAX_COHOSTS) return { recentItems: [], teamItems: [] };
       const client = f.email.value.trim().toLowerCase();
-      return cohosts.length >= MAX_COHOSTS ? [] : recent.filter(e => !cohosts.includes(e) && e !== client);
-    };
-    const suggestions = () => { const q = coInput.value.trim().toLowerCase(); return remaining().filter(e => e.includes(q)); };
+      const free = e => !cohosts.includes(e) && e !== client;
+      const hit = (e, name) => !q || e.includes(q) || name.toLowerCase().includes(q);
+      const recentItems = recent.filter(e => free(e) && hit(e, names.get(e) || '')).map(e => ({ email: e, name: names.get(e) || '', recent: true }));
+      const seen = new Set(recentItems.map(x => x.email));
+      const teamItems = team.filter(p => free(p.email) && !seen.has(p.email) && hit(p.email, p.name)).map(p => ({ ...p, recent: false }));
+      return { recentItems, teamItems };
+    }
+    const optionEls = () => coOptions.querySelectorAll('[role=option]');
     function drawMenu(open = true) {
-      const list = open ? suggestions() : [];
-      active = Math.min(active, list.length - 1);
-      coMenu.hidden = !list.length;
-      coInput.setAttribute('aria-expanded', String(list.length > 0));
-      coToggle.setAttribute('aria-expanded', String(list.length > 0));
-      coOptions.innerHTML = list.map((e, i) => `<li role="option" id="s-cohost-opt-${i}" data-email="${esc(e)}" aria-selected="${i === active}"><span>${esc(e)}</span>`
-        + `<button type="button" class="cohost-forget" data-forget="${esc(e)}" tabindex="-1" aria-label="Remove ${esc(e)} from recent co-hosts" title="Remove from recent co-hosts">${X_ICON}</button></li>`).join('');
+      const { recentItems, teamItems } = open ? suggestionsFor(coInput.value.trim().toLowerCase()) : { recentItems: [], teamItems: [] };
+      const total = recentItems.length + teamItems.length;
+      active = Math.min(active, total - 1);
+      coMenu.hidden = !total;
+      coInput.setAttribute('aria-expanded', String(total > 0));
+      coToggle.setAttribute('aria-expanded', String(total > 0));
+      let i = 0;
+      const option = s => {
+        const n = i++;
+        return `<li role="option" id="s-cohost-opt-${n}" data-email="${esc(s.email)}" aria-selected="${n === active}">`
+          + `<span class="cohost-opt">${s.name ? `<span class="cohost-name">${esc(s.name)}</span><span class="cohost-email">${esc(s.email)}</span>` : esc(s.email)}</span>`
+          + (s.recent ? `<button type="button" class="cohost-forget" data-forget="${esc(s.email)}" tabindex="-1" aria-label="Remove ${esc(s.email)} from recent co-hosts" title="Remove from recent co-hosts">${X_ICON}</button>` : '')
+          + '</li>';
+      };
+      const group = (label, items) => (items.length ? `<li role="presentation" class="cohost-menu-label">${label}</li>${items.map(option).join('')}` : '');
+      coOptions.innerHTML = group('Recent co-hosts', recentItems) + group('Team', teamItems);
       if (active < 0) { coInput.removeAttribute('aria-activedescendant'); return; }
       coInput.setAttribute('aria-activedescendant', `s-cohost-opt-${active}`);
       document.getElementById(`s-cohost-opt-${active}`).scrollIntoView({ block: 'nearest' });
     }
     const closeMenu = () => { active = -1; drawMenu(false); };
-    // After any change: Add needs something typed; the toggle shows once the list has anyone and is off
-    // when nobody is left to pick; an open list (or typed text) follows the field.
+    // After any change: Add needs something typed; the toggle shows once there is anyone to suggest and
+    // is off when nobody is left to pick; an open list (or typed text) follows the field.
     const sync = () => {
       coAdd.disabled = !coInput.value.trim();
-      coToggle.hidden = !recent.length;
-      coToggle.disabled = !remaining().length;
+      coToggle.hidden = !recent.length && !team.length;
+      const { recentItems, teamItems } = suggestionsFor('');
+      coToggle.disabled = !recentItems.length && !teamItems.length;
       if (document.activeElement === coInput && (coInput.value.trim() || !coMenu.hidden)) drawMenu();
     };
     // An email added by hand goes into Recent co-hosts at once (POST /api/admin/cohosts), so it can be
@@ -675,10 +763,12 @@
         saveCohost(e);
       }
       coInput.value = ''; active = -1; coError(); drawCohosts(); sync();
+      // The field is empty again: the whole team, not the last search, is what the toggle should offer.
+      clearTimeout(teamTimer); loadTeam('');
       return true;
     }
     coInput.addEventListener('keydown', e => {
-      const n = coOptions.children.length;
+      const opts = optionEls(), n = opts.length;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         // Down from the field opens the list on its first entry; Up from the first goes back to the field.
@@ -689,14 +779,16 @@
         // typed; a part of one ("ravi") takes the first entry it matches, as Google Calendar does.
         e.preventDefault();
         const typed = coInput.value.trim();
-        if (!coMenu.hidden && active >= 0) addCohosts(coOptions.children[active].dataset.email);
-        else if (typed && !EMAIL_OK.test(typed) && !coMenu.hidden) addCohosts(coOptions.children[0].dataset.email);
+        if (!coMenu.hidden && active >= 0) addCohosts(opts[active].dataset.email);
+        else if (typed && !EMAIL_OK.test(typed) && !coMenu.hidden && n) addCohosts(opts[0].dataset.email);
         else if (typed) addCohosts(typed);
       } else if (e.key === 'Escape' && !coMenu.hidden) { e.preventDefault(); e.stopPropagation(); closeMenu(); }
       else if (e.key === 'Tab') closeMenu();
       // Delete on a highlighted entry removes it from the list, after asking, like its x button.
-      else if (e.key === 'Delete' && !coMenu.hidden && active >= 0) { e.preventDefault(); forgetCohost(coOptions.children[active].dataset.email); }
-      else if ([',', ';', ' '].includes(e.key)) { e.preventDefault(); if (coInput.value.trim()) addCohosts(coInput.value); }
+      else if (e.key === 'Delete' && !coMenu.hidden && active >= 0 && opts[active].querySelector('[data-forget]')) { e.preventDefault(); forgetCohost(opts[active].dataset.email); }
+      // Comma and semicolon add what is typed; a space does too once it is an email, not while a name
+      // ("akash yadav") is being typed.
+      else if (e.key === ',' || e.key === ';' || (e.key === ' ' && coInput.value.includes('@'))) { e.preventDefault(); if (coInput.value.trim()) addCohosts(coInput.value); }
       else if (e.key === 'Backspace' && !coInput.value && cohosts.length) { cohosts.pop(); coError(); drawCohosts(); sync(); }
     });
     // The toggle opens or closes the list. It handles its own focus: the box's click handler below would
@@ -707,7 +799,15 @@
       coInput.focus();
       if (open) { active = -1; drawMenu(); } else closeMenu();
     });
-    coInput.addEventListener('input', () => { if (coErr.textContent) coError(); active = -1; sync(); });
+    coInput.addEventListener('input', () => {
+      if (coErr.textContent) coError();
+      active = -1;
+      sync();
+      // Ask the portal for the team matching what is typed, once typing pauses.
+      clearTimeout(teamTimer);
+      const q = coInput.value.trim();
+      teamTimer = setTimeout(() => loadTeam(q), 200);
+    });
     // Leaving the field and its list closes the list; a typed email stays in the field until Add (or Schedule).
     document.getElementById('s-cohost-combo').addEventListener('focusout', e => {
       if (!e.currentTarget.contains(e.relatedTarget)) closeMenu();
@@ -882,7 +982,8 @@
           ${b.clientEmail ? `The confirmation email is on its way to ${esc(b.clientEmail)}.` : 'No client email was given, so the client was not emailed.'}
           ${!b.cohosts.length ? '' : !overview.googleConnected ? `Co-hosts saved (${coText}); simulation mode sends them no invitation.`
             : overview.sendInvites ? `Google is sending the invitation to ${coText}.` : `Co-hosts added to the Calendar event, not emailed: ${coText}.`}
-          <a href="#bookings">See it in Bookings</a>.</div>`;
+          <a href="#bookings">See it in Bookings</a>.</div>
+          ${waBlock(b)}`;
         f.name.value = ''; f.email.value = ''; f.notes.value = ''; notesCount(); submitLabel();
         // The co-hosts just invited head the suggestions, as GET /api/admin/cohosts would now list them.
         recent = [...new Set([...b.cohosts, ...recent])];

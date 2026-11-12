@@ -555,6 +555,22 @@ function createApp(db) {
                        FROM (SELECT email, at, last_booking FROM used UNION ALL SELECT email, saved_at, 0 FROM cohost_saved WHERE user_id = ?)
                        GROUP BY email ORDER BY at DESC, last_booking DESC, email LIMIT 50`).all(uid, uid, uid).map(r => r.email);
   }
+  // Teammates for the Co-hosts field: the 4XBO Portal's Employees (name and email) whose name, email or
+  // role matches q, asked of the portal with this person's own portal cookie (crm.people). The host's
+  // own addresses are left out: a host is never their own co-host.
+  app.get('/api/admin/people', async (req, res) => {
+    const uid = req.admin.userId;
+    const q = String(req.query.q ?? '').trim().slice(0, 60);
+    let found;
+    try { found = await crm.people(auth.readCookie(req, config.crm.sessionCookie) || '', q); }
+    catch (e) {
+      console.error('[portal] could not list employees:', e.message);
+      return res.status(503).json({ error: 'Could not reach 4XBO Portal for the team list. Type the email instead.' });
+    }
+    const own = new Set(db.prepare('SELECT email FROM users WHERE id = ? UNION SELECT email FROM google_connections WHERE user_id = ?')
+      .all(uid, uid).map(r => String(r.email || '').toLowerCase()));
+    res.json(found.filter(p => !own.has(p.email)));
+  });
   // Keep an address typed into Co-hosts as a suggestion now, before any meeting invites it. Adding one
   // removed earlier brings it back.
   app.post('/api/admin/cohosts', (req, res) => {

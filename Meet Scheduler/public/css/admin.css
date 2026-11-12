@@ -226,6 +226,12 @@ legend { padding: 0; }
 .link-row { display: flex; gap: var(--s2); margin-top: var(--s3); }
 .link-row input[readonly] { background: var(--surface-sunk); border-color: var(--line); }
 .link-row input { font-size: var(--fs-small); min-height: 36px; color: var(--ink-2); }
+/* Message for WhatsApp: shown after scheduling and in the Instant meeting dialog. */
+.wa-share { margin-top: var(--s4); padding: var(--s3) var(--s4); background: var(--surface-sunk); border: 1px solid var(--line); border-radius: var(--r-card); }
+.wa-share-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); margin-bottom: var(--s2); }
+.wa-share-head .label { margin: 0; }
+.wa-share-text { width: 100%; resize: none; font: inherit; font-size: var(--fs-small); line-height: 1.55; color: var(--ink-2); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-chip); padding: var(--s2) var(--s3); white-space: pre-wrap; }
+.wa-share .hint { margin-top: var(--s2); }
 .type-title { font-weight: 700; font-size: 1.125rem; letter-spacing: -0.01em; }
 .inline-form { margin-top: var(--s4); padding: var(--s4); background: var(--surface-sunk); border-radius: var(--r-card); }
 
@@ -264,8 +270,8 @@ legend { padding: 0; }
 .chips-input:hover { border-color: var(--ink); }
 .chips-input:focus-within { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-ring); }
 .chips-input:has([aria-invalid=true]) { border-color: var(--danger); }
-.chips-input input[type=email] { flex: 1 1 12rem; min-width: 8rem; min-height: 32px; padding: 0 var(--s1); border: 0; background: transparent; }
-.chips-input input[type=email]:focus-visible { box-shadow: none; }
+.chips-input input:is([type=email], [type=text]) { flex: 1 1 12rem; min-width: 8rem; min-height: 32px; padding: 0 var(--s1); border: 0; background: transparent; }
+.chips-input input:is([type=email], [type=text]):focus-visible { box-shadow: none; }
 .chips { display: flex; flex-wrap: wrap; gap: var(--s2); list-style: none; margin: 0; padding: 0; min-width: 0; }
 .chips:empty { display: none; }
 .chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 2px 2px 2px var(--s3); font-size: var(--fs-small); color: var(--ink); background: var(--accent-soft); border: 1px solid var(--accent-line); border-radius: var(--r-pill); cursor: default; }
@@ -285,6 +291,14 @@ legend { padding: 0; }
 .cohost-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
 .cohost-menu { left: 0; right: 0; padding: var(--s1); }
 .cohost-menu-label { padding: var(--s1) var(--s3) 2px; font-size: var(--fs-tiny); font-weight: 600; color: var(--ink-2); }
+/* Group headings inside the list (Recent co-hosts, Team): text, not choices. */
+.cohost-menu .picker-list li.cohost-menu-label { cursor: default; padding: var(--s2) var(--s3) 2px; border-radius: 0; }
+.cohost-menu .picker-list li.cohost-menu-label:hover { background: none; }
+/* A teammate: name, then the email in lighter type. */
+.cohost-opt { display: flex; align-items: baseline; gap: var(--s2); }
+.cohost-name { font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
+.cohost-email { color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; }
+.picker-list li[aria-selected=true] .cohost-name, .picker-list li[aria-selected=true] .cohost-email { color: inherit; }
 /* Each entry: the email, then its remove button (x) at the right; picking the row picks the email. */
 .cohost-menu .picker-list li { display: flex; align-items: center; gap: var(--s2); padding-right: var(--s1); }
 .cohost-menu .picker-list li > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { start, today, plusDays } = require('./helpers');
+const { start, today, plusDays, portal } = require('./helpers');
 const mailer = require('../src/mailer');
 const google = require('../src/google');
 const dbm = require('../src/db');
@@ -298,6 +298,29 @@ test('a co-host added by hand is suggested at once, before any meeting invites i
     assert.deepEqual((await s.call('DELETE', '/api/admin/cohosts/meera%404xbo.com')).body, []);
     assert.deepEqual((await s.call('POST', '/api/admin/cohosts', { email: 'meera@4xbo.com' })).body, ['meera@4xbo.com']);
   } finally { await s.close(); }
+});
+
+test('Team suggestions for Co-hosts come from the portal\'s Employees, asked as the signed-in person', async () => {
+  const s = await start();
+  try {
+    portal.employeeAsks.length = 0;
+    // Typing a name finds the employee by name; the email comes back lower case.
+    const akash = await s.call('GET', '/api/admin/people?q=aka');
+    assert.deepEqual([akash.status, akash.body], [200, [{ name: 'Akash Yadav', email: 'akash@4xbo.com' }]]);
+    // Asked with this person's own portal cookie, for a short list.
+    assert.deepEqual(portal.employeeAsks.at(-1), { as: 'u-owner', q: 'aka', pageSize: '8' });
+
+    // An empty field lists the team, minus the host's own address and anyone without a valid email.
+    const all = await s.call('GET', '/api/admin/people');
+    assert.deepEqual(all.body.map(p => p.email), ['akash@4xbo.com', 'meera@4xbo.com']);
+
+    // The portal down: a clear 503, and the Co-hosts field still takes typed emails.
+    portal.down = true;
+    const down = await s.call('GET', '/api/admin/people?q=meera');
+    portal.down = false;
+    assert.equal(down.status, 503);
+    assert.match(down.body.error, /Type the email instead/);
+  } finally { portal.down = false; await s.close(); }
 });
 
 test('one booking link can be the default for Schedule a meeting, only while it is on, per dashboard', async () => {

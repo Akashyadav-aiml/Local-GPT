@@ -19,11 +19,33 @@ const { createApp } = require('../src/server');
 
 // A stand-in for 4XBO Portal's /api/auth/me: the cookie portal_session=<id> is portal user <id>; no
 // cookie is 401. portal.down makes it answer 500 (an outage); portal.calls counts the questions.
-const portal = { down: false, calls: 0 };
+// /api/employees answers portal.employees filtered by ?q= (name or email, any case) and ?page_size=,
+// like the portal's Employees list, to a signed-in cookie only; portal.employeeAsks records each ask.
+const portal = {
+  down: false,
+  calls: 0,
+  employees: [
+    { name: 'Akash Yadav', email: 'Akash@4xbo.com' },
+    { name: 'Meera Iyer', email: 'meera@4xbo.com' },
+    { name: 'Owner Person', email: 'owner@test.local' },
+    { name: 'No Email', email: '' },
+  ],
+  employeeAsks: [],
+};
 const portalServer = http.createServer((req, res) => {
   portal.calls++;
   if (portal.down) { res.writeHead(500); return res.end(); }
   const m = /(?:^|;\s*)portal_session=([^;]*)/.exec(req.headers.cookie || '');
+  const url = new URL(req.url, 'http://portal.test');
+  if (url.pathname === '/api/employees') {
+    if (!m) { res.writeHead(401, { 'content-type': 'application/json' }); return res.end('{"error":"unauthenticated"}'); }
+    const q = (url.searchParams.get('q') || '').toLowerCase();
+    portal.employeeAsks.push({ as: decodeURIComponent(m[1]), q, pageSize: url.searchParams.get('page_size') });
+    const items = portal.employees.filter(e => !q || e.name.toLowerCase().includes(q) || e.email.toLowerCase().includes(q))
+      .slice(0, Number(url.searchParams.get('page_size')) || 25);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ items, page: 1, page_size: items.length, total: items.length }));
+  }
   const id = req.url === '/api/auth/me' && m ? decodeURIComponent(m[1]) : '';
   res.writeHead(id ? 200 : 401, { 'content-type': 'application/json' });
   res.end(JSON.stringify(id ? { user: { id, username: id, role: 'operator' } } : { error: 'unauthenticated' }));
