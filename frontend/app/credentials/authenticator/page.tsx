@@ -40,7 +40,6 @@ import { PageHeader, Panel } from "@/components/credentials/ui";
 import { notify } from "@/lib/notify";
 import {
   AUTHENTICATOR_LIMITS,
-  CLIPBOARD_CLEAR_LABEL,
   apiErrorCode,
   apiErrorStatus,
   canAccessCredentials,
@@ -194,16 +193,17 @@ function AuthenticatorPage() {
 
   async function copyCode(entry: AuthenticatorEntry, code: string) {
     if (await copySecret(code)) {
-      notify.success(`Copied ${entry.name} code`, { description: CLIPBOARD_CLEAR_LABEL });
+      notify.success(`${entry.name} code copied`);
       reportAuthenticatorCopy(entry.id);
     } else {
-      notify.error("Couldn’t copy", { description: "Click inside the page, then try again." });
+      notify.error("Couldn’t copy. Click the page and retry.");
     }
   }
 
   function added({ added: n, failed, skipped }: AddResult) {
+    const problems = [...failed.map((f) => `Not added: ${f}`), ...skipped.map((s) => `Skipped: ${s}`)];
     notify.success(n === 1 ? "Account added" : `${n} accounts added`, {
-      description: [...failed.map((f) => `Not added: ${f}`), ...skipped.map((s) => `Skipped: ${s}`)].join(" · ") || undefined,
+      description: problems.join(" · ") || undefined,
     });
     void load();
   }
@@ -229,7 +229,7 @@ function AuthenticatorPage() {
       notify.success("Account deleted");
       await load();
     } catch (e) {
-      notify.error("Couldn’t delete", { description: e instanceof Error ? e.message : undefined });
+      notify.error(e instanceof Error ? e.message : "Couldn’t delete");
     }
   }
 
@@ -240,7 +240,7 @@ function AuthenticatorPage() {
       notify.success("Section renamed");
     } else {
       const created = await createAuthenticatorSection(name);
-      notify.success(`Section ‘${created.name}’ added`);
+      notify.success(`${created.name} added`);
     }
     setSectionForm(null);
     await load();
@@ -249,9 +249,7 @@ function AuthenticatorPage() {
   async function removeSection(section: AuthenticatorSection) {
     const n = counts.get(section.id) ?? 0;
     if (n > 0) {
-      notify.error(`‘${section.name}’ still has ${accountCount(n)}`, {
-        description: "Move them to another section (Edit) or delete them first.",
-      });
+      notify.error(`Move ${section.name}’s accounts first`);
       return;
     }
     const ok = await confirm({ title: `Delete section ‘${section.name}’?`, body: "It has no accounts.", confirmLabel: "Delete" });
@@ -261,14 +259,7 @@ function AuthenticatorPage() {
       notify.success("Section deleted");
       await load();
     } catch (e) {
-      notify.error("Couldn’t delete the section", {
-        description:
-          apiErrorCode(e) === "section_not_empty"
-            ? "Someone just added an account to it."
-            : e instanceof Error
-              ? e.message
-              : undefined,
-      });
+      notify.error(apiErrorCode(e) === "section_not_empty" ? `Move ${section.name}’s accounts first` : "Couldn’t delete section");
       await load();
     }
   }

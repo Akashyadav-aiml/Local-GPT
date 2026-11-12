@@ -4,7 +4,7 @@ import clsx from "clsx";
 import { ChevronRight, Copy, History, Loader2, Pencil, Trash2 } from "lucide-react";
 import { notify } from "@/lib/notify";
 import {
-  CLIPBOARD_CLEAR_LABEL,
+  COPIED_LABEL,
   copySecret,
   formatCredentialForCopy,
   getCredential,
@@ -74,19 +74,19 @@ export function CredentialAccordionItem({
     setCopying(false);
     if (!c) return;
     if (await copySecret(formatCredentialForCopy(c))) {
-      notify.success("Copied to clipboard", { description: CLIPBOARD_CLEAR_LABEL });
+      notify.success(COPIED_LABEL);
       reportCredentialEvent(c.id, "copy");
     } else {
-      notify.error("Couldn’t copy to clipboard");
+      notify.error("Couldn’t copy");
     }
   }
 
   async function copyField(name: string, value: string) {
     if (await copySecret(value)) {
-      notify.success("Copied to clipboard", { description: CLIPBOARD_CLEAR_LABEL });
+      notify.success(COPIED_LABEL);
       reportCredentialEvent(item.id, "copy", name);
     } else {
-      notify.error("Couldn’t copy to clipboard");
+      notify.error("Couldn’t copy");
     }
   }
 

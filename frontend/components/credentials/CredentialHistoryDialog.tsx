@@ -12,7 +12,7 @@ import clsx from "clsx";
 
 import { notify } from "@/lib/notify";
 import {
-  CLIPBOARD_CLEAR_LABEL,
+  COPIED_LABEL,
   copySecret,
   getCredentialVersion,
   listCredentialVersions,
@@ -79,10 +79,10 @@ export function CredentialHistoryDialog({
   async function copyField(name: string, value: string, versionId: number) {
     if (!item) return;
     if (await copySecret(value)) {
-      notify.success("Copied to clipboard", { description: CLIPBOARD_CLEAR_LABEL });
+      notify.success(COPIED_LABEL);
       reportCredentialEvent(item.id, "copy", name, versionId);
     } else {
-      notify.error("Couldn't copy to clipboard");
+      notify.error("Couldn’t copy");
     }
   }
 

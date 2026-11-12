@@ -616,8 +616,8 @@ export function formatCredentialForCopy(c: Pick<Credential, "summary" | "fields"
 }
 
 const CLIPBOARD_CLEAR_MS = 60_000;
-/** Toast text for the copy confirmation; keep in step with CLIPBOARD_CLEAR_MS. */
-export const CLIPBOARD_CLEAR_LABEL = "Clears in 1 minute";
+/** The whole copy toast; keep in step with CLIPBOARD_CLEAR_MS. */
+export const COPIED_LABEL = "Copied · clears in 1 min";
 let clearTimer: number | undefined;
 
 /**

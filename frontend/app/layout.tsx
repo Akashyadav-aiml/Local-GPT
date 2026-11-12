@@ -4,7 +4,7 @@ import type { Metadata, Viewport } from "next";
 import AuthGate from "@/components/AuthGate";
 import { AppShell } from "@/components/shell/AppShell";
 import { ThemeProvider, themeInitScript } from "@/lib/theme";
-import { Toaster } from "sonner";
+import { AppToaster } from "@/components/AppToaster";
 
 export const metadata: Metadata = {
   title: "4XBO Support",
@@ -78,14 +78,7 @@ export default function RootLayout({
         <ThemeProvider>
           <AuthGate>
             <AppShell>{children}</AppShell>
-            <Toaster
-              position="top-right"
-              richColors
-              closeButton
-              toastOptions={{
-                className: "!bg-bg-surface !text-text-primary !border-border-subtle",
-              }}
-            />
+            <AppToaster />
           </AuthGate>
         </ThemeProvider>
       </body>
