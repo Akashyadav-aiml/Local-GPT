@@ -7,7 +7,7 @@ const BACKEND_URL = (process.env.BACKEND_URL || "").replace(/\/$/, "");
 const MEET_URL = (process.env.MEET_URL ?? "http://127.0.0.1:3100").replace(/\/$/, "");
 
 const nextConfig = {
-  // scripts/deploy-frontend.sh builds into a side directory (NEXT_DIST_DIR=.next-build)
+  // scripts/deploy.sh builds into a side directory (NEXT_DIST_DIR=.next-build)
   // while `next start` keeps serving .next, then swaps the two. Unset = .next.
   distDir: process.env.NEXT_DIST_DIR || ".next",
   reactStrictMode: true,
