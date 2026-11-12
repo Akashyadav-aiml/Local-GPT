@@ -22,7 +22,8 @@ export function Modal({
   title: string;
   onClose: () => void;
   children: ReactNode;
-  footer: ReactNode;
+  /** Omit for a dialog whose actions live in its body. */
+  footer?: ReactNode;
   wide?: boolean;
 }) {
   const [mounted, setMounted] = useState(false);
@@ -76,10 +77,12 @@ export function Modal({
                 <X size={18} />
               </button>
             </div>
-            <div className="px-5 pb-4 overflow-y-auto min-h-0">{children}</div>
-            <div className="px-5 py-4 border-t border-border-subtle flex items-center justify-end gap-2">
-              {footer}
-            </div>
+            <div className={`px-5 ${footer ? "pb-4" : "pb-5"} overflow-y-auto min-h-0`}>{children}</div>
+            {footer && (
+              <div className="px-5 py-4 border-t border-border-subtle flex items-center justify-end gap-2">
+                {footer}
+              </div>
+            )}
           </motion.div>
         </motion.div>
       )}

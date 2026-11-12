@@ -5,14 +5,17 @@
 //   credentials             one login set; soft-deleted via deleted_at
 //   credential_fields       name + AES-256-GCM value (own IV + tag per value)
 //   credential_audit_logs   who viewed / revealed / copied / changed what
+//   credential_authenticators  shared TOTP setup keys (Authenticator page),
+//                           AES-256-GCM encrypted; codes in authenticators.js
 //
 // Self-contained: reads auth_users only for names, touches no WhatsApp,
 // notification or presence code. Schema auto-creates on boot, per the repo's
 // no-migration-tool convention; down.sql in this folder reverses it.
 //
-// Values are decrypted in getCredential(), getCredentialVersion() and the PDF
-// export's loadCredentialsForExport(), each behind its own audit row. Every
-// list query selects counts and summaries, never value columns.
+// Values are decrypted in getCredential(), getCredentialVersion(), the PDF
+// export's loadCredentialsForExport() and authenticators.js's
+// getAuthenticatorCodes(), each behind its own audit row. Every list query
+// selects counts and summaries, never value columns.
 
 import { pool } from "../../db.js";
 import { credentialAad, decryptValue, encryptValue } from "./crypto.js";
@@ -42,6 +45,16 @@ export const AUDIT_ACTIONS = [
   "vault_account_delete",
   // Download as PDF (routes.js /export)
   "export",
+  // Authenticator (authenticators.js)
+  "otp_create",
+  "otp_update",
+  "otp_delete",
+  "otp_restore",
+  "otp_view",
+  "otp_copy",
+  "otp_section_create",
+  "otp_section_update",
+  "otp_section_delete",
 ];
 
 export async function initCredentialsSchema() {
@@ -159,6 +172,51 @@ export async function initCredentialsSchema() {
     `CREATE INDEX IF NOT EXISTS ix_credential_audit_created ON credential_audit_logs(created_at DESC)`
   );
   await pool.query(`CREATE INDEX IF NOT EXISTS ix_credential_audit_user ON credential_audit_logs(user_id, id DESC)`);
+
+  // Shared authenticator keys. The secret is the base32 key, encrypted with
+  // AAD `authenticator:<id>`; nothing but getAuthenticatorCodes() reads it.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS credential_authenticators (
+      id                  SERIAL PRIMARY KEY,
+      name                TEXT NOT NULL,
+      account             TEXT NOT NULL DEFAULT '',
+      issuer              TEXT NOT NULL DEFAULT '',
+      secret_encrypted    BYTEA NOT NULL,
+      secret_iv           BYTEA NOT NULL,
+      secret_tag          BYTEA NOT NULL,
+      algorithm           TEXT NOT NULL DEFAULT 'SHA1',
+      digits              SMALLINT NOT NULL DEFAULT 6,
+      period              SMALLINT NOT NULL DEFAULT 30,
+      created_by_user_id  INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
+      updated_by_user_id  INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
+      created_at          BIGINT NOT NULL,
+      updated_at          BIGINT NOT NULL,
+      deleted_at          BIGINT,
+      deleted_by_user_id  INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
+      CONSTRAINT credential_authenticators_algo_chk CHECK (algorithm IN ('SHA1','SHA256','SHA512')),
+      CONSTRAINT credential_authenticators_digits_chk CHECK (digits BETWEEN 6 AND 8),
+      CONSTRAINT credential_authenticators_period_chk CHECK (period BETWEEN 10 AND 120)
+    );
+    CREATE INDEX IF NOT EXISTS ix_credential_authenticators_live
+      ON credential_authenticators (lower(name)) WHERE deleted_at IS NULL;
+    ALTER TABLE credential_audit_logs ADD COLUMN IF NOT EXISTS authenticator_id INTEGER
+      REFERENCES credential_authenticators(id) ON DELETE SET NULL;
+  `);
+  // Sections group the page (TFB, Centroid, Internal…). Accounts without one
+  // show under "No section". A section can only be deleted while empty.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS credential_authenticator_sections (
+      id                  SERIAL PRIMARY KEY,
+      name                TEXT NOT NULL,
+      created_by_user_id  INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
+      created_at          BIGINT NOT NULL,
+      updated_at          BIGINT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_credential_authenticator_sections_name
+      ON credential_authenticator_sections (lower(name));
+    ALTER TABLE credential_authenticators ADD COLUMN IF NOT EXISTS section_id INTEGER
+      REFERENCES credential_authenticator_sections(id) ON DELETE SET NULL;
+  `);
 }
 
 function httpError(status, message, code) {
@@ -186,13 +244,28 @@ async function inTransaction(fn) {
 /**
  * @param {import("pg").Pool | import("pg").PoolClient} db
  * @param {{ actor: { id: number, username: string }, ip: string | null, action: string,
- *           credentialId?: number | null, projectId?: number | null, detail?: object | null }} e
+ *           credentialId?: number | null, projectId?: number | null, authenticatorId?: number | null,
+ *           detail?: object | null }} e
  */
-export async function recordAudit(db, { actor, ip, action, credentialId = null, projectId = null, detail = null }) {
+export async function recordAudit(
+  db,
+  { actor, ip, action, credentialId = null, projectId = null, authenticatorId = null, detail = null }
+) {
   await db.query(
-    `INSERT INTO credential_audit_logs (user_id, username, action, credential_id, project_id, detail, ip, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-    [actor.id, actor.username, action, credentialId, projectId, detail ? JSON.stringify(detail) : null, ip, Date.now()]
+    `INSERT INTO credential_audit_logs
+       (user_id, username, action, credential_id, project_id, authenticator_id, detail, ip, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [
+      actor.id,
+      actor.username,
+      action,
+      credentialId,
+      projectId,
+      authenticatorId,
+      detail ? JSON.stringify(detail) : null,
+      ip,
+      Date.now(),
+    ]
   );
 }
 
@@ -705,10 +778,12 @@ export async function listActivity({ before = null, limit = 50, action = null, u
   params.push(limit + 1);
   const { rows } = await pool.query(
     `SELECT l.id, l.user_id, l.username, l.action, l.detail, l.ip, l.created_at,
-            l.project_id, p.name AS project_name, l.credential_id, c.summary AS credential_summary
+            l.project_id, p.name AS project_name, l.credential_id, c.summary AS credential_summary,
+            l.authenticator_id, a.name AS authenticator_name
        FROM credential_audit_logs l
        LEFT JOIN credential_projects p ON p.id = l.project_id
        LEFT JOIN credentials c ON c.id = l.credential_id
+       LEFT JOIN credential_authenticators a ON a.id = l.authenticator_id
       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
       ORDER BY l.id DESC
       LIMIT $${params.length}`,
@@ -723,6 +798,7 @@ export async function listActivity({ before = null, limit = 50, action = null, u
       action: r.action,
       project: r.project_id ? { id: r.project_id, name: r.project_name } : null,
       credential: r.credential_id ? { id: r.credential_id, summary: r.credential_summary } : null,
+      authenticator: r.authenticator_id ? { id: r.authenticator_id, name: r.authenticator_name } : null,
       detail: r.detail ?? null,
       ip: r.ip,
     })),

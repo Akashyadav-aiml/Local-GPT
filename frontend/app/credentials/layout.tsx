@@ -2,8 +2,9 @@
 
 /**
  * The Credentials section has its own menu: Credentials (pick a project,
- * manage its logins), Projects, and for admins Activity and Access. A rail on
- * wide screens, a segmented switch above the content on narrow ones.
+ * manage its logins), Projects, Authenticator (shared 2FA codes), and for
+ * admins Activity and Access. A rail on wide screens, a segmented switch
+ * above the content on narrow ones.
  *
  * Everything except Access sits behind the vault sign-in (VaultGate): an
  * authenticator code (QR setup the first time), valid for an hour.
@@ -15,7 +16,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import clsx from "clsx";
-import { Activity, FolderKanban, Lock, PanelLeftClose, PanelLeftOpen, UserCog } from "lucide-react";
+import { Activity, FolderKanban, KeyRound, Lock, PanelLeftClose, PanelLeftOpen, UserCog } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
 import { VaultGate } from "@/components/credentials/VaultGate";
 import { VaultProvider, useVault } from "@/components/credentials/VaultProvider";
@@ -25,6 +26,7 @@ import { canAccessCredentials } from "@/lib/credentials";
 const SECTIONS = [
   { href: "/credentials", label: "Credentials", icon: Lock, who: "all" },
   { href: "/credentials/projects", label: "Projects", icon: FolderKanban, who: "all" },
+  { href: "/credentials/authenticator", label: "Authenticator", icon: KeyRound, who: "all" },
   { href: "/credentials/activity", label: "Activity", icon: Activity, who: "vaultAdmin" },
   { href: "/credentials/access", label: "Access", icon: UserCog, who: "access" },
 ] as const;
@@ -153,7 +155,7 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
                     href={href}
                     aria-current={active ? "page" : undefined}
                     className={clsx(
-                      // Phones: icon over label so all four tabs fit without scrolling.
+                      // Phones: icon over label so all the tabs fit without scrolling.
                       "flex-1 sm:flex-none inline-flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-1.5 sm:px-4 py-1.5 sm:py-0 sm:h-10 rounded-lg text-[11px] sm:text-sm font-semibold whitespace-nowrap transition-colors duration-200",
                       active ? "bg-bg-elevated text-text-primary" : "text-text-tertiary hover:text-text-primary",
                     )}

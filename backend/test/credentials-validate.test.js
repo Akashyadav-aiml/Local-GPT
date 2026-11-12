@@ -1,7 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { LIMITS, parseCredentialInput, parseProjectInput } from "../src/credentials/validate.js";
+import {
+  LIMITS,
+  normalizeTotpSecret,
+  parseAuthenticatorInput,
+  parseCredentialInput,
+  parseOtpauthUri,
+  parseProjectInput,
+} from "../src/credentials/validate.js";
 
 const rejects = (body, field) =>
   assert.throws(() => parseCredentialInput(body), (e) => e.status === 400 && e.field === field);
@@ -92,4 +99,59 @@ test("project tags are trimmed, de-duplicated and capped", () => {
   assert.throws(() => parseProjectInput({ tags: ["x".repeat(LIMITS.tag + 1)] }, { partial: true }), { field: "tags" });
   const many = Array.from({ length: LIMITS.tags + 1 }, (_, i) => `t${i}`);
   assert.throws(() => parseProjectInput({ tags: many }, { partial: true }), { field: "tags" });
+});
+
+const KEY = "JBSWY3DPEHPK3PXP";
+
+test("setup keys: spaces, dashes, padding and lower case are normalised; bad keys refused", () => {
+  assert.equal(normalizeTotpSecret(" jbsw y3dp-ehpk 3pxp== "), KEY);
+  const bad = (v, code) => assert.throws(() => normalizeTotpSecret(v), (e) => e.status === 400 && e.code === code);
+  bad("", "invalid_input");
+  bad("JBSWY3DPEHPK3PX1", "otp_invalid_secret"); // 1 isn't base32
+  bad("JBSWY3DPEHPK3PX", "otp_invalid_secret"); // 15 chars: shorter than Google Authenticator accepts
+  bad("A".repeat(206), "otp_invalid_secret");
+});
+
+test("otpauth links: label, issuer param, settings and defaults", () => {
+  assert.deepEqual(parseOtpauthUri(`otpauth://totp/Centroid%20Bridge:Avora?secret=${KEY}&issuer=Centroid`), {
+    secret: KEY,
+    issuer: "Centroid",
+    account: "Avora",
+    algorithm: "SHA1",
+    digits: 6,
+    period: 30,
+  });
+  const custom = parseOtpauthUri(`otpauth://totp/akash@gmail.com?secret=${KEY.toLowerCase()}&algorithm=sha256&digits=8&period=60`);
+  assert.deepEqual(
+    [custom.issuer, custom.account, custom.algorithm, custom.digits, custom.period],
+    ["", "akash@gmail.com", "SHA256", 8, 60]
+  );
+  const refused = (uri, code) => assert.throws(() => parseOtpauthUri(uri), (e) => e.status === 400 && e.code === code);
+  refused(`otpauth://hotp/X?secret=${KEY}&counter=1`, "otp_hotp_unsupported");
+  refused("otpauth-migration://offline?data=CjEKCkhlbGxv", "otp_migration_unsupported");
+  refused("https://example.com", "otp_invalid_uri");
+  refused(`otpauth://totp/X?secret=${KEY}&digits=4`, "invalid_input");
+  refused(`otpauth://totp/X?secret=${KEY}&algorithm=MD5`, "invalid_input");
+  refused("otpauth://totp/X", "invalid_input");
+});
+
+test("authenticator input: create from a key or a link; update never takes the link's name", () => {
+  assert.deepEqual(parseAuthenticatorInput({ name: " 4XBO ", account: " admin ", secret: KEY }), {
+    key: { secret: KEY, issuer: "", algorithm: "SHA1", digits: 6, period: 30 },
+    account: "admin",
+    name: "4XBO",
+    sectionId: null,
+  });
+  const fromLink = parseAuthenticatorInput({ uri: `otpauth://totp/Centroid:Avora?secret=${KEY}` });
+  assert.equal(fromLink.name, "Centroid");
+  assert.equal(fromLink.account, "Avora");
+  assert.equal(fromLink.key.issuer, "Centroid");
+
+  assert.throws(() => parseAuthenticatorInput({ secret: KEY }), (e) => e.field === "name");
+  assert.throws(() => parseAuthenticatorInput({ name: "x" }), (e) => e.field === "secret");
+
+  assert.deepEqual(parseAuthenticatorInput({ name: "Renamed" }, { partial: true }), { name: "Renamed" });
+  const replaced = parseAuthenticatorInput({ uri: `otpauth://totp/Other:someone?secret=${KEY}` }, { partial: true });
+  assert.deepEqual(Object.keys(replaced), ["key"]);
+  assert.throws(() => parseAuthenticatorInput({}, { partial: true }), (e) => e.status === 400);
 });

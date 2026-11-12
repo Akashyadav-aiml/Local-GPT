@@ -19,6 +19,7 @@
 //   GET    /activity                       admin: audit feed (?before, limit, action, userId, projectId)
 //   GET    /activity/users                 admin: users who appear in the feed
 //   POST   /export                         download as an encrypted PDF (admin-granted permission + fresh authenticator code)
+//   /authenticators/*                       shared TOTP keys + live codes (authenticator-routes.js)
 //   /vault/*                                vault sign-in + Access admin (vault-routes.js)
 //
 // Portal admins and operators only; viewers get 403 on everything. Everything
@@ -73,6 +74,7 @@ import {
 import { buildCredentialsPdf } from "./export-pdf.js";
 import { canExport, confirmFreshCode, requireVault, requireVaultAdmin } from "./vault.js";
 import vaultRouter from "./vault-routes.js";
+import authenticatorRouter from "./authenticator-routes.js";
 import { pool } from "../../db.js";
 import { createDownloadTicket, wantsDownloadTicket } from "../util/download-tickets.js";
 
@@ -90,6 +92,8 @@ router.use(requireAuth(), requireRole("admin", "operator"), (req, res, next) => 
 
 router.use("/vault", vaultRouter);
 router.use(requireVault());
+// Before every `/:id` route below, which would read "authenticators" as an id.
+router.use("/authenticators", authenticatorRouter);
 
 // Credentials admin = the vault login's role, not the portal role.
 const adminOnly = requireVaultAdmin();

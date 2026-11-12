@@ -160,3 +160,156 @@ export function parseExportInput(body) {
   const code = parseFreshCode(body);
   return { projectId, includeInactive: body?.includeInactive === true, code, pdfPassword };
 }
+
+// ---------- Authenticator (shared TOTP keys) ----------
+
+export const AUTHENTICATOR_LIMITS = {
+  name: 80,
+  account: 120,
+  issuer: 80,
+  // Base32 characters. 16 (80 bits) is the shortest key Google Authenticator
+  // accepts; 128 bytes is far beyond any real one.
+  secretMinChars: 16,
+  secretMaxChars: 205,
+  sectionName: 60,
+};
+export const AUTHENTICATOR_ALGORITHMS = ["SHA1", "SHA256", "SHA512"];
+
+function otpError(message, code, field) {
+  const e = invalid(message, field);
+  e.code = code;
+  return e;
+}
+
+/** Base32 setup key as typed (spaces, dashes, lower case, `=` padding allowed) → canonical form. */
+export function normalizeTotpSecret(raw) {
+  const s = String(raw ?? "").toUpperCase().replace(/[\s=-]/g, "");
+  if (!s) throw otpError("Setup key is required", "invalid_input", "secret");
+  if (!/^[A-Z2-7]+$/.test(s)) throw otpError("Setup key may only hold letters A–Z and digits 2–7", "otp_invalid_secret", "secret");
+  if (s.length < AUTHENTICATOR_LIMITS.secretMinChars) {
+    throw otpError(`Setup key must be at least ${AUTHENTICATOR_LIMITS.secretMinChars} characters`, "otp_invalid_secret", "secret");
+  }
+  if (s.length > AUTHENTICATOR_LIMITS.secretMaxChars) throw otpError("Setup key is too long", "otp_invalid_secret", "secret");
+  return s;
+}
+
+function parseAlgorithm(v) {
+  const a = String(v ?? "SHA1").toUpperCase().replace("-", "");
+  if (!AUTHENTICATOR_ALGORITHMS.includes(a)) throw otpError("algorithm must be SHA1, SHA256 or SHA512", "invalid_input", "algorithm");
+  return a;
+}
+
+function parseIntIn(v, def, min, max, field) {
+  if (v === undefined || v === null || v === "") return def;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < min || n > max) throw otpError(`${field} must be ${min}–${max}`, "invalid_input", field);
+  return n;
+}
+
+/**
+ * Reads an `otpauth://totp/Issuer:account?secret=…&issuer=…` link (what a
+ * setup QR code holds). Counter-based (hotp) links and Google
+ * Authenticator's "Transfer accounts" export are refused with their own codes.
+ * @returns {{ secret: string, issuer: string, account: string, algorithm: string, digits: number, period: number }}
+ */
+export function parseOtpauthUri(raw) {
+  const s = String(raw ?? "").trim();
+  if (/^otpauth-migration:/i.test(s)) {
+    throw otpError(
+      "This is a Google Authenticator export code. Use the setup QR code or key from the website instead.",
+      "otp_migration_unsupported",
+      "uri"
+    );
+  }
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    u = null;
+  }
+  if (!u || u.protocol !== "otpauth:") throw otpError("Not an authenticator link (otpauth://…)", "otp_invalid_uri", "uri");
+  const type = (u.host || u.hostname).toLowerCase();
+  if (type === "hotp") throw otpError("Counter-based (HOTP) keys are not supported", "otp_hotp_unsupported", "uri");
+  if (type !== "totp") throw otpError("Not an authenticator link (otpauth://totp/…)", "otp_invalid_uri", "uri");
+
+  let label = "";
+  try {
+    label = decodeURIComponent(u.pathname.replace(/^\/+/, ""));
+  } catch {
+    label = u.pathname.replace(/^\/+/, "");
+  }
+  const colon = label.indexOf(":");
+  const labelIssuer = colon >= 0 ? label.slice(0, colon).trim() : "";
+  const account = (colon >= 0 ? label.slice(colon + 1) : label).trim();
+  const p = u.searchParams;
+  return {
+    secret: normalizeTotpSecret(p.get("secret")),
+    issuer: (p.get("issuer") || labelIssuer).trim().slice(0, AUTHENTICATOR_LIMITS.issuer),
+    account: account.slice(0, AUTHENTICATOR_LIMITS.account),
+    algorithm: parseAlgorithm(p.get("algorithm") ?? undefined),
+    digits: parseIntIn(p.get("digits"), 6, 6, 8, "digits"),
+    period: parseIntIn(p.get("period"), 30, 10, 120, "period"),
+  };
+}
+
+function capped(v, max, label, field) {
+  const s = text(v);
+  if (s.length > max) throw invalid(`${label} must be at most ${max} characters`, field);
+  return s;
+}
+
+/**
+ * Create: `{ name?, account?, issuer?, secret, algorithm?, digits?, period? }` or
+ * `{ name?, account?, uri }` (a pasted link or a decoded QR). The name falls
+ * back to the link's issuer, then its account; the account to the link's.
+ * Update (`partial`): any of `name`, `account`; a new `secret` or `uri`
+ * replaces the key and its settings, never the name or account.
+ * @returns {{ name?: string, account?: string, key?: { secret: string, issuer: string,
+ *             algorithm: string, digits: number, period: number } }}
+ */
+export function parseAuthenticatorInput(body, { partial = false } = {}) {
+  const out = {};
+  const given = (v) => v !== undefined && v !== null && v !== "";
+  let link = null;
+  if (given(body?.uri)) {
+    link = parseOtpauthUri(body.uri);
+    const { account: _account, ...key } = link;
+    out.key = key;
+  } else if (!partial || given(body?.secret)) {
+    out.key = {
+      secret: normalizeTotpSecret(body?.secret),
+      issuer: capped(body?.issuer, AUTHENTICATOR_LIMITS.issuer, "Issuer", "issuer"),
+      algorithm: parseAlgorithm(body?.algorithm),
+      digits: parseIntIn(body?.digits, 6, 6, 8, "digits"),
+      period: parseIntIn(body?.period, 30, 10, 120, "period"),
+    };
+  }
+
+  if (!partial || body?.account !== undefined) {
+    out.account = capped(body?.account, AUTHENTICATOR_LIMITS.account, "Account", "account") || (!partial && link?.account) || "";
+  }
+  if (!partial || body?.name !== undefined) {
+    const name = capped(body?.name, AUTHENTICATOR_LIMITS.name, "Name", "name") || (!partial && link ? link.issuer || link.account : "");
+    if (!name) throw invalid("Name is required", "name");
+    out.name = name.slice(0, AUTHENTICATOR_LIMITS.name);
+  }
+  // `sectionId`: a section id, or null for "No section". Omitted on create = none.
+  if (body?.sectionId !== undefined) {
+    out.sectionId = body.sectionId === null ? null : parseId(body.sectionId, "section id");
+  } else if (!partial) {
+    out.sectionId = null;
+  }
+  if (partial && Object.keys(out).length === 0) throw invalid("Nothing to update");
+  return out;
+}
+
+export function parseAuthenticatorAudit(body) {
+  if (body?.action !== "copy") throw invalid("action must be copy", "action");
+  return { action: "otp_copy" };
+}
+
+export function parseSectionInput(body) {
+  const name = capped(body?.name, AUTHENTICATOR_LIMITS.sectionName, "Section name", "name");
+  if (!name) throw invalid("Section name is required", "name");
+  return { name };
+}

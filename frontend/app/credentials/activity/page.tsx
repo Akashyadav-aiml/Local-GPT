@@ -66,6 +66,15 @@ const ACTION: Record<ActivityAction, { label: string; icon: LucideIcon; tone: To
   vault_account_update: { label: "Changed vault login", icon: UserCog, tone: "muted" },
   vault_account_delete: { label: "Removed vault login", icon: UserCog, tone: "bad" },
   export: { label: "Downloaded PDF", icon: FileLock2, tone: "bad" },
+  otp_create: { label: "Added authenticator key", icon: KeyRound, tone: "ok" },
+  otp_update: { label: "Edited authenticator key", icon: Pencil, tone: "muted" },
+  otp_delete: { label: "Deleted authenticator key", icon: Trash2, tone: "bad" },
+  otp_restore: { label: "Restored authenticator key", icon: RotateCcw, tone: "ok" },
+  otp_view: { label: "Viewed authenticator codes", icon: Eye, tone: "accent" },
+  otp_copy: { label: "Copied authenticator code", icon: Copy, tone: "accent" },
+  otp_section_create: { label: "Added authenticator section", icon: FolderPen, tone: "ok" },
+  otp_section_update: { label: "Renamed authenticator section", icon: FolderPen, tone: "muted" },
+  otp_section_delete: { label: "Deleted authenticator section", icon: Trash2, tone: "bad" },
 };
 
 const toneClass: Record<Tone, string> = {
@@ -84,6 +93,10 @@ const CHANGE_LABEL: Record<string, string> = {
   unlocked: "unlocked",
   export_granted: "PDF download allowed",
   export_revoked: "PDF download removed",
+  name: "name",
+  account: "account",
+  key: "setup key replaced",
+  section: "section",
 };
 
 const str = (v: unknown) => (typeof v === "string" ? v : null);
@@ -95,6 +108,18 @@ function describe(item: ActivityItem, names: Map<number, string>): string {
   const parts: string[] = [];
   if (item.credential) parts.push(item.credential.summary ?? `credential #${item.credential.id} (removed)`);
   if (item.project && !item.credential) parts.push(item.project.name ?? `project #${item.project.id}`);
+  if (item.authenticator) parts.push(item.authenticator.name ?? str(d.name) ?? `key #${item.authenticator.id}`);
+  if (item.action.startsWith("otp_section_")) {
+    const prev = str(d.previousName);
+    parts.push(prev ? `${prev} → ${str(d.name) ?? ""}` : str(d.name) ?? "section");
+  }
+  if (item.action === "otp_view") {
+    const n = num(d.count);
+    if (n !== null) parts.push(`${n} ${n === 1 ? "key" : "keys"}`);
+  }
+  if (item.action === "otp_update" && Array.isArray(d.changes)) {
+    parts.push(d.changes.map((c) => CHANGE_LABEL[String(c)] ?? String(c)).join(", "));
+  }
   const field = str(d.fieldName);
   if (field) parts.push(`field “${field}”`);
   if (d.allFields === true) parts.push("all fields");

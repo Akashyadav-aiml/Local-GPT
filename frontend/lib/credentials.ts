@@ -300,6 +300,15 @@ export const ACTIVITY_ACTIONS = [
   "vault_account_update",
   "vault_account_delete",
   "export",
+  "otp_create",
+  "otp_update",
+  "otp_delete",
+  "otp_restore",
+  "otp_view",
+  "otp_copy",
+  "otp_section_create",
+  "otp_section_update",
+  "otp_section_delete",
 ] as const;
 export type ActivityAction = (typeof ACTIVITY_ACTIONS)[number];
 
@@ -310,6 +319,7 @@ export type ActivityItem = {
   action: ActivityAction;
   project: { id: number; name: string | null } | null;
   credential: { id: number; summary: string | null } | null;
+  authenticator: { id: number; name: string | null } | null;
   detail: Record<string, unknown> | null;
   ip: string | null;
 };
@@ -324,6 +334,289 @@ export function listActivity(q: ActivityQuery) {
 
 export const listActivityUsers = () =>
   guarded(getJSON<{ id: number; username: string }[]>(`${BASE}/activity/users`, noStore));
+
+// ---------- Authenticator (shared TOTP keys) ----------
+
+// Mirrors AUTHENTICATOR_LIMITS in backend/src/credentials/validate.js.
+export const AUTHENTICATOR_LIMITS = {
+  name: 80,
+  account: 120,
+  secretMinChars: 16,
+  secretMaxChars: 205,
+  sectionName: 60,
+} as const;
+export const AUTHENTICATOR_ALGORITHMS = ["SHA1", "SHA256", "SHA512"] as const;
+export type AuthenticatorAlgorithm = (typeof AUTHENTICATOR_ALGORITHMS)[number];
+
+/** One entry as the page gets it: the setup key never comes back, only codes. */
+export type AuthenticatorEntry = {
+  id: number;
+  name: string;
+  account: string;
+  issuer: string;
+  algorithm: AuthenticatorAlgorithm;
+  digits: number;
+  period: number;
+  /** null = "No section". */
+  sectionId: number | null;
+  updatedAt: number;
+  /** null when the server couldn't read the stored key. */
+  code: string | null;
+  next: string | null;
+  /** Server-clock ms when `code` gives way to `next`. */
+  expiresAt: number | null;
+};
+
+export type AuthenticatorKeySettings = { algorithm: AuthenticatorAlgorithm; digits: number; period: number };
+
+export type AuthenticatorCreate = {
+  name: string;
+  account: string;
+  issuer?: string;
+  secret: string;
+  sectionId?: number | null;
+} & AuthenticatorKeySettings;
+
+export type AuthenticatorPatch = {
+  name?: string;
+  account?: string;
+  secret?: string;
+  uri?: string;
+  sectionId?: number | null;
+} & Partial<AuthenticatorKeySettings>;
+
+/** A group on the Authenticator page (TFB, Centroid, Internal…). */
+export type AuthenticatorSection = { id: number; name: string };
+
+export type DeletedAuthenticator = Omit<AuthenticatorEntry, "code" | "next" | "expiresAt"> & {
+  deletedAt: number;
+  deletedBy: string | null;
+};
+
+const OTP = `${BASE}/authenticators`;
+
+/** Live codes and every section. The server records an `otp_view` (at most every 10 minutes per user). */
+export const listAuthenticators = () =>
+  guarded(getJSON<{ now: number; sections: AuthenticatorSection[]; items: AuthenticatorEntry[] }>(OTP, noStore));
+export const createAuthenticator = (input: AuthenticatorCreate) => guarded(postJSON<{ id: number }>(OTP, input));
+export const updateAuthenticator = (id: number, patch: AuthenticatorPatch) =>
+  guarded(patchJSON<{ id: number }>(`${OTP}/${id}`, patch));
+export const deleteAuthenticator = (id: number) => guarded(deleteJSON<void>(`${OTP}/${id}`));
+export const listDeletedAuthenticators = () => guarded(getJSON<DeletedAuthenticator[]>(`${OTP}/deleted`, noStore));
+export const restoreAuthenticator = (id: number) => guarded(postJSON<{ id: number }>(`${OTP}/${id}/restore`, {}));
+export const createAuthenticatorSection = (name: string) =>
+  guarded(postJSON<AuthenticatorSection>(`${OTP}/sections`, { name }));
+export const renameAuthenticatorSection = (id: number, name: string) =>
+  guarded(patchJSON<AuthenticatorSection>(`${OTP}/sections/${id}`, { name }));
+/** 409 `section_not_empty` while it holds accounts. */
+export const deleteAuthenticatorSection = (id: number) => guarded(deleteJSON<void>(`${OTP}/sections/${id}`));
+/** Never blocks the copy: a failed report is dropped. */
+export function reportAuthenticatorCopy(id: number) {
+  void guarded(postJSON<void>(`${OTP}/${id}/audit`, { action: "copy" })).catch(() => {});
+}
+
+export type OtpauthLink = { secret: string; issuer: string; account: string } & AuthenticatorKeySettings;
+
+/** What the Add account dialog sends for one link or exported account. */
+export function linkToCreate(link: OtpauthLink): AuthenticatorCreate {
+  const name = (link.issuer || link.account || "Account").slice(0, AUTHENTICATOR_LIMITS.name);
+  return {
+    name,
+    // An issuer-less label is used as the name; don't repeat it as the account.
+    account: link.issuer ? link.account.slice(0, AUTHENTICATOR_LIMITS.account) : "",
+    issuer: link.issuer,
+    secret: link.secret,
+    algorithm: link.algorithm,
+    digits: link.digits,
+    period: link.period,
+  };
+}
+
+/** Base32 setup key as typed → canonical form, or null if it can't be one. Mirrors the server. */
+export function normalizeTotpSecret(raw: string): string | null {
+  const s = raw.toUpperCase().replace(/[\s=-]/g, "");
+  if (!/^[A-Z2-7]+$/.test(s)) return null;
+  if (s.length < AUTHENTICATOR_LIMITS.secretMinChars || s.length > AUTHENTICATOR_LIMITS.secretMaxChars) return null;
+  return s;
+}
+
+/**
+ * Reads an `otpauth://totp/…` link (what a setup QR holds) to fill the form.
+ * Throws a readable Error otherwise. The server parses it again on save.
+ */
+export function parseOtpauthUri(raw: string): OtpauthLink {
+  const s = raw.trim();
+  let u: URL;
+  try {
+    u = new URL(s);
+  } catch {
+    throw new Error("Not an authenticator QR code or link.");
+  }
+  if (u.protocol !== "otpauth:") throw new Error("Not an authenticator QR code or link.");
+  // Browsers differ on where a non-special scheme puts "totp": host or path.
+  const rest = `${u.host}${u.pathname}`.replace(/^\/+/, "");
+  const slash = rest.indexOf("/");
+  const type = (slash >= 0 ? rest.slice(0, slash) : rest).toLowerCase();
+  if (type === "hotp") throw new Error("Counter-based (HOTP) keys are not supported.");
+  if (type !== "totp") throw new Error("Not an authenticator QR code or link.");
+  let label = slash >= 0 ? rest.slice(slash + 1) : "";
+  try {
+    label = decodeURIComponent(label);
+  } catch {
+    /* keep it as written */
+  }
+  const colon = label.indexOf(":");
+  const p = u.searchParams;
+  const secret = normalizeTotpSecret(p.get("secret") ?? "");
+  if (!secret) throw new Error("The QR code's setup key isn't valid.");
+  const algorithm = (p.get("algorithm") ?? "SHA1").toUpperCase().replace("-", "");
+  const digits = Number(p.get("digits") ?? 6);
+  const period = Number(p.get("period") ?? 30);
+  if (!(AUTHENTICATOR_ALGORITHMS as readonly string[]).includes(algorithm)) throw new Error("Unsupported algorithm.");
+  if (!Number.isInteger(digits) || digits < 6 || digits > 8) throw new Error("Unsupported number of digits.");
+  if (!Number.isInteger(period) || period < 10 || period > 120) throw new Error("Unsupported code period.");
+  return {
+    secret,
+    issuer: (p.get("issuer") || (colon >= 0 ? label.slice(0, colon) : "")).trim(),
+    account: (colon >= 0 ? label.slice(colon + 1) : label).trim(),
+    algorithm: algorithm as AuthenticatorAlgorithm,
+    digits,
+    period,
+  };
+}
+
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function base32Encode(bytes: Uint8Array): string {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (const b of bytes) {
+    value = (value << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      out += B32[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
+  return out;
+}
+
+/** Minimal protobuf reader for Google Authenticator's export payload. */
+function readProto(bytes: Uint8Array): { field: number; value: number | Uint8Array }[] {
+  const out: { field: number; value: number | Uint8Array }[] = [];
+  let i = 0;
+  const varint = () => {
+    let result = 0;
+    let mul = 1;
+    for (;;) {
+      if (i >= bytes.length) throw new Error("truncated");
+      const b = bytes[i++];
+      result += (b & 0x7f) * mul;
+      if (!(b & 0x80)) return result;
+      mul *= 128;
+    }
+  };
+  while (i < bytes.length) {
+    const key = varint();
+    const field = Math.floor(key / 8);
+    const wire = key & 7;
+    if (wire === 0) out.push({ field, value: varint() });
+    else if (wire === 2) {
+      const len = varint();
+      if (i + len > bytes.length) throw new Error("truncated");
+      out.push({ field, value: bytes.subarray(i, i + len) });
+      i += len;
+    } else if (wire === 1) i += 8;
+    else if (wire === 5) i += 4;
+    else throw new Error("unsupported wire type");
+  }
+  return out;
+}
+
+/**
+ * Google Authenticator's "Transfer accounts" QR (`otpauth-migration://offline?data=…`):
+ * a protobuf list of accounts. Counter-based ones are skipped by name.
+ */
+function parseMigration(raw: string): AuthenticatorImport {
+  // `+` in unescaped base64 would read as a space through URLSearchParams.
+  const data = (new URL(raw.trim()).searchParams.get("data") ?? "").replace(/ /g, "+");
+  let bytes: Uint8Array;
+  try {
+    bytes = Uint8Array.from(atob(data.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  } catch {
+    throw new Error("This export code can't be read.");
+  }
+  const text = new TextDecoder();
+  const links: OtpauthLink[] = [];
+  const skipped: string[] = [];
+  for (const entry of readProto(bytes)) {
+    if (entry.field !== 1 || !(entry.value instanceof Uint8Array)) continue;
+    let secret: Uint8Array | null = null;
+    let name = "";
+    let issuer = "";
+    let algorithm: AuthenticatorAlgorithm = "SHA1";
+    let digits = 6;
+    let type = 2;
+    for (const f of readProto(entry.value)) {
+      if (f.field === 1 && f.value instanceof Uint8Array) secret = f.value;
+      else if (f.field === 2 && f.value instanceof Uint8Array) name = text.decode(f.value);
+      else if (f.field === 3 && f.value instanceof Uint8Array) issuer = text.decode(f.value);
+      else if (f.field === 4 && typeof f.value === "number") algorithm = f.value === 2 ? "SHA256" : f.value === 3 ? "SHA512" : "SHA1";
+      else if (f.field === 5 && typeof f.value === "number") digits = f.value === 2 ? 8 : 6;
+      else if (f.field === 6 && typeof f.value === "number") type = f.value;
+    }
+    const colon = name.indexOf(":");
+    const account = (colon >= 0 ? name.slice(colon + 1) : name).trim();
+    const label = issuer || (colon >= 0 ? name.slice(0, colon).trim() : "") || account || "Account";
+    const key = secret ? normalizeTotpSecret(base32Encode(secret)) : null;
+    if (type === 1 || !key) {
+      skipped.push(type === 1 ? `${label} (counter-based)` : `${label} (key too short)`);
+      continue;
+    }
+    links.push({ secret: key, issuer: issuer || (colon >= 0 ? name.slice(0, colon).trim() : ""), account, algorithm, digits, period: 30 });
+  }
+  return { links, skipped };
+}
+
+/** Accounts read from a QR or the Paste box; `skipped` names the ones that can't be added. */
+export type AuthenticatorImport = { links: OtpauthLink[]; skipped: string[] };
+
+/**
+ * Everything the Paste tab (and a scanned QR) accepts: one or more
+ * `otpauth://totp/…` links, one per line, and Google Authenticator export
+ * links. Throws a readable Error when nothing in it can be added.
+ */
+export function parseAuthenticatorImport(text: string): AuthenticatorImport {
+  const lines = text.split(/\s+/).map((l) => l.trim()).filter(Boolean);
+  const links: OtpauthLink[] = [];
+  const skipped: string[] = [];
+  let firstError: string | null = null;
+  for (const line of lines) {
+    try {
+      if (/^otpauth-migration:/i.test(line)) {
+        const m = parseMigration(line);
+        links.push(...m.links);
+        skipped.push(...m.skipped);
+      } else {
+        links.push(parseOtpauthUri(line));
+      }
+    } catch (e) {
+      firstError ??= e instanceof Error ? e.message : "Not an authenticator link.";
+    }
+  }
+  if (links.length === 0) {
+    throw new Error(skipped.length ? `Nothing to add: ${skipped.join(", ")}.` : firstError ?? "Paste an otpauth:// link.");
+  }
+  return { links, skipped };
+}
+
+/** "196646" → "196 646"; 8 digits → "1234 5678"; 7 → "123 4567". */
+export function groupOtp(code: string): string {
+  const cut = code.length === 6 ? 3 : code.length === 8 ? 4 : 3;
+  return `${code.slice(0, cut)} ${code.slice(cut)}`;
+}
 
 export function formatCredentialForCopy(c: Pick<Credential, "summary" | "fields">): string {
   return [c.summary, ...c.fields.map((f) => `${f.name}: ${f.value}`)].join("\n");
