@@ -1,7 +1,8 @@
 // REST surface for the Authenticator page. Mounted at
-// /api/credentials/authenticators by routes.js, after requireVault() and
-// before `/:id` (which would read "authenticators" as a credential id), so
-// the portal role, vault session and no-store header already apply.
+// /api/credentials/authenticators by routes.js, before requireVault() (no
+// vault session needed, only the portal login) and before `/:id` (which would
+// read "authenticators" as a credential id); the portal role and no-store
+// header already apply.
 //
 //   GET    /                    live entries WITH current + next codes, plus every section (audited `otp_view`, throttled)
 //   POST   /                    add { name?, account?, issuer?, secret | uri, algorithm?, digits?, period?, sectionId? }

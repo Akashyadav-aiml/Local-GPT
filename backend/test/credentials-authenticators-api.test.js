@@ -142,12 +142,14 @@ describe("authenticator API", () => {
   let centroidId;
   let linkId;
 
-  test("viewer → 403, no vault session → 401 vault_locked", async () => {
+  test("viewer → 403; no vault session still reaches the Authenticator, but not Credentials", async () => {
     assert.equal((await call("viewer", "GET", "/")).status, 403);
     const r = await call("locked", "GET", "/");
-    assert.equal(r.status, 401);
-    assert.equal(r.json.code, "vault_locked");
-    assert.equal((await call("locked", "POST", "/", { name: "x", secret: KEY })).status, 401);
+    assert.equal(r.status, 200);
+    assert.ok(Array.isArray(r.json.items) && Array.isArray(r.json.sections), "codes list");
+    const creds = await call("locked", "GET", "/projects", undefined, { prefix: "/api/credentials" });
+    assert.equal(creds.status, 401);
+    assert.equal(creds.json.code, "vault_locked");
   });
 
   test("adding needs the CSRF token", async () => {

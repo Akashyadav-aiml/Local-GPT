@@ -6,10 +6,11 @@
  * admins Activity and Access. A rail on wide screens, a segmented switch
  * above the content on narrow ones.
  *
- * Everything except Access sits behind the vault sign-in (VaultGate): an
- * authenticator code (QR setup the first time), valid for an hour.
- * Access stays reachable for portal admins, so they can reset a lost
- * authenticator (their own included) without unlocking.
+ * Everything except Access and Authenticator sits behind the vault sign-in
+ * (VaultGate): an authenticator code (QR setup the first time), valid for
+ * an hour. Access stays reachable for portal admins, so they can reset a
+ * lost authenticator (their own included) without unlocking; Authenticator
+ * needs only the portal login.
  */
 
 import { useEffect, useState } from "react";
@@ -32,6 +33,7 @@ const SECTIONS = [
 ] as const;
 
 const ACCESS = "/credentials/access";
+const AUTHENTICATOR = "/credentials/authenticator";
 const RAIL_KEY = "credentials-rail-collapsed";
 
 export default function CredentialsLayout({ children }: { children: React.ReactNode }) {
@@ -58,8 +60,8 @@ function Section({ portalAdmin, children }: { portalAdmin: boolean; children: Re
       .filter((s) => s.href !== "/credentials" && path.startsWith(s.href))
       .sort((a, b) => b.href.length - a.href.length)[0]?.href ?? "/credentials";
   // Portal admins reach Access without unlocking; a Credentials admin who
-  // isn't a portal admin unlocks first.
-  const gated = !(portalAdmin && path.startsWith(ACCESS));
+  // isn't a portal admin unlocks first. Authenticator never needs the vault.
+  const gated = !(portalAdmin && path.startsWith(ACCESS)) && !path.startsWith(AUTHENTICATOR);
   const unlocked = !!status?.unlocked;
   const [collapsed, setCollapsed] = useState(false);
 

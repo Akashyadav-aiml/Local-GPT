@@ -23,7 +23,8 @@
 //   /vault/*                                vault sign-in + Access admin (vault-routes.js)
 //
 // Portal admins and operators only; viewers get 403 on everything. Everything
-// except /vault needs an unlocked vault session (401 `vault_locked`). "admin"
+// except /vault and /authenticators needs an unlocked vault session (401
+// `vault_locked`); the Authenticator needs only the portal login. "admin"
 // above means the vault login's own role (Credentials admin), set on Access.
 // Mutations need CSRF. Responses are no-store so values never land in a
 // browser or proxy cache. Request bodies are never logged: they carry the
@@ -91,9 +92,10 @@ router.use(requireAuth(), requireRole("admin", "operator"), (req, res, next) => 
 });
 
 router.use("/vault", vaultRouter);
-router.use(requireVault());
+// No vault session: the Authenticator needs only the portal login (and role).
 // Before every `/:id` route below, which would read "authenticators" as an id.
 router.use("/authenticators", authenticatorRouter);
+router.use(requireVault());
 
 // Credentials admin = the vault login's role, not the portal role.
 const adminOnly = requireVaultAdmin();
