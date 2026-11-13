@@ -33,6 +33,7 @@ const TITLES: Array<{ test: (p: string) => boolean; label: string }> = [
   { test: (p) => p === "/settings/notifications", label: "Notifications" },
   { test: (p) => p === "/issues" || p.startsWith("/issues/"), label: "Issues" },
   { test: (p) => p === "/tickets" || p.startsWith("/tickets/"), label: "Tickets" },
+  { test: (p) => p === "/development", label: "Development" },
   { test: (p) => p.startsWith("/ticketing/settings"), label: "Ticket settings" },
   { test: (p) => p === "/ticketing" || p.startsWith("/ticketing/"), label: "Group tags" },
   { test: (p) => p === "/credentials" || p.startsWith("/credentials/"), label: "Credentials" },

@@ -71,6 +71,8 @@ import { initNotificationSchema } from "./src/notifications/db.js";
 import notificationRouter from "./src/notifications/routes.js";
 import { initIssuesSchema } from "./src/issues/db.js";
 import issuesRouter from "./src/issues/routes.js";
+import { initDevelopmentSchema } from "./src/development/db.js";
+import developmentRouter from "./src/development/routes.js";
 import { initNewsSchema } from "./src/news/db.js";
 import newsRouter from "./src/news/routes.js";
 import { runNewsScrape, runSessionBroadcasts, checkNewsTimezone } from "./src/news/service.js";
@@ -369,6 +371,12 @@ app.use("/api/push", pushRouter);
 // touches WhatsApp / notification / presence code. Everyone reads + creates +
 // comments; only admins change status / mark solved.
 app.use("/api/issues", issuesRouter);
+
+// Development — task board for the mobile app's work. Self-contained like
+// Issues: own tables, reads auth_users + hr_employees for names. Everyone
+// reads, adds, edits and moves cards and manages projects; the adder or an
+// admin deletes a card.
+app.use("/api/development", developmentRouter);
 
 // Forex News — self-contained module. Reads the calendar (scraped on a
 // Phase-4 tick) and dispatches operator-selected events to curated WhatsApp
@@ -1153,6 +1161,8 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     logger.info("boot_notification_schema_ready");
     await initIssuesSchema();
     logger.info("boot_issues_schema_ready");
+    await initDevelopmentSchema();
+    logger.info("boot_development_schema_ready");
     await initNewsSchema();
     logger.info("boot_news_schema_ready");
     await initCredentialsSchema();

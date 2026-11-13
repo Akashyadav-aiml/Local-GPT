@@ -72,24 +72,34 @@ export function rangePhrase(preset: RangePreset, custom: CustomDays): string {
 const DATE_INPUT =
   "text-xs rounded-md bg-bg-surface border border-border-subtle text-text-primary px-2 py-1.5 outline-none focus:border-text-accent [color-scheme:dark] [html[data-theme=light]_&]:[color-scheme:light]";
 
-/** Closed-date presets for the Done tab, plus a Custom from–to day range. */
+/**
+ * Day-range presets (Today, 7 days, 30 days, All) plus a Custom from–to day
+ * range. Tickets and Employees filter by closed date (the default `label`);
+ * the Development board passes "Added" and filters by creation date.
+ */
 export function TicketDateRange({
   value,
   onChange,
   custom,
   onCustom,
   now,
+  label = "Closed",
+  idPrefix = "tickets",
 }: {
   value: RangePreset;
   onChange: (p: RangePreset) => void;
   custom: CustomDays;
   onCustom: (c: CustomDays) => void;
   now: number;
+  /** What the dates are, for screen readers: "Closed", "Added", … */
+  label?: string;
+  /** Keeps the two date inputs' ids unique when a page shows more than one picker. */
+  idPrefix?: string;
 }) {
   const today = dayKey(new Date(now));
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <div role="group" aria-label="Closed" className="flex flex-wrap items-center gap-1.5">
+      <div role="group" aria-label={label} className="flex flex-wrap items-center gap-1.5">
         {PRESETS.map((p) => (
           <button
             key={p.value}
@@ -109,11 +119,11 @@ export function TicketDateRange({
       </div>
       {value === "custom" && (
         <div className="inline-flex items-center gap-1.5 text-xs text-text-tertiary">
-          <label className="sr-only" htmlFor="tickets-from">
-            Closed from
+          <label className="sr-only" htmlFor={`${idPrefix}-from`}>
+            {label} from
           </label>
           <input
-            id="tickets-from"
+            id={`${idPrefix}-from`}
             type="date"
             value={custom.from}
             max={custom.to || today}
@@ -121,11 +131,11 @@ export function TicketDateRange({
             className={DATE_INPUT}
           />
           <span aria-hidden>to</span>
-          <label className="sr-only" htmlFor="tickets-to">
-            Closed to
+          <label className="sr-only" htmlFor={`${idPrefix}-to`}>
+            {label} to
           </label>
           <input
-            id="tickets-to"
+            id={`${idPrefix}-to`}
             type="date"
             value={custom.to}
             min={custom.from}

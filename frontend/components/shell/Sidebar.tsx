@@ -32,6 +32,7 @@ import {
   ChevronDown,
   Ticket,
   Tags,
+  Smartphone,
 } from "lucide-react";
 
 type NavItem = {
@@ -56,6 +57,8 @@ const TOP_NAV: NavItem[] = [
   { href: "/employees", label: "Employees", icon: Users },
   // WhatsApp tickets (docs/ticketing-plan.md). Badge: every open ticket, for everyone.
   { href: "/tickets", label: "Tickets", icon: Ticket, requiresTicketing: true },
+  // The mobile app's task board (components/development), for everyone.
+  { href: "/development", label: "Development", icon: Smartphone },
 ];
 
 const TICKET_POLL_MS = 60_000;
