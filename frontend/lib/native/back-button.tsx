@@ -33,7 +33,7 @@ export type BackInterceptor = () => boolean;
 
 // Routes from which a back press EXITS the app rather than navigating away.
 // /whatsapp is the inbox = home (AppShell redirects "/" → "/whatsapp").
-const EXIT_ROUTES = new Set(["/", "/whatsapp", "/login"]);
+const EXIT_ROUTES = new Set(["/", "/whatsapp", "/login", "/admin"]);
 
 type Ctx = {
   register: (fn: BackInterceptor) => () => void;

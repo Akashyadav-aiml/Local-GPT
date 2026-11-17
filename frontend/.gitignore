@@ -6,3 +6,5 @@ node_modules
 .next-verify
 .env*.local
 *.log
+# Face unlock runtime, copied from node_modules by scripts/copy-face-wasm.js
+/public/face/wasm/

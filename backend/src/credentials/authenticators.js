@@ -1,14 +1,18 @@
 // Authenticator: shared TOTP setup keys (the 2FA codes of company accounts),
 // shown as live codes on the Credentials → Authenticator page.
 //
-// The base32 key is AES-256-GCM encrypted (AAD `authenticator:<id>`) and never
-// leaves the server after it is saved: getAuthenticatorCodes() decrypts it to
-// compute the current and next code, and that is all the browser gets. It is
-// the vault's fourth decrypting path (after getCredential,
-// getCredentialVersion and loadCredentialsForExport) and, like them, writes
-// its audit row before anything is returned (fail closed). The page polls
-// about once a period, so `otp_view` is written at most once per user every
-// VIEW_AUDIT_EVERY_MS instead of on every poll.
+// The base32 key is AES-256-GCM encrypted (AAD `authenticator:<id>`). Two
+// paths decrypt it, and like the vault's other decrypting paths
+// (getCredential, getCredentialVersion, loadCredentialsForExport) each writes
+// its audit row before anything is returned (fail closed):
+//   - getAuthenticatorCodes() computes the current and next code; the page
+//     polls about once a period, so `otp_view` is written at most once per
+//     user every VIEW_AUDIT_EVERY_MS instead of on every poll.
+//   - shareAuthenticator() is the only path that returns the key itself (as
+//     an otpauth:// link, its QR code and text) so someone can add the account
+//     to the authenticator app on their phone. `otp_share` on every call.
+
+import QRCode from "qrcode";
 
 import { pool } from "../../db.js";
 import { decryptValue, encryptValue } from "./crypto.js";
@@ -105,6 +109,63 @@ export async function getAuthenticatorCodes(actor, ip, { nowMs = Date.now() } = 
     `SELECT id, name FROM credential_authenticator_sections ORDER BY lower(name)`
   );
   return { now: nowMs, sections, items };
+}
+
+/** A label part for an otpauth link: a ':' there would split issuer from account. */
+const labelPart = (s) => String(s ?? "").replace(/:/g, " ").replace(/\s+/g, " ").trim();
+
+/**
+ * The otpauth:// link an authenticator app reads from a setup QR code. The
+ * phone shows the entry under its portal name (the page's "Issuer"), with
+ * the account below it when there is one. Each part is percent-encoded
+ * (never `+` for a space, which some apps show literally), and the key's own
+ * algorithm, digits and period go along, or the phone would make other codes.
+ */
+export function shareUri({ name, account, algorithm, digits, period }, secret) {
+  const title = labelPart(name) || "Account";
+  const who = labelPart(account);
+  const label = who ? `${encodeURIComponent(title)}:${encodeURIComponent(who)}` : encodeURIComponent(title);
+  const params = [
+    ["secret", secret],
+    // Without an account the label is the title alone; repeating it as the
+    // issuer would show "Title (Title)" in Google Authenticator.
+    ...(who ? [["issuer", title]] : []),
+    ["algorithm", algorithm],
+    ["digits", String(digits)],
+    ["period", String(period)],
+  ];
+  return `otpauth://totp/${label}?${params.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")}`;
+}
+
+/**
+ * Share: the live entry's setup key as an otpauth:// link, a QR code of it
+ * (PNG data URL) and the base32 text, so someone can add the account to the
+ * authenticator app on their own phone. The only path that returns a key:
+ * the `otp_share` audit row is written after the key is read and before
+ * anything is returned, and a failed insert fails the request.
+ * @returns {Promise<null | object>} null when there is no live entry
+ */
+export async function shareAuthenticator(actor, ip, id) {
+  const { rows } = await pool.query(
+    `SELECT ${SUMMARY_COLS}, a.secret_encrypted, a.secret_iv, a.secret_tag
+       FROM credential_authenticators a
+      WHERE a.id = $1 AND a.deleted_at IS NULL`,
+    [id]
+  );
+  const r = rows[0];
+  if (!r) return null;
+  const entry = toSummary(r);
+  let secret;
+  try {
+    secret = decryptValue({ ciphertext: r.secret_encrypted, iv: r.secret_iv, tag: r.secret_tag }, aad(r.id));
+    base32Decode(secret); // throws on a key the codes path couldn't use either
+  } catch {
+    throw httpError(409, "This account’s key can’t be read. Edit it and enter the key again.", "otp_key_unreadable");
+  }
+  await recordAudit(pool, { actor, ip, action: "otp_share", authenticatorId: entry.id, detail: { name: entry.name } });
+  const uri = shareUri(entry, secret);
+  const qr = await QRCode.toDataURL(uri, { margin: 1, width: 240, errorCorrectionLevel: "M" });
+  return { ...entry, secret, uri, qr };
 }
 
 function sealed(id, secret) {

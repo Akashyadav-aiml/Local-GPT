@@ -31,9 +31,11 @@ const TITLES: Array<{ test: (p: string) => boolean; label: string }> = [
   { test: (p) => p === "/sync", label: "Sync & Recovery" },
   { test: (p) => p === "/apps", label: "Download Apps" },
   { test: (p) => p === "/settings/notifications", label: "Notifications" },
+  { test: (p) => p === "/settings/security", label: "Face unlock" },
   { test: (p) => p === "/issues" || p.startsWith("/issues/"), label: "Issues" },
   { test: (p) => p === "/tickets" || p.startsWith("/tickets/"), label: "Tickets" },
   { test: (p) => p === "/development", label: "Development" },
+  { test: (p) => p === "/telegram" || p.startsWith("/telegram/"), label: "Telegram" },
   { test: (p) => p.startsWith("/ticketing/settings"), label: "Ticket settings" },
   { test: (p) => p === "/ticketing" || p.startsWith("/ticketing/"), label: "Group tags" },
   { test: (p) => p === "/credentials" || p.startsWith("/credentials/"), label: "Credentials" },
@@ -44,7 +46,6 @@ const TITLES: Array<{ test: (p: string) => boolean; label: string }> = [
   { test: (p) => p === "/admin/presence", label: "Presence" },
   { test: (p) => p === "/admin/settings", label: "Settings" },
   { test: (p) => p === "/admin/system-health", label: "System Health" },
-  { test: (p) => p === "/admin/agent-performance", label: "Agent performance" },
   { test: (p) => p === "/admin/whatsapp-status", label: "WhatsApp Status" },
 ];
 

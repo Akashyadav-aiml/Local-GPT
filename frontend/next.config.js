@@ -50,13 +50,14 @@ const nextConfig = {
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "X-Frame-Options", value: "DENY" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
-          // `microphone=(self)` allows the voice-note recorder to call
-          // getUserMedia on this origin. An empty `microphone=()` here disables
-          // the mic feature at the page level — the browser then blocks
-          // getUserMedia with NotAllowedError and shows NO permission popup,
-          // regardless of the Chrome site/OS setting. camera + geolocation stay
-          // disabled because the app does not use them.
-          { key: "Permissions-Policy", value: "camera=(), microphone=(self), geolocation=()" },
+          // `microphone=(self)` allows the voice-note recorder and
+          // `camera=(self)` the Face unlock check (components/face/) to call
+          // getUserMedia on this origin. An empty `camera=()`/`microphone=()`
+          // here disables the feature at the page level — the browser then
+          // blocks getUserMedia with NotAllowedError and shows NO permission
+          // popup, regardless of the Chrome site/OS setting. Geolocation stays
+          // disabled because the app does not use it.
+          { key: "Permissions-Policy", value: "camera=(self), microphone=(self), geolocation=()" },
         ],
       },
       // The /meetings page shows the scheduler in a same-origin frame. The later

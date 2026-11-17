@@ -4231,6 +4231,9 @@ function Bubble({
               // width, then fills whatever the media set, so it wraps at the
               // photo's edge as on WhatsApp instead of stretching the bubble.
               isMedia && "px-1.5 pb-0.5 w-0 min-w-full",
+              // Deleted on WhatsApp (kept for the team): the text turns red,
+              // the same red as Delete / failed sends, beside the "deleted" mark.
+              m.deletedForEveryoneAt && "text-red-500",
               jumbo === 1 && "text-[36px] leading-[44px]",
               jumbo === 2 && "text-[30px] leading-[38px]",
               jumbo === 3 && "text-[26px] leading-[34px]"

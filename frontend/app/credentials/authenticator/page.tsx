@@ -10,7 +10,9 @@
  * Every vault user sees every entry. The server keeps the setup keys and sends
  * only the current and next code, so the page refetches about once per period
  * (30 s), never while the tab is hidden, and switches to `next` on its own the
- * moment a code expires. Tap a code to copy it.
+ * moment a code expires. Tap a code to copy it. A row's ⋮ → Share shows its
+ * setup key as a QR code + text for a phone's authenticator app
+ * (AuthenticatorShareModal; the one place a key reaches the browser).
  */
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -26,6 +28,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Share2,
   Trash2,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
@@ -35,6 +38,7 @@ import {
   AuthenticatorEditModal,
   type AddResult,
 } from "@/components/credentials/AuthenticatorFormModal";
+import { AuthenticatorShareModal } from "@/components/credentials/AuthenticatorShareModal";
 import { Modal, ghostButton, primaryButton, secondaryButton, textInput } from "@/components/credentials/Modal";
 import { PageHeader, Panel } from "@/components/credentials/ui";
 import { notify } from "@/lib/notify";
@@ -103,6 +107,7 @@ function AuthenticatorPage() {
   const [query, setQuery] = useState("");
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<AuthenticatorEntry | null>(null);
+  const [sharing, setSharing] = useState<AuthenticatorEntry | null>(null);
   const [sectionForm, setSectionForm] = useState<null | { section: AuthenticatorSection | null }>(null);
   const [refreshFailed, setRefreshFailed] = useState(false);
   const [confirm, confirmDialog] = useConfirm();
@@ -298,6 +303,7 @@ function AuthenticatorPage() {
           section={withSection ? (entry.sectionId === null ? "No section" : sectionName.get(entry.sectionId) ?? null) : null}
           view={shown(entry, serverNow)}
           onCopy={(code) => void copyCode(entry, code)}
+          onShare={() => setSharing(entry)}
           onEdit={() => setEditing(entry)}
           onDelete={() => void remove(entry)}
         />
@@ -478,6 +484,7 @@ function AuthenticatorPage() {
         onClose={() => setEditing(null)}
         onSave={saveEdit}
       />
+      <AuthenticatorShareModal entry={sharing} onClose={() => setSharing(null)} />
       <SectionFormModal
         open={!!sectionForm}
         section={sectionForm?.section ?? null}
@@ -630,6 +637,7 @@ function CodeRow({
   section,
   view,
   onCopy,
+  onShare,
   onEdit,
   onDelete,
 }: {
@@ -638,6 +646,7 @@ function CodeRow({
   section: string | null;
   view: { code: string | null; left: number };
   onCopy: (code: string) => void;
+  onShare: () => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
@@ -685,7 +694,8 @@ function CodeRow({
         </button>
       )}
       {!broken && <Countdown left={view.code === null ? 0 : view.left} period={entry.period} warn={warn} />}
-      <RowMenu name={entry.name} onEdit={onEdit} onDelete={onDelete} />
+      {/* An unreadable key has nothing to share (the server answers 409). */}
+      <RowMenu name={entry.name} onShare={broken ? undefined : onShare} onEdit={onEdit} onDelete={onDelete} />
     </li>
   );
 }
@@ -721,11 +731,14 @@ function Countdown({ left, period, warn }: { left: number; period: number; warn:
 function RowMenu({
   name,
   editLabel = "Edit",
+  onShare,
   onEdit,
   onDelete,
 }: {
   name: string;
   editLabel?: string;
+  /** Accounts only (section cards have no Share). */
+  onShare?: () => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
@@ -767,6 +780,19 @@ function RowMenu({
           role="menu"
           className="absolute right-0 top-full z-20 mt-1 w-36 overflow-hidden rounded-lg border border-border-subtle bg-bg-surface py-1 shadow-xl"
         >
+          {onShare && (
+            <button
+              type="button"
+              role="menuitem"
+              className={item}
+              onClick={() => {
+                setOpen(false);
+                onShare();
+              }}
+            >
+              <Share2 size={14} aria-hidden /> Share
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"

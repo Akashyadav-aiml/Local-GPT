@@ -2,6 +2,7 @@ import cookie from "cookie";
 import { SESSION_COOKIE } from "../auth/config.js";
 import { loadSession, touchSession } from "../auth/sessions.js";
 import { getPool } from "../auth/db.js";
+import { checkFaceGate } from "../face/gate.js";
 
 export function parseCookies(req) {
   const raw = req.headers.cookie;
@@ -49,6 +50,12 @@ export function requireAuth() {
       if (!sess) return res.status(401).json({ error: "unauthenticated", code: "no_session" });
       req.session = sess;
       req.user = sess.user;
+      // Daily Face unlock: a locked session reaches only the lock screen's
+      // routes. 403, never 401, so the client shows the lock screen instead
+      // of signing out.
+      if (await checkFaceGate(req, sess)) {
+        return res.status(403).json({ error: "Face check required", code: "face_required" });
+      }
       touchSession(sid).catch(() => {});
       next();
     } catch (e) {

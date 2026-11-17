@@ -188,13 +188,16 @@ export const MESSAGE_BY_ID = `
     FROM messages m ${SENDER_JOINS}
    WHERE m.session_id = $1 AND m.chat_id = $2 AND m.id = $3`;
 
-const SELECT = `
-  SELECT t.*,
+// `extra`: more select columns, each ending in a comma (the list adds the viewer's flags).
+const selectTickets = (extra = "") => `
+  SELECT t.*, ${extra}
          CASE WHEN t.chat_id IS NULL THEN NULL
               ELSE COALESCE(NULLIF(c.name, ''), NULLIF(gm.name, ''), t.chat_id) END AS group_name,
          tg.name AS tag_name, tg.color AS tag_color,
          ${NAME("ou", "oe")} AS opened_by_name,
-         ${NAME("cu", "ce")} AS closed_by_name
+         ${NAME("cu", "ce")} AS closed_by_name,
+         ${NAME("au", "ae")} AS assignee_name,
+         (SELECT COUNT(*)::int FROM ticket_notes n WHERE n.ticket_id = t.id) AS note_count
     FROM tickets t
     LEFT JOIN chats c ON c.session_id = t.session_id AND c.id = t.chat_id
     LEFT JOIN group_metadata gm ON gm.session_id = t.session_id AND gm.group_id = t.chat_id
@@ -203,7 +206,10 @@ const SELECT = `
     LEFT JOIN hr_employees oe ON oe.user_id = t.opened_by_user_id
     LEFT JOIN auth_users cu ON cu.id = t.closed_by_user_id
     LEFT JOIN hr_employees ce ON ce.user_id = t.closed_by_user_id
+    LEFT JOIN auth_users au ON au.id = t.assignee_user_id
+    LEFT JOIN hr_employees ae ON ae.user_id = t.assignee_user_id
 `;
+const SELECT = selectTickets();
 
 const num = (v) => (v == null ? null : Number(v));
 
@@ -233,12 +239,16 @@ function toTicket(r) {
     openedBy: r.opened_by_user_id ? { id: r.opened_by_user_id, name: r.opened_by_name } : null,
     openedAt,
     closedBy: r.closed_by_user_id ? { id: r.closed_by_user_id, name: r.closed_by_name } : null,
+    assignee: r.assignee_user_id ? { id: r.assignee_user_id, name: r.assignee_name } : null,
     closedAt: num(r.closed_at),
     slaDueAt: Number(r.sla_due_at),
     reopenCount: r.reopen_count,
+    noteCount: Number(r.note_count ?? 0),
     replyMs: r.source === "chat" && r.source_ts != null ? Math.max(0, openedAt - clientAt) : null,
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    // List rows only: why the ticket is the viewer's (assigned to them, or a note @mentions them).
+    ...(r.assigned_to_me === undefined ? {} : { forMe: { assigned: r.assigned_to_me, mentioned: r.mentions_me } }),
   };
 }
 
@@ -288,7 +298,10 @@ function oneOf(raw, allowed, field, label) {
 /**
  * Tickets for a tab. Open tabs (mine / open / waiting / overdue) ignore the
  * date range; `done` filters on when the ticket closed. Not-done tickets come
- * overdue first, then by priority, then by deadline.
+ * overdue first, then by priority, then by deadline; with `forMeFirst` (the
+ * Tickets page), the ones assigned to the viewer or with a note @mentioning
+ * them come first, in that same order, and every other ticket follows. Each
+ * row says why it is the viewer's (`forMe`), on every tab.
  */
 export async function listTickets(sessionId, userId, input = {}) {
   const tab = oneOf(input.tab ?? "open", TABS, "tab", "tab");
@@ -328,13 +341,18 @@ export async function listTickets(sessionId, userId, input = {}) {
   const source = oneOf(input.source, SOURCES, "source", "source");
   if (source) where.push(`t.source = ${p(source)}`);
 
+  const assignedToMe = `COALESCE(t.assignee_user_id = ${p(userId)}, FALSE)`;
+  const mentionsMe = `EXISTS (SELECT 1 FROM ticket_notes n WHERE n.ticket_id = t.id AND n.mentions @> ${p(taggedMatch(userId))}::jsonb)`;
   // `doneLimit` (callers that show fewer, e.g. the attach picker) caps the Done query itself.
   const doneLimit = Math.min(Number(input.doneLimit) || DONE_LIMIT, DONE_LIMIT);
+  // Done stays newest-closed first: pinning there would change which 200 rows the limit keeps.
+  const pin = input.forMeFirst && tab !== "done" ? `(${assignedToMe} OR ${mentionsMe}) DESC, ` : "";
   const order =
     tab === "done"
       ? `t.closed_at DESC, t.id DESC LIMIT ${doneLimit + 1}`
-      : `(t.sla_due_at < ${p(now)}) DESC, ${PRIORITY_RANK}, t.sla_due_at ASC, t.id ASC`;
-  const { rows } = await pool.query(`${SELECT} WHERE ${where.join(" AND ")} ORDER BY ${order}`, params);
+      : `${pin}(t.sla_due_at < ${p(now)}) DESC, ${PRIORITY_RANK}, t.sla_due_at ASC, t.id ASC`;
+  const select = selectTickets(`${assignedToMe} AS assigned_to_me, ${mentionsMe} AS mentions_me,`);
+  const { rows } = await pool.query(`${select} WHERE ${where.join(" AND ")} ORDER BY ${order}`, params);
   const limited = tab === "done" && rows.length > doneLimit;
   const tickets = (limited ? rows.slice(0, doneLimit) : rows).map(toTicket);
   await attachMentions(sessionId, tickets, (t) => [t.subject, t.sourceText]);
@@ -745,14 +763,16 @@ async function reopenTicket(db, t, user, status, at) {
 }
 
 /**
- * Changes any of status / priority / category; each changed field writes one
- * event. Closing (→ done) is allowed for any writer and records who closed it;
- * reopening (done → open) needs the owner, whoever closed it, or an admin. A priority change
- * moves the SLA deadline unless the ticket is done. null when not found.
+ * Changes any of status / priority / category / assignee; each changed field
+ * writes one event. Closing (→ done) is allowed for any writer and records who
+ * closed it; reopening (done → open) needs the owner, whoever closed it, or an
+ * admin. A priority change moves the SLA deadline unless the ticket is done.
+ * The assignee (`assigneeUserId`, null = nobody) is any enabled admin/operator,
+ * set by any writer while the ticket is not done. null when not found.
  */
 export async function updateTicket(sessionId, id, user, patch = {}) {
   const has = (k) => Object.prototype.hasOwnProperty.call(patch, k);
-  if (!has("status") && !has("priority") && !has("category")) {
+  if (!has("status") && !has("priority") && !has("category") && !has("assigneeUserId")) {
     throw clientError(400, "Nothing to change.", { field: "status" });
   }
   const status = has("status") ? oneOf(patch.status, STATUSES, "status", "status") : null;
@@ -760,6 +780,7 @@ export async function updateTicket(sessionId, id, user, patch = {}) {
   const reason = oneOf(patch.closeReason, CLOSE_REASONS, "closeReason", "close reason") ?? "done";
   const priority = has("priority") ? oneOf(patch.priority, PRIORITIES, "priority", "priority") : null;
   if (has("priority") && !priority) throw clientError(400, "Unknown priority.", { field: "priority" });
+  const assigneeId = has("assigneeUserId") ? assigneeIdOf(patch.assigneeUserId) : undefined;
 
   return withTx(async (db) => {
     const { rows } = await db.query(`SELECT * FROM tickets WHERE session_id = $1 AND id = $2 FOR UPDATE`, [sessionId, id]);
@@ -769,6 +790,15 @@ export async function updateTicket(sessionId, id, user, patch = {}) {
     const ev = (type, fromValue, toValue, note = null) =>
       addEvent(db, { ticketId: id, sessionId, userId: user.id, type, fromValue, toValue, note, at });
 
+    if (assigneeId !== undefined && assigneeId !== num(t.assignee_user_id)) {
+      // A closed ticket's work is over: reopen it first (status changes below run after this check).
+      if (t.status === "done") {
+        throw clientError(409, `${t.ticket_no} was closed. Reopen it first.`, { code: "ticket_closed" });
+      }
+      const toName = assigneeId == null ? null : await assignableName(db, assigneeId);
+      await db.query(`UPDATE tickets SET assignee_user_id = $2, updated_at = $3 WHERE id = $1`, [id, assigneeId, at]);
+      await ev("assignee_changed", await userName(db, t.assignee_user_id), toName);
+    }
     if (has("category")) {
       const category = await validCategory(db, patch.category);
       if (category !== t.category) {
@@ -801,6 +831,28 @@ export async function updateTicket(sessionId, id, user, patch = {}) {
     }
     return true;
   });
+}
+
+/** `assigneeUserId` from a request: a positive integer id, or null to unassign. */
+function assigneeIdOf(raw) {
+  if (raw === null || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) throw clientError(400, "Pick someone to assign.", { field: "assigneeUserId" });
+  return n;
+}
+
+/** The name of a login that may take tickets (enabled, not deleted, admin or operator); else 400. */
+async function assignableName(db, userId) {
+  const { rows } = await db.query(
+    `SELECT ${NAME("u", "e")} AS name
+       FROM auth_users u LEFT JOIN hr_employees e ON e.user_id = u.id
+      WHERE u.id = $1 AND u.enabled = TRUE AND u.deleted_at IS NULL AND u.role IN ('admin', 'operator')`,
+    [userId]
+  );
+  if (!rows[0]) {
+    throw clientError(400, "That person can't take tickets.", { code: "unknown_assignee", field: "assigneeUserId" });
+  }
+  return rows[0].name;
 }
 
 const MENTION_MAX = 50;

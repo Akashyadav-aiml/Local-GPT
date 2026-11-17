@@ -7,9 +7,12 @@ import { motion, AnimatePresence } from "framer-motion";
 import { useNotifications } from "@/lib/hooks/useNotifications";
 import { useSocketEvent } from "@/lib/realtime";
 import { TICKETS_CHANGED_EVENT, getTicketCounts, getTicketingConfig } from "@/lib/ticketing";
+import { canUseTelegram, getTelegramConfig, getTgUnread } from "@/lib/telegram";
 import type { Role } from "@/lib/auth";
+import { faceUnlockOn } from "@/lib/face";
 import { canAccessCredentials } from "@/lib/credentials";
 import { BrandLogo } from "@/components/ui/BrandLogo";
+import { useAuth } from "@/components/AuthGate";
 import {
   Users,
   MessageSquare,
@@ -23,7 +26,6 @@ import {
   CircleDot,
   PanelLeftClose,
   PanelLeftOpen,
-  BarChart3,
   Newspaper,
   RefreshCw,
   CalendarClock,
@@ -33,6 +35,8 @@ import {
   Ticket,
   Tags,
   Smartphone,
+  ScanFace,
+  Send,
 } from "lucide-react";
 
 type NavItem = {
@@ -45,6 +49,10 @@ type NavItem = {
   visible?: (role: Role) => boolean;
   // Shown only while the backend has TICKETING_ENABLED=1.
   requiresTicketing?: boolean;
+  // Shown only while the backend has TELEGRAM_ENABLED=1.
+  requiresTelegram?: boolean;
+  // Shown only while the backend has Face unlock on (DAILY_LOCK=face).
+  requiresFaceLock?: boolean;
 };
 
 // Top of the sidebar, under Chat. Meetings is the Google Meet scheduler
@@ -59,6 +67,8 @@ const TOP_NAV: NavItem[] = [
   { href: "/tickets", label: "Tickets", icon: Ticket, requiresTicketing: true },
   // The mobile app's task board (components/development), for everyone.
   { href: "/development", label: "Development", icon: Smartphone },
+  // Company Telegram inbox (docs/telegram-inbox-plan.md). Admin + operator; only while TELEGRAM_ENABLED=1.
+  { href: "/telegram", label: "Telegram", icon: Send, visible: canUseTelegram, requiresTelegram: true },
 ];
 
 const TICKET_POLL_MS = 60_000;
@@ -97,6 +107,39 @@ function useTicketBadge(path: string, on: boolean) {
   );
   return open;
 }
+
+// Unread Telegram messages, for the Telegram badge. Refreshed on a timer, when
+// the tab is shown again, on navigation and (debounced) on `tg:chats` /
+// `tg:message` from the server.
+function useTelegramBadge(path: string, on: boolean) {
+  const [unread, setUnread] = useState(0);
+  const load = useCallback(() => {
+    if (!on || document.hidden) return;
+    getTgUnread()
+      .then((u) => setUnread(u.total))
+      .catch(() => {});
+  }, [on]);
+  useEffect(() => {
+    if (!on) setUnread(0);
+    load();
+    const id = window.setInterval(load, TICKET_POLL_MS);
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", load);
+    };
+  }, [path, load, on]);
+  const timer = useRef<number | null>(null);
+  const nudge = useCallback(() => {
+    if (timer.current) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(load, 500);
+  }, [load]);
+  useSocketEvent("tg:chats", nudge, [nudge]);
+  useSocketEvent("tg:message", nudge, [nudge]);
+  // Connect / disconnect / "Delete Telegram data" change the totals too.
+  useSocketEvent("tg:status", nudge, [nudge]);
+  return unread;
+}
 // Everything else is pinned to the bottom of the sidebar.
 // Chat Tags (/admin/tags) and Canned Replies (/settings/canned-replies) are
 // intentionally NOT listed here — they were removed from navigation per request.
@@ -104,7 +147,6 @@ function useTicketBadge(path: string, on: boolean) {
 // still reachable by URL; this is a navigation-visibility change only.
 const BOTTOM_NAV: NavItem[] = [
   { href: "/admin/system-health", label: "System Health", icon: Activity, adminOnly: true },
-  { href: "/admin/agent-performance", label: "Agent Performance", icon: BarChart3, adminOnly: true },
   // Admin-only, like /api/whatsapp/{resync,recover} (requireRole admin + CSRF).
   { href: "/sync", label: "Sync & Recovery", icon: RefreshCw, adminOnly: true },
   { href: "/news-bot", label: "Forex News", icon: Newspaper, adminOnly: true },
@@ -130,9 +172,26 @@ function useTicketingEnabled() {
   }, []);
   return on;
 }
+
+// Whether the backend has Telegram on (asked once, only for roles that use it).
+function useTelegramEnabled(role: Role) {
+  const [on, setOn] = useState(false);
+  const allowed = canUseTelegram(role);
+  useEffect(() => {
+    if (!allowed) {
+      setOn(false);
+      return;
+    }
+    getTelegramConfig()
+      .then((c) => setOn(c.enabled))
+      .catch(() => setOn(false));
+  }, [allowed]);
+  return on;
+}
 // Last item of the sidebar: a Settings group that opens to show these.
 const SETTINGS_NAV: NavItem[] = [
   { href: "/settings/notifications", label: "Notifications", icon: Bell },
+  { href: "/settings/security", label: "Face unlock", icon: ScanFace, requiresFaceLock: true },
   { href: "/issues", label: "Issues", icon: CircleDot },
 ];
 
@@ -154,6 +213,9 @@ export function Sidebar({
   const unreadLabel = unreadTotal > 99 ? "99+" : String(unreadTotal);
   const ticketingOn = useTicketingEnabled();
   const openTickets = useTicketBadge(path, ticketingOn);
+  const telegramOn = useTelegramEnabled(role);
+  const telegramUnread = useTelegramBadge(path, telegramOn);
+  const faceLockOn = faceUnlockOn(useAuth().user?.faceLock);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -169,7 +231,11 @@ export function Sidebar({
   }
 
   const shown = (it: NavItem) =>
-    (!it.adminOnly || isAdmin) && (!it.visible || it.visible(role)) && (!it.requiresTicketing || ticketingOn);
+    (!it.adminOnly || isAdmin) &&
+    (!it.visible || it.visible(role)) &&
+    (!it.requiresTicketing || ticketingOn) &&
+    (!it.requiresTelegram || telegramOn) &&
+    (!it.requiresFaceLock || faceLockOn);
 
   function isActive(it: NavItem): boolean {
     if (it.match) return it.match(path);
@@ -235,10 +301,15 @@ export function Sidebar({
   function navLink(it: NavItem) {
     const Icon = it.icon;
     const active = isActive(it);
-    const count = it.href === "/tickets" ? openTickets : 0;
+    const count = it.href === "/tickets" ? openTickets : it.href === "/telegram" ? telegramUnread : 0;
     const countLabel = count > 99 ? "99+" : String(count);
-    const countCls = "bg-text-accent text-bg-base";
-    const countTitle = count > 0 ? `${count} open ticket${count === 1 ? "" : "s"}` : undefined;
+    const countCls = it.href === "/telegram" ? "bg-status-online text-bg-base" : "bg-text-accent text-bg-base";
+    const countTitle =
+      count <= 0
+        ? undefined
+        : it.href === "/telegram"
+          ? `${count} unread message${count === 1 ? "" : "s"}`
+          : `${count} open ticket${count === 1 ? "" : "s"}`;
     return (
       <Link
         key={it.href}

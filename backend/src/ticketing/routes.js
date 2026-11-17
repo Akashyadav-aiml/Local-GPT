@@ -7,15 +7,18 @@
 // Tickets — everyone signed in reads; admin + operator write:
 //   GET    /tickets?tab=mine|tagged|open|waiting|overdue|done&q=&priority=&category=&openedBy=&closedBy=&tagId=&source=&from=&to=
 //          { tickets, limited } — from/to (epoch ms, from inclusive, to exclusive)
-//          apply to the done tab only (by closed time); open tabs show everything
+//          apply to the done tab only (by closed time); open tabs show everything, the viewer's own
+//          first (assigned to them or @mentioned in a note); each row's `forMe` { assigned, mentioned } says why
 //   GET    /tickets/summary?dayStart=&from=&to=   stats row + tab counts (`openNow` = sidebar badge)
 //   GET    /tickets/filter-options       { users, closers, tags } for the "Opened by", "Closed by" and "Tag" filters
 //   GET    /tickets/by-employee?from=&to=   { counts: [{ userId, done, pending }] }: done = tickets the
 //          person closed (closed time in from/to, epoch ms), pending = their own tickets not done
 //   GET    /tickets/:id                  { ticket, events, messages, notes }
 //   POST   /tickets                      New ticket form, or { chatId, messageId } (chat menu)
-//   PATCH  /tickets/:id                  { status?, closeReason?, priority?, category? }
-//                                        closing: any writer; reopening: the owner, whoever closed it, or an admin
+//   PATCH  /tickets/:id                  { status?, closeReason?, priority?, category?, assigneeUserId? }
+//                                        closing: any writer; reopening: the owner, whoever closed it, or an admin;
+//                                        assigneeUserId (null = unassign): any enabled admin/operator, not on a done
+//                                        ticket (409 ticket_closed); else 400 unknown_assignee
 //   POST   /tickets/:id/notes            { body, mentions?: [{ userId }] }; each mentioned teammate
 //                                        (not the writer) gets `ticket:mention` in their user:<id> room
 //   POST   /tickets/:id/messages         { chatId, messageId, reopen? } "Attach to ticket" (chat menu):
@@ -156,6 +159,8 @@ router.get(
         closedBy: q.closedBy ? parseId(q.closedBy, "user") : null,
         tagId: q.tagId ? parseId(q.tagId, "tag") : null,
         source: q.source === undefined ? null : String(q.source),
+        // Tickets assigned to the viewer or with a note @mentioning them lead the open tabs.
+        forMeFirst: true,
         ...parseRange(q),
       })
     );

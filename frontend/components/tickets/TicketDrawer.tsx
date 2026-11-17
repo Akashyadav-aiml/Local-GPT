@@ -18,6 +18,7 @@ import {
   RotateCcw,
   StickyNote,
   Ticket as TicketIcon,
+  UserRound,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -30,6 +31,7 @@ import { useConfirm, type ConfirmOptions } from "@/components/ConfirmDialog";
 import { TagPill } from "@/components/ticketing/TagPill";
 import MentionRenderer from "@/components/mentions/MentionRenderer";
 import { TicketNoteForm } from "@/components/tickets/TicketNoteForm";
+import { AssigneePicker } from "@/components/tickets/AssigneePicker";
 import {
   HOVER_WASH,
   PRIORITY_TONE,
@@ -97,13 +99,14 @@ const EVENT_ICON: Record<TicketEventType, typeof CircleDot> = {
   done_ignored: Ban,
   message_linked: Link2,
   message_moved: ArrowUpRight,
+  assignee_changed: UserRound,
 };
 
-/** A from/to value as a label: status / priority codes, close reasons, or category names. */
+/** A from/to value as a label: status / priority codes, close reasons, category or assignee names. */
 function valueLabel(type: TicketEventType, v: string | null): string {
-  if (v == null || v === "") return type === "category_changed" ? "No category" : "—";
+  if (v == null || v === "") return type === "category_changed" ? "No category" : type === "assignee_changed" ? "Unassigned" : "—";
   if (type === "priority_changed") return PRIORITY_LABEL[v as TicketPriority] ?? v;
-  if (type === "category_changed") return v;
+  if (type === "category_changed" || type === "assignee_changed") return v;
   // sla_breached stores the deadline (epoch ms) it passed.
   if (type === "sla_breached") return Number.isFinite(Number(v)) ? `Deadline ${fullTime(Number(v))}` : v;
   return STATUS_LABEL[v as TicketStatus] ?? RETIRED_STATUS_LABEL[v] ?? CLOSE_REASON_LABEL[v as TicketCloseReason] ?? v;
@@ -431,6 +434,19 @@ export function TicketDrawer({
               <section className="px-4 sm:px-5 py-4 border-b border-border-subtle">
                 <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
                   <Fact label="Opened by">{t.openedBy?.name ?? "—"}</Fact>
+                  <Fact label="Assigned to">
+                    <AssigneePicker
+                      assignee={t.assignee}
+                      canAssign={canWrite && !isDone && !busy}
+                      onAssign={(userId) =>
+                        patch(
+                          { assigneeUserId: userId },
+                          userId == null ? "Unassigned" : "Assigned",
+                          "Couldn't assign the ticket."
+                        )
+                      }
+                    />
+                  </Fact>
                   <Fact label="Opened at">{fullTime(t.openedAt)}</Fact>
                   {t.source === "chat" && t.replyMs != null && (
                     <Fact label={"Time to reply \u201cchecking\u201d"}>{fmtDuration(t.replyMs)}</Fact>
@@ -608,6 +624,11 @@ function eventSentence(e: TicketEvent): { who: string | null; text: string } {
       return { who, text: "changed the priority" };
     case "category_changed":
       return { who, text: "changed the category" };
+    case "assignee_changed":
+      return {
+        who,
+        text: e.toValue == null ? "unassigned the ticket" : e.fromValue == null ? "assigned the ticket" : "reassigned the ticket",
+      };
     case "note_added":
       return { who, text: "added a note" };
     case "closed":
@@ -634,6 +655,7 @@ const EVENT_TONE: Record<TicketEventType, keyof typeof TONE> = {
   done_ignored: "danger",
   message_linked: "tertiary",
   message_moved: "tertiary",
+  assignee_changed: "accent",
 };
 
 // Kinds whose rapid repeats fold into one row ("changed the priority 8 times").
@@ -641,6 +663,7 @@ const FOLDABLE: Partial<Record<TicketEventType, true>> = {
   status_changed: true,
   priority_changed: true,
   category_changed: true,
+  assignee_changed: true,
 };
 const FOLD_WINDOW_MS = 10 * 60_000;
 

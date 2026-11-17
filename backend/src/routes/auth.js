@@ -179,9 +179,10 @@ router.post("/login", asyncRoute(async (req, res) => {
     return res.status(401).json({ error: "invalid credentials" });
   }
 
-  // Mode gate: admin tab only accepts admins; employee tab rejects admins.
-  // Mismatch returns generic invalid-credentials so role can't be enumerated
-  // through the tab choice.
+  // Mode gate: the /admin sign-in page sends mode "admin" and accepts only
+  // admins; /login sends no mode and takes every account. ("employee", which
+  // rejects admins, is no longer sent by the portal.) A mismatch returns the
+  // generic invalid-credentials so the role can't be enumerated.
   if (mode === "admin" && u.role !== "admin") {
     await audit({
       eventType: "login.failure",
@@ -313,6 +314,8 @@ router.get("/me", requireAuth(), asyncRoute(async (req, res) => {
       hasEmployeeProfile: !!profile,
       employeeId: profile?.id || null,
       permissions: permissionsFor(req.user.role),
+      // Daily Face unlock state of this session (set by requireAuth).
+      faceLock: req.faceLock ?? null,
     },
   });
 }));

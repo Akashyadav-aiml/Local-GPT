@@ -79,6 +79,17 @@
   --wa-primary:      #00A884;
   --wa-primary-fg:   #FFFFFF;
 
+  /* ---------- Face unlock scanner (scoped) ----------
+     The camera HUD on the Face unlock lock screen and setup wizard only
+     (components/face/*): blue scan lines and mesh over the live camera, like
+     a biometric scanner. It always sits on a dark camera image, so it has no
+     light-theme variant. */
+  --face-scan:       #38BDF8;
+  --face-scan-soft:  rgba(56, 189, 248, 0.55);
+  --face-scan-faint: rgba(56, 189, 248, 0.16);
+  --face-hud-bg:     #04121C;
+  --face-hud-tint:   rgba(3, 37, 61, 0.38);
+
   /* Focus ring */
   --focus-ring: 0 0 0 2px rgba(250, 204, 21, 0.35);
 
@@ -419,4 +430,23 @@ select:focus-visible {
     opacity: 1;
     transform: scale(1);
   }
+}
+
+/* Face unlock scanner: the light bar that sweeps down the camera while a
+   face is being scanned (components/face/FaceCamera.tsx). */
+.face-scan-line {
+  background: linear-gradient(to bottom, transparent, var(--face-scan-soft) 45%, var(--face-scan) 50%, var(--face-scan-soft) 55%, transparent);
+  box-shadow: 0 0 18px var(--face-scan-soft);
+  animation: face-scan-sweep 2.4s ease-in-out infinite;
+}
+
+@keyframes face-scan-sweep {
+  0% { top: -8%; opacity: 0; }
+  10% { opacity: 1; }
+  90% { opacity: 1; }
+  100% { top: 100%; opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .face-scan-line { animation: none; opacity: 0; }
 }

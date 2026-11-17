@@ -72,6 +72,7 @@ before(async () => {
   process.env.DATABASE_URL = testUrl;
   process.env.SKIP_DB = "";
   process.env.DISABLE_AUTH = "";
+  process.env.DAILY_LOCK = ""; // the gate is covered by face-lock-api.test.js
   process.env.AUTH_COOKIE_NAME = "";
   if (!process.env.AUTH_PEPPER || process.env.AUTH_PEPPER.length < 32) {
     process.env.AUTH_PEPPER = crypto.randomBytes(32).toString("hex");
@@ -81,12 +82,15 @@ before(async () => {
   ({ pool } = await import("../db.js"));
   const { initAuthSchema } = await import("../src/auth/db.js");
   const { initHrSchema } = await import("../src/hr/db.js");
+  const { initFaceSchema } = await import("../src/face/store.js");
   const { createSession } = await import("../src/auth/sessions.js");
   ({ verifyPassword } = await import("../src/auth/password.js"));
   const router = (await import("../src/hr/routes/employees.js")).default;
 
   await initAuthSchema();
   await initHrSchema();
+  // Deleting a terminated employee also deletes their face template.
+  await initFaceSchema();
   for (const [name, role] of [
     ["boss", "admin"],
     ["agent", "operator"],

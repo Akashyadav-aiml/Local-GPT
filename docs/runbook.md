@@ -122,7 +122,6 @@ Pino structured logs. Filter by these keys in your log aggregator:
 | INFO | `[NOTIFICATION_SENT]` | in-app socket alert fanned out |
 | INFO | `[PUSH_SENT]` | mobile push accepted by gateway |
 | INFO | `[PUSH_SUB_PURGED]` | subscription dropped (browser revoked / expired) |
-| INFO | `agent_sla_computed` | nightly SLA aggregation finished |
 
 Set `LOG_LEVEL=debug` temporarily when triaging delivery; default `info`.
 

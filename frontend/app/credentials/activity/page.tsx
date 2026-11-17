@@ -72,6 +72,8 @@ const ACTION: Record<ActivityAction, { label: string; icon: LucideIcon; tone: To
   otp_restore: { label: "Restored authenticator key", icon: RotateCcw, tone: "ok" },
   otp_view: { label: "Viewed authenticator codes", icon: Eye, tone: "accent" },
   otp_copy: { label: "Copied authenticator code", icon: Copy, tone: "accent" },
+  // The key itself left (QR code + text): as serious as a PDF download.
+  otp_share: { label: "Shared authenticator key", icon: QrCode, tone: "bad" },
   otp_section_create: { label: "Added authenticator section", icon: FolderPen, tone: "ok" },
   otp_section_update: { label: "Renamed authenticator section", icon: FolderPen, tone: "muted" },
   otp_section_delete: { label: "Deleted authenticator section", icon: Trash2, tone: "bad" },

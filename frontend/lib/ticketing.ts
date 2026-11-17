@@ -45,7 +45,9 @@ export type TicketEventType =
   | "sla_breached"
   | "done_ignored"
   | "message_linked"
-  | "message_moved";
+  | "message_moved"
+  /** from/to: the assignees' names at the time; null = unassigned. */
+  | "assignee_changed";
 export type TicketPerson = { id: number; name: string };
 /**
  * A WhatsApp "@<digits>" tag resolved by the server (the chat's resolver).
@@ -86,8 +88,17 @@ export type Ticket = {
   openedAt: number;
   closedBy: TicketPerson | null;
   closedAt: number | null;
+  /** Who works it now (any admin/operator); null = unassigned. The opener still owns it. */
+  assignee: TicketPerson | null;
+  /**
+   * List rows only: why the ticket is the viewer's. The open tabs list these
+   * first (assigned to the viewer, or a note @mentions them), then the rest.
+   */
+  forMe?: { assigned: boolean; mentioned: boolean };
   slaDueAt: number;
   reopenCount: number;
+  /** Internal notes on the ticket. */
+  noteCount: number;
   /** Old chat tickets only: time to reply "checking" (openedAt - clientMessageAt); else null. */
   replyMs: number | null;
   createdAt: number;
@@ -208,6 +219,8 @@ export type TicketPatch = {
   priority?: TicketPriority;
   /** null clears it. */
   category?: string | null;
+  /** Who works it: any enabled admin/operator; null unassigns. Not on a done ticket (409 `ticket_closed`). */
+  assigneeUserId?: number | null;
 };
 
 export type PickerGroup = { chatId: string; name: string; tag: { id: number; name: string; color: TagColor } };
@@ -274,6 +287,7 @@ export const EVENT_LABEL: Record<TicketEventType, string> = {
   done_ignored: "\"Done\" reply ignored",
   message_linked: "Message linked",
   message_moved: "Message moved to another ticket",
+  assignee_changed: "Assignee changed",
 };
 
 /** Fired in this tab after a ticket change so the sidebar badge refreshes at once. */

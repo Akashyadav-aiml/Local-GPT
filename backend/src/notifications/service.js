@@ -189,6 +189,7 @@ let _presenceMod = null;
 let _presenceDbMod = null;
 let _authPoolMod = null;
 let _fcmMod = null;
+let _faceMod = null;
 async function lazyDeps() {
   if (!_pushMod) {
     _pushMod = await import("./push.js");
@@ -199,6 +200,7 @@ async function lazyDeps() {
     _presenceDbMod = await import("../presence/db.js");
     _authPoolMod = await import("../../db.js");
     _fcmMod = await import("./fcm.js");
+    _faceMod = await import("../face/gate.js");
   }
   return {
     push: _pushMod,
@@ -207,7 +209,26 @@ async function lazyDeps() {
     presenceDb: _presenceDbMod,
     pool: _authPoolMod.pool,
     fcm: _fcmMod,
+    face: _faceMod,
   };
+}
+
+/**
+ * Daily Face unlock: while none of a user's sessions has passed today's
+ * check, their OS push carries no sender or message text (it would show on
+ * a lock screen). Delivery decisions are untouched; only the text changes.
+ * A failed lookup hides the text (fail closed).
+ */
+async function pushForFaceLock(deps, userId, payload) {
+  let hide;
+  try {
+    hide = await deps.face.hidePushContentFor(userId);
+  } catch {
+    hide = true;
+  }
+  if (!hide) return payload;
+  const { avatar: _avatar, ...rest } = payload;
+  return { ...rest, title: "4XBO Portal", body: "New message", url: "/whatsapp" };
 }
 
 // 60s cache of "who should receive shared-inbox notifications". Today this
@@ -378,7 +399,8 @@ async function fanOutWebPush(session, payload) {
         return;
       }
       try {
-        await deps.push.sendPushToUser(userId, pushPayload, {
+        const body = await pushForFaceLock(deps, userId, pushPayload);
+        await deps.push.sendPushToUser(userId, body, {
           chatId: payload.chatId,
         });
       } catch (e) {
@@ -484,7 +506,8 @@ async function fanOutFcm(session, payload) {
       );
       if (!policy.deliver) return;
       try {
-        await deps.fcm.sendFcmToUser(userId, fcmPayload, {
+        const body = await pushForFaceLock(deps, userId, fcmPayload);
+        await deps.fcm.sendFcmToUser(userId, body, {
           chatId: payload.chatId,
         });
       } catch (e) {

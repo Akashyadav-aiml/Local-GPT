@@ -7,6 +7,11 @@
 -- upgrading again later backfills only the tickets v1 created in between.
 -- Lost on the way back: Waiting statuses (become open), the linked chat
 -- messages and the SLA settings (ticket_messages / ticket_sla are dropped).
+--
+-- Going back only to code from before ticket assignees (2026-11-17), which
+-- rebuilds ticket_events_kind_chk at boot without 'assignee_changed' and so
+-- would fail Phase 2 on those rows: run this first (the column can stay):
+--   DELETE FROM ticket_events WHERE kind = 'assignee_changed';
 
 BEGIN;
 

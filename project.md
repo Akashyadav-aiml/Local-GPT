@@ -210,7 +210,7 @@ in `user_presence_log` (retained 90 days, hourly prune).
 - **Admin reset password** (`/admin/users` → Reset pw): generates a
   14-char temp password (peppered-bcrypt at cost 12 by default), revokes all
   sessions, clears lockout counters, shows the plaintext **once** in a modal.
-- **Admin self-recovery** (`/login` → Admin tab → "Forgot password?"):
+- **Admin self-recovery** (`/admin` sign-in page → "Forgot password?"):
   requires `AUTH_RECOVERY_SECRET` env set server-side. Constant-time
   compare; admin-only.
 - **Presence**: driven by socket lifecycle. Each tab connect → `online`

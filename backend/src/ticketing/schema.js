@@ -52,6 +52,8 @@ export const EVENT_TYPES = [
   "done_ignored",
   "message_linked",
   "message_moved",
+  // 2026-11-17: from/to hold the assignees' names at the time (null = unassigned).
+  "assignee_changed",
 ];
 export const DEFAULT_SLA_MINUTES = { urgent: 30, high: 60, normal: 240, low: 1440 };
 const DEFAULT_CATEGORIES = ["Account opening", "Deposit", "Withdrawal", "Trading platform", "Other"];
@@ -143,6 +145,8 @@ async function migrate(db) {
       ADD COLUMN IF NOT EXISTS sla_due_at    BIGINT,
       ADD COLUMN IF NOT EXISTS reopen_count  INTEGER NOT NULL DEFAULT 0,
       ADD COLUMN IF NOT EXISTS created_at    BIGINT,
+      -- 2026-11-17: who works the ticket now (any admin/operator; null = unassigned). The opener still owns it.
+      ADD COLUMN IF NOT EXISTS assignee_user_id INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
       DROP CONSTRAINT IF EXISTS tickets_status_chk,
       DROP CONSTRAINT IF EXISTS tickets_source_chk,
       DROP CONSTRAINT IF EXISTS tickets_close_reason_chk,

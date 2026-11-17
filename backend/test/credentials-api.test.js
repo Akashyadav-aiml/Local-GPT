@@ -80,6 +80,7 @@ before(async () => {
   process.env.DATABASE_URL = testUrl;
   process.env.SKIP_DB = "";
   process.env.DISABLE_AUTH = "";
+  process.env.DAILY_LOCK = ""; // backend/.env may turn it on; these tests don't create its tables
   process.env.AUTH_COOKIE_NAME = "";
   process.env.CREDENTIALS_ENC_KEY = crypto.randomBytes(32).toString("base64");
 

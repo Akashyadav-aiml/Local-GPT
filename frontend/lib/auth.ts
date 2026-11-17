@@ -1,4 +1,5 @@
 import { getJSON, postJSON } from "./api";
+import type { FaceLock } from "./face";
 
 export type Role = "admin" | "operator" | "viewer";
 
@@ -18,6 +19,8 @@ export type SessionUser = {
   hasEmployeeProfile?: boolean;
   employeeId?: number | null;
   permissions?: string[];
+  /** Daily Face unlock state of this session. Absent (old backend) = off. */
+  faceLock?: FaceLock;
 };
 
 export type LoginMode = "admin" | "employee";

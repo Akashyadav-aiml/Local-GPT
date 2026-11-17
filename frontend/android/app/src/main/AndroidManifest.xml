@@ -38,6 +38,16 @@
     <!-- Voice notes (PTT): getUserMedia microphone capture inside the WebView. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Face unlock: getUserMedia front-camera capture inside the WebView.
+         Capacitor's BridgeWebChromeClient (kept by MainActivity's subclass)
+         turns the page's VIDEO_CAPTURE request into the runtime CAMERA prompt,
+         the same way it turns AUDIO_CAPTURE into RECORD_AUDIO for voice notes. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Optional, so devices without a (front) camera can still install; the
+         portal falls back to the password there. CAMERA would otherwise imply
+         a required android.hardware.camera. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.front" android:required="false" />
     <!-- Android 13+: forward-compat for native FCM notifications (Phase 2).
          Unused in Phase 1 (web push is unavailable in the Android WebView). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

@@ -15,6 +15,8 @@ import employeesRoutes from "./hr/routes/employees.js";
 import departmentsRoutes from "./hr/routes/departments.js";
 import presenceRoutes from "./presence/routes.js";
 import downloadsRoutes from "./routes/downloads.js";
+import faceRoutes from "./face/routes.js";
+import { initFaceSchema } from "./face/store.js";
 
 export async function mountAuthAndHr(app) {
   const errs = validateBootEnv();
@@ -26,7 +28,9 @@ export async function mountAuthAndHr(app) {
   await initHrSchema();
   await initActivitySchema();
   await initPresenceSchema();
-  
+  // Before any route: requireAuth() reads these tables when Face unlock is on.
+  await initFaceSchema();
+
   await ensureAvatarDir();
 
   // bootstrap admin (no-op if at least one admin exists)
@@ -46,6 +50,7 @@ export async function mountAuthAndHr(app) {
   app.use("/api/departments", departmentsRoutes);
   app.use("/api/presence", presenceRoutes);
   app.use("/api/downloads", downloadsRoutes);
+  app.use("/api/face", faceRoutes);
 }
 
 export { cookie };

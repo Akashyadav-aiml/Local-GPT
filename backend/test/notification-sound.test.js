@@ -82,6 +82,7 @@ before(async () => {
   process.env.DATABASE_URL = testUrl;
   process.env.SKIP_DB = "";
   process.env.DISABLE_AUTH = "";
+  process.env.DAILY_LOCK = ""; // backend/.env may turn it on; these tests don't create its tables
   process.env.AUTH_COOKIE_NAME = "";
 
   const express = (await import("express")).default;

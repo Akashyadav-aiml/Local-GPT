@@ -2,6 +2,7 @@ import { getPool } from "../auth/db.js";
 import { hashPassword, validatePasswordPolicy } from "../auth/password.js";
 import { revokeAllForUser } from "../auth/sessions.js";
 import { audit } from "../auth/audit.js";
+import { deleteTemplate } from "../face/store.js";
 
 const ADMIN_FIELDS = new Set([
   "name",
@@ -588,6 +589,8 @@ export async function deleteTerminatedEmployee({ id, actor, sourceIp }) {
     [e.user_id, tombstone, tombstone.toLowerCase(), Date.now()]
   );
   await revokeAllForUser(e.user_id);
+  // Biometric data goes with the login: the face template is never kept for a deleted employee.
+  await deleteTemplate(e.user_id);
   await audit({
     eventType: "employee.deleted",
     actorUserId: actor.id,

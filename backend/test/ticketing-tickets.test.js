@@ -146,6 +146,7 @@ before(async () => {
   process.env.DATABASE_URL = withDb(dbName);
   process.env.SKIP_DB = "";
   process.env.DISABLE_AUTH = "";
+  process.env.DAILY_LOCK = ""; // backend/.env may turn it on; these tests don't create its tables
   process.env.AUTH_COOKIE_NAME = "";
   if (!process.env.AUTH_PEPPER || process.env.AUTH_PEPPER.length < 32) {
     process.env.AUTH_PEPPER = crypto.randomBytes(32).toString("hex");
@@ -591,6 +592,99 @@ describe("ticket API", () => {
     assert.deepEqual([r.json.ticket.priority, r.json.ticket.slaDueAt], ["urgent", done.slaDueAt]);
   });
 
+  test("assign: any writer sets or clears who works an open ticket, one event each; only admins/operators, never on a done ticket", async () => {
+    const path = `/tickets/${ids.manual}`;
+    const assigneeEvents = (detail) => detail.events.filter((e) => e.type === "assignee_changed");
+
+    let r = await call("priya", "PATCH", path, { assigneeUserId: users.ravi.userId });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.ticket.assignee, { id: users.ravi.userId, name: "Ravi Kumar" });
+    assert.equal(r.json.ticket.openedBy.id, users.priya.userId, "the opener still owns it");
+    let ev = assigneeEvents(r.json);
+    assert.deepEqual(
+      ev.map((e) => [e.actorName, e.fromValue, e.toValue]),
+      [["Priya Shah", null, "Ravi Kumar"]]
+    );
+
+    // The same person again changes nothing and logs nothing.
+    r = await call("ravi", "PATCH", path, { assigneeUserId: users.ravi.userId });
+    assert.equal(assigneeEvents(r.json).length, 1);
+
+    // The list carries it, for viewers too.
+    const row = (await call("vik", "GET", "/tickets?tab=open")).json.tickets.find((t) => t.id === ids.manual);
+    assert.deepEqual(row.assignee, { id: users.ravi.userId, name: "Ravi Kumar" });
+
+    // A viewer can't assign, nor be assigned; a bad id is refused. Nothing moves.
+    assert.equal((await call("vik", "PATCH", path, { assigneeUserId: users.maya.userId })).status, 403);
+    r = await call("priya", "PATCH", path, { assigneeUserId: users.vik.userId });
+    assert.deepEqual([r.status, r.json.code], [400, "unknown_assignee"]);
+    r = await call("priya", "PATCH", path, { assigneeUserId: "abc" });
+    assert.equal(r.status, 400);
+    await pool.query(`UPDATE auth_users SET enabled = FALSE WHERE id = $1`, [users.maya.userId]);
+    try {
+      r = await call("priya", "PATCH", path, { assigneeUserId: users.maya.userId });
+      assert.deepEqual([r.status, r.json.code], [400, "unknown_assignee"], "a disabled login can't take tickets");
+    } finally {
+      await pool.query(`UPDATE auth_users SET enabled = TRUE WHERE id = $1`, [users.maya.userId]);
+    }
+
+    // Reassign, then unassign: each writes its own from → to.
+    r = await call("boss", "PATCH", path, { assigneeUserId: users.maya.userId });
+    r = await call("ravi", "PATCH", path, { assigneeUserId: null });
+    assert.equal(r.json.ticket.assignee, null);
+    ev = assigneeEvents(r.json);
+    assert.deepEqual(
+      ev.map((e) => [e.actorName, e.fromValue, e.toValue]),
+      [
+        ["Ravi Kumar", "Maya Iyer", null],
+        ["Boss Admin", "Ravi Kumar", "Maya Iyer"],
+        ["Priya Shah", null, "Ravi Kumar"],
+      ]
+    );
+
+    // A done ticket's work is over: reopen it first.
+    r = await call("ravi", "PATCH", `/tickets/${ids.tA}`, { assigneeUserId: users.ravi.userId });
+    assert.deepEqual([r.status, r.json.code], [409, "ticket_closed"]);
+    assert.equal((await call("ravi", "GET", `/tickets/${ids.tA}`)).json.ticket.assignee, null);
+  });
+
+  test("the viewer's tickets lead the open tabs (assigned to them or @mentioned in a note); everyone's others follow in the usual order", async () => {
+    const rank = { urgent: 0, high: 1, normal: 2, low: 3 };
+    const now = Date.now();
+    const usual = (a, b) =>
+      Number(b.slaDueAt < now) - Number(a.slaDueAt < now) || rank[a.priority] - rank[b.priority] || a.slaDueAt - b.slaDueAt || a.id - b.id;
+    const open = async (who) => (await call(who, "GET", "/tickets?tab=open")).json.tickets;
+    const isMine = (t) => t.forMe.assigned || t.forMe.mentioned;
+    const ids_ = (list) => list.map((t) => t.id);
+
+    const before = await open("maya");
+    const free = before.filter((t) => !isMine(t));
+    assert.ok(free.length >= 2, "needs two open tickets that aren't Maya's yet");
+    const assigned = free[free.length - 1]; // sorts last today
+    const mentioned = free[free.length - 2];
+    await call("priya", "PATCH", `/tickets/${assigned.id}`, { assigneeUserId: users.maya.userId });
+    await call("ravi", "POST", `/tickets/${mentioned.id}/notes`, { body: "Maya please check", mentions: [{ userId: users.maya.userId }] });
+
+    try {
+      const list = await open("maya");
+      const pinned = list.filter(isMine);
+      const rest = list.filter((t) => !isMine(t));
+      assert.equal(list.length, before.length, "nothing is hidden");
+      assert.deepEqual(ids_(list), ids_([...pinned, ...rest]), "hers come first");
+      assert.deepEqual(ids_(pinned), ids_([...pinned].sort(usual)));
+      assert.deepEqual(ids_(rest), ids_([...rest].sort(usual)));
+      assert.deepEqual(list.find((t) => t.id === assigned.id).forMe, { assigned: true, mentioned: false });
+      assert.deepEqual(list.find((t) => t.id === mentioned.id).forMe, { assigned: false, mentioned: true });
+
+      // Someone else sees the same tickets, not flagged as theirs and not pinned for Maya.
+      const boss = await open("boss");
+      assert.deepEqual(boss.find((t) => t.id === assigned.id).forMe, { assigned: false, mentioned: false });
+      assert.deepEqual(ids_(boss.filter((t) => !isMine(t))), ids_(boss.filter((t) => !isMine(t)).sort(usual)));
+    } finally {
+      await call("priya", "PATCH", `/tickets/${assigned.id}`, { assigneeUserId: null });
+    }
+  });
+
   test("tabs: open tabs show every open ticket whatever the dates; Done uses the range", async () => {
     const get = async (qs) => (await call("ravi", "GET", `/tickets?${qs}`)).json;
     const all = (await pool.query(`SELECT id, status, opened_by_user_id, closed_at FROM tickets`)).rows;
@@ -611,9 +705,17 @@ describe("ticket API", () => {
     assert.ok(hour.tickets.length > 0 && hour.tickets.every((t) => t.closedAt >= T0 && t.closedAt < T0 + 60 * MIN));
 
     // Overdue first, then priority: the fresh manual ticket is not overdue and sorts after the overdue ones.
+    // Read as someone none of the tickets are pinned for (the viewer's own lead, see "the viewer's tickets lead …").
     const overdue = await get("tab=overdue");
     assert.ok(!overdue.tickets.some((t) => t.id === ids.manual));
-    const order = open.tickets.map((t) => t.id);
+    let plain = null;
+    for (const who of ["boss", "vik", "priya", "maya"]) {
+      const list = (await call(who, "GET", "/tickets?tab=open")).json.tickets;
+      if (!list.some((t) => t.forMe.assigned || t.forMe.mentioned)) plain = list;
+      if (plain) break;
+    }
+    assert.ok(plain, "someone has no pinned tickets");
+    const order = plain.map((t) => t.id);
     assert.ok(order.indexOf(ids.manual) > Math.max(...overdue.tickets.map((t) => order.indexOf(t.id))));
 
     await call("ravi", "PATCH", `/tickets/${ids.tC}`, { status: "waiting_client" });

@@ -88,6 +88,7 @@ before(async () => {
   process.env.DATABASE_URL = testUrl;
   process.env.SKIP_DB = "";
   process.env.DISABLE_AUTH = "";
+  process.env.DAILY_LOCK = ""; // backend/.env may turn it on; these tests don't create its tables
   process.env.AUTH_COOKIE_NAME = "";
   process.env.CREDENTIALS_ENC_KEY = crypto.randomBytes(32).toString("base64");
 
@@ -257,6 +258,64 @@ describe("authenticator API", () => {
     assert.equal((await call("operator", "POST", `/${centroidId}/audit`, { action: "reveal" })).status, 400);
     assert.equal((await call("operator", "POST", "/999999/audit", { action: "copy" })).status, 404);
     assert.equal((await auditRows("otp_copy")).length, 1);
+  });
+
+  test("share returns the key as an otpauth link + QR for a phone app, audited every time", async () => {
+    assert.equal((await call("viewer", "POST", `/${linkId}/share`)).status, 403, "viewers can't");
+    const noCsrf = await call("operator", "POST", `/${linkId}/share`, undefined, { csrf: false });
+    assert.equal(noCsrf.status, 403);
+    assert.equal(noCsrf.json.code, "csrf");
+    assert.equal((await auditRows("otp_share")).length, 0, "a refused share writes nothing");
+
+    // No vault session needed, like the rest of the page.
+    const r = await call("locked", "POST", `/${linkId}/share`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    assert.equal(r.json.secret, KEY2);
+    assert.match(r.json.qr, /^data:image\/png;base64,/);
+    // The phone must make the same codes as the portal: SHA256, 8 digits, 60 s.
+    const u = new URL(r.json.uri);
+    assert.equal(u.protocol, "otpauth:");
+    assert.equal(decodeURIComponent(u.pathname.replace(/^\/+/, "")), "4XBO Credentials:admin");
+    assert.deepEqual(
+      ["secret", "issuer", "algorithm", "digits", "period"].map((k) => u.searchParams.get(k)),
+      [KEY2, "4XBO Credentials", "SHA256", "8", "60"]
+    );
+    assert.ok(!r.json.uri.includes("+"), "spaces are %20, never +");
+    const listed = (await call("operator", "GET", "/")).json.items.find((i) => i.id === linkId);
+    assert.ok(codesAround(KEY2, { digits: 8, period: 60, algorithm: "sha256" }).includes(listed.code));
+
+    // No account: the label is the name alone, without a repeated issuer.
+    const bare = (await call("operator", "POST", `/${centroidId}/share`)).json;
+    assert.equal(bare.uri.split("?")[0], "otpauth://totp/Centroid");
+    assert.equal(new URL(bare.uri).searchParams.get("issuer"), null);
+
+    assert.equal((await call("operator", "POST", "/999999/share")).status, 404);
+    const shares = await auditRows("otp_share");
+    assert.deepEqual(
+      shares.map((a) => [a.user_id, a.authenticator_id, a.detail.name]),
+      [
+        [users.locked.id, linkId, "4XBO Credentials"],
+        [users.operator.id, centroidId, "Centroid"],
+      ]
+    );
+    for (const a of shares) assert.ok(!JSON.stringify(a.detail).includes(KEY2), "the audit row holds no key");
+  });
+
+  test("an unreadable key is refused, not shared", async () => {
+    await pool.query(`UPDATE credential_authenticators SET secret_tag = $2 WHERE id = $1`, [
+      centroidId,
+      crypto.randomBytes(16),
+    ]);
+    try {
+      const r = await call("operator", "POST", `/${centroidId}/share`);
+      assert.equal(r.status, 409);
+      assert.equal(r.json.code, "otp_key_unreadable");
+      assert.equal((await auditRows("otp_share")).length, 2, "nothing left, nothing audited");
+    } finally {
+      // Later tests use this entry's codes: put a readable key back.
+      assert.equal((await call("operator", "PATCH", `/${centroidId}`, { secret: KEY2 })).status, 200);
+    }
   });
 
   test("any vault user deletes; nothing lists or restores it, Activity records it", async () => {

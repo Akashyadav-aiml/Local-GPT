@@ -70,6 +70,8 @@ BACKUP_DIR="${BACKUP_DIR:-/var/backups/4xbo}"
 AUTH_DIR="${AUTH_DIR:-/srv/4xbo/auth}"
 MEDIA_DIR="${MEDIA_DIR:-/srv/4xbo/media}"
 DLQ_DIR="${DLQ_DIR:-/srv/4xbo/dlq}"
+# Telegram inbox files (src/telegram). Default mirrors src/telegram/config.js.
+TELEGRAM_MEDIA_DIR="${TELEGRAM_MEDIA_DIR:-$ROOT_DIR/backend/media-telegram}"
 RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-14}"
 MEDIA_RETENTION_DAYS="${BACKUP_MEDIA_RETENTION_DAYS:-90}"
 MEDIA_KEEP_MIN="${BACKUP_MEDIA_KEEP_MIN:-2}"
@@ -100,6 +102,7 @@ log "  BACKUP_DIR : $BACKUP_DIR"
 log "  AUTH_DIR   : $AUTH_DIR"
 log "  MEDIA_DIR  : $MEDIA_DIR"
 log "  DLQ_DIR    : $DLQ_DIR"
+log "  TG_MEDIA   : $TELEGRAM_MEDIA_DIR"
 log "  MEDIA      : $([ "$INCLUDE_MEDIA" = "1" ] && echo included || echo "SKIPPED (BACKUP_INCLUDE_MEDIA=0)")"
 log "  RETENTION  : ${RETENTION_DAYS}d nomedia / ${MEDIA_RETENTION_DAYS}d full (keep >=${MEDIA_KEEP_MIN})"
 
@@ -110,8 +113,10 @@ need_kb=0
 for d in "$AUTH_DIR" "$DLQ_DIR"; do
   [ -d "$d" ] && need_kb=$((need_kb + $(du -sk "$d" 2>/dev/null | cut -f1)))
 done
-if [ "$INCLUDE_MEDIA" = "1" ] && [ -d "$MEDIA_DIR" ]; then
-  need_kb=$((need_kb + $(du -sk "$MEDIA_DIR" 2>/dev/null | cut -f1)))
+if [ "$INCLUDE_MEDIA" = "1" ]; then
+  for d in "$MEDIA_DIR" "$TELEGRAM_MEDIA_DIR"; do
+    [ -d "$d" ] && need_kb=$((need_kb + $(du -sk "$d" 2>/dev/null | cut -f1)))
+  done
 fi
 need_kb=$(( need_kb * 2 + 262144 ))                      # 2x + 256 MB headroom
 free_kb=$(df -Pk "$BACKUP_DIR" | awk 'NR==2 {print $4}')
@@ -162,6 +167,15 @@ elif [ -d "$MEDIA_DIR" ]; then
   fi
 else
   warn "MEDIA_DIR missing — skipped ($MEDIA_DIR)"
+fi
+
+# ---------- 3b. TELEGRAM_MEDIA_DIR (only when the Telegram inbox has stored files) ----------
+if [ "$INCLUDE_MEDIA" = "1" ] && [ -d "$TELEGRAM_MEDIA_DIR" ]; then
+  log "tar TELEGRAM_MEDIA_DIR"
+  if ! tar -czf "$WORK_DIR/telegram-media.tar.gz" -C "$(dirname "$TELEGRAM_MEDIA_DIR")" "$(basename "$TELEGRAM_MEDIA_DIR")"; then
+    warn "telegram media tar failed (continuing)"
+    rc=2
+  fi
 fi
 
 # ---------- 4. DLQ_DIR ----------

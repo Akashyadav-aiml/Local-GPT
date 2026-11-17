@@ -306,6 +306,7 @@ export const ACTIVITY_ACTIONS = [
   "otp_restore",
   "otp_view",
   "otp_copy",
+  "otp_share",
   "otp_section_create",
   "otp_section_update",
   "otp_section_delete",
@@ -348,7 +349,7 @@ export const AUTHENTICATOR_LIMITS = {
 export const AUTHENTICATOR_ALGORITHMS = ["SHA1", "SHA256", "SHA512"] as const;
 export type AuthenticatorAlgorithm = (typeof AUTHENTICATOR_ALGORITHMS)[number];
 
-/** One entry as the page gets it: the setup key never comes back, only codes. */
+/** One entry as the page lists it: codes only. The setup key comes back only from Share. */
 export type AuthenticatorEntry = {
   id: number;
   name: string;
@@ -407,6 +408,24 @@ export const deleteAuthenticatorSection = (id: number) => guarded(deleteJSON<voi
 export function reportAuthenticatorCopy(id: number) {
   void guarded(postJSON<void>(`${OTP}/${id}/audit`, { action: "copy" })).catch(() => {});
 }
+
+/** What Share gets: the entry plus its setup key, for an authenticator app on a phone. */
+export type AuthenticatorShare = Omit<AuthenticatorEntry, "code" | "next" | "expiresAt"> & {
+  /** Base32 setup key, for typing into the app by hand. */
+  secret: string;
+  /** `otpauth://totp/…` with the entry's own algorithm, digits and period. */
+  uri: string;
+  /** PNG data URL of a QR code holding `uri`. */
+  qr: string;
+};
+
+/**
+ * The setup key of one account. Every call is recorded in Activity
+ * (`otp_share`); 409 `otp_key_unreadable` when the stored key is damaged.
+ * Keep the result only while the Share dialog is open.
+ */
+export const shareAuthenticator = (id: number) =>
+  guarded(postJSON<AuthenticatorShare>(`${OTP}/${id}/share`, {}));
 
 export type OtpauthLink = { secret: string; issuer: string; account: string } & AuthenticatorKeySettings;
 

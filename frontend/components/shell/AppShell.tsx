@@ -5,7 +5,7 @@ import { useAuth } from "@/components/AuthGate";
 import { Sidebar } from "./Sidebar";
 import { Topbar } from "./Topbar";
 
-const HIDDEN_PATHS = new Set(["/login", "/forgot-password"]);
+const HIDDEN_PATHS = new Set(["/login", "/admin", "/forgot-password"]);
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();

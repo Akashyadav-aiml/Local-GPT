@@ -13,6 +13,7 @@ import cookie from "cookie";
 import { mountAuthAndHr } from "./src/index.js";
 import { SESSION_COOKIE } from "./src/auth/config.js";
 import { loadSession } from "./src/auth/sessions.js";
+import { socketLocked, startFaceSocketSweep } from "./src/face/gate.js";
 import { requireAuth } from "./src/middleware/requireAuth.js";
 import { requireCsrf } from "./src/middleware/requireCsrf.js";
 import { rateLimit } from "./src/middleware/rateLimit.js";
@@ -84,6 +85,10 @@ import credentialsRouter from "./src/credentials/routes.js";
 import { initTicketingSchema } from "./src/ticketing/db.js";
 import ticketingRouter from "./src/ticketing/routes.js";
 import { startTicketEngine } from "./src/ticketing/engine.js";
+import { initTelegramSchema } from "./src/telegram/db.js";
+import telegramRouter from "./src/telegram/routes.js";
+import { telegramService } from "./src/telegram/service.js";
+import { setTelegramIO, joinTelegramRoom } from "./src/telegram/realtime.js";
 import pushRouter from "./src/notifications/push-routes.js";
 import { initPushSchema, validatePushBootEnv } from "./src/notifications/push.js";
 import { initFcmSchema, initFcm, validateFcmBootEnv } from "./src/notifications/fcm.js";
@@ -97,8 +102,6 @@ import waCannedRouter from "./src/whatsapp/canned-routes.js";
 import waProfileRouter from "./src/whatsapp/profile-routes.js";
 import waExportRouter from "./src/whatsapp/export-routes.js";
 import waChatListRouter from "./src/whatsapp/chat-list-routes.js";
-import agentPerformanceRouter from "./src/routes/agent-performance.js";
-import { computeAgentSlaDaily } from "./src/whatsapp/agent-sla.js";
 import {
   initCollabSchema,
   acquireLock as collabAcquireLock,
@@ -255,6 +258,10 @@ const io = new SocketServer(httpServer, {
 });
 app.set("io", io);
 sessionManager.setIO(io);
+// Daily Face unlock: sockets whose session turns locked get `face:required`.
+startFaceSocketSweep(io);
+// Telegram inbox: its own room ("tg:inbox") and events; never the wa:* rooms.
+setTelegramIO(io);
 
 // ---------- presence ----------
 const userSockets = new Map();
@@ -342,9 +349,6 @@ app.use("/api/wa/company/export", waExportRouter);
 // Custom chat lists (the "+" filter chips above the chat list).
 app.use("/api/wa/company/lists", waChatListRouter);
 
-// Phase 2C — admin agent-performance dashboard backend.
-app.use("/api/admin/agent-performance", agentPerformanceRouter);
-
 // Shared WhatsApp maintenance controls (Re-sync / Recover Missing).
 // Auth-only, no role gate — every portal user can repair their own view
 // of the inbox. Rate limited internally so click-spam can't fan out to
@@ -400,6 +404,12 @@ app.use("/api/credentials", credentialsRouter);
 // while off, only /config answers ({ enabled: false }) and the sidebar hides it.
 if (process.env.TICKETING_ENABLED === "1") app.use("/api/ticketing", ticketingRouter);
 else app.get("/api/ticketing/config", (_req, res) => res.json({ enabled: false, canAdmin: false }));
+
+// Telegram inbox (docs/telegram-inbox-plan.md): the company Telegram account,
+// paired by QR. Self-contained: own tg_* tables, own Socket.IO room and
+// events, never imports WhatsApp / notification / presence code. With
+// TELEGRAM_ENABLED off only /config answers ({ enabled: false }).
+app.use("/api/telegram", telegramRouter);
 
 // Convenience: the user's "active" session is whichever one they choose in
 // the UI — the server doesn't pick one for them. The client sends sessionId
@@ -726,7 +736,10 @@ io.use(async (socket, next) => {
     const sid = cookies[SESSION_COOKIE];
     const sess = await loadSession(sid);
     if (!sess) return next(new Error("unauthenticated"));
+    // Daily Face unlock: no realtime feed until this session passes today's check.
+    if (await socketLocked(sess)) return next(new Error("face_required"));
     socket.data.user = sess.user;
+    socket.data.faceSession = { sid: sess.sid, user: sess.user };
     next();
   } catch {
     next(new Error("auth error"));
@@ -742,6 +755,7 @@ io.on("connection", async (socket) => {
 
   socket.join(`user:${userId}`);
   if (isAdmin) socket.join("role:admin");
+  joinTelegramRoom(socket);
   // Track which WA session rooms this socket has joined so we can leave them
   // cleanly on a session switch. Map<sessionId, true>.
   socket.data.waRooms = new Set();
@@ -1106,6 +1120,7 @@ async function gracefulShutdown(signal) {
     io.disconnectSockets(true);
     await new Promise((r) => io.close(r));
     await sessionManager.shutdown();
+    await telegramService.shutdown();
     if (pool) await pool.end().catch(() => {});
     logger.info("shutdown_clean_exit");
     clearTimeout(hardKill);
@@ -1173,6 +1188,8 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     else logger.warn("credentials_not_configured");
     await initTicketingSchema();
     logger.info("boot_ticketing_schema_ready");
+    await initTelegramSchema();
+    logger.info("boot_telegram_schema_ready");
     // Validate the Forex-News scheduler clock now that the schema is ready. Logs
     // news_timezone_ok, or news_timezone_unresolved (loud) and switches the
     // auto-broadcast gate to a fixed UTC+4 fallback so a degraded Node/ICU on the
@@ -1442,31 +1459,8 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     }
   }, 6 * 60 * 60 * 1000).unref?.();
 
-  // Phase 2C — per-agent SLA aggregation.
-  // One-shot on boot to cover yesterday (so a same-day backend restart
-  // doesn't leave a gap), then daily at server-local 02:00. Schedule by
-  // checking the wall clock every 5 minutes — simpler than node-cron for a
-  // single recurring tick.
-  const runSlaJob = async (label) => {
-    try {
-      const r = await computeAgentSlaDaily();
-      logger.info({ ...r, trigger: label }, "agent_sla_computed");
-    } catch (e) {
-      logger.error({ err: e?.message, trigger: label }, "agent_sla_failed");
-    }
-  };
-  setTimeout(() => runSlaJob("boot"), 60_000).unref?.();
-  let _lastSlaDay = null;
-  setInterval(() => {
-    const d = new Date();
-    if (d.getHours() === 2 && _lastSlaDay !== d.toDateString()) {
-      _lastSlaDay = d.toDateString();
-      runSlaJob("daily_02_00");
-    }
-  }, 5 * 60_000).unref?.();
-
   // Forex News scraper — low-frequency pull of the economic calendar into
-  // news_events. Same wall-clock-interval idiom as the SLA job; NO cron/Redis
+  // news_events. Same wall-clock-interval idiom as the media sweep; NO cron/Redis
   // (C5). runNewsScrape never throws, so a down feed can't kill the interval.
   // One warm fetch ~20s post-boot (so the page has data after a deploy), then
   // every NEWS_SCRAPE_INTERVAL_MS (default 30min). This module only SENDS to
@@ -1504,4 +1498,8 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
   // Nothing opens, closes or links a ticket on its own; chat messages join a
   // ticket only through Attach to ticket. Off with the feature flag.
   if (process.env.TICKETING_ENABLED === "1") startTicketEngine({ io });
+
+  // Telegram inbox: reconnect the paired company account (no-op when off or
+  // never paired). Runs in the background and never throws.
+  telegramService.boot();
 })();

@@ -168,7 +168,7 @@ GET    /api/wa/company/sync/logs             recent sync runs
 GET    /api/wa/company/media/:chatId/:msgId  lazy media fetch
 ```
 
-Additional WhatsApp surfaces (see `CLAUDE.md` / `ARCHITECTURE.md` for the full map): `/api/wa/company/collab` (locks, internal notes, agent activity), `/api/wa/company/support` (claim / status / tags / mute / bulk), `/api/wa/company/canned` (canned replies), `/api/wa/company/profiles` (customer profiles), `/api/wa/company/export` (CSV transcript), `/api/admin/agent-performance` (SLA dashboard), `/api/whatsapp/{resync,recover}` (non-admin self-service repair), and `/api/push` + `/api/push/fcm/*` (Web Push + native Android notifications).
+Additional WhatsApp surfaces (see `CLAUDE.md` / `ARCHITECTURE.md` for the full map): `/api/wa/company/collab` (locks, internal notes, agent activity), `/api/wa/company/support` (claim / status / tags / mute / bulk), `/api/wa/company/canned` (canned replies), `/api/wa/company/profiles` (customer profiles), `/api/wa/company/export` (CSV transcript), `/api/whatsapp/{resync,recover}` (non-admin self-service repair), and `/api/push` + `/api/push/fcm/*` (Web Push + native Android notifications).
 
 ### Employees / departments
 ```

@@ -15,9 +15,22 @@ function csrfHeader(): Record<string, string> {
 
 function onUnauthenticated() {
   if (typeof window === "undefined") return;
-  if (window.location.pathname === "/login") return;
+  if (window.location.pathname === "/login" || window.location.pathname === "/admin") return;
   const back = window.location.pathname + window.location.search;
   window.location.replace("/login?next=" + encodeURIComponent(back));
+}
+
+/**
+ * Face unlock: this session hasn't passed today's face check (day rollover,
+ * or the check got switched on). The backend answers 403 `face_required` on
+ * every call but the unlock ones (never 401: the session is still valid).
+ * AuthGate listens, reloads /api/auth/me and shows the lock screen.
+ */
+export const FACE_REQUIRED_EVENT = "4xbo:face-required";
+
+export function notifyFaceRequired() {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new Event(FACE_REQUIRED_EVENT));
 }
 
 // What users read when a request fails for a reason that isn't theirs to fix.
@@ -72,6 +85,7 @@ async function handle<T>(r: Response): Promise<T> {
       onUnauthenticated();
       throw apiError("Session expired. Please sign in again.", 401, err);
     }
+    if (r.status === 403 && err.code === "face_required") notifyFaceRequired();
     // 500/502/504 bodies are internal ("auth error", "internal error"); a 503
     // carries a reason meant for users (e.g. WhatsApp not connected).
     const serverFault = r.status >= 500 && r.status !== 503;
@@ -241,6 +255,7 @@ export function postFormWithProgress<T>(
     if (xhr.status === 401 && body?.code === "no_session") {
       onUnauthenticated();
     }
+    if (xhr.status === 403 && body?.code === "face_required") notifyFaceRequired();
     const reason = typeof body?.error === "string" ? body.error : "";
     const serverFault = xhr.status >= 500 && xhr.status !== 503;
     reject(apiError(serverFault ? SERVER_DOWN : reason || shortStatusMessage(xhr.status), xhr.status, body));

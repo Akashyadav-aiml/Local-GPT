@@ -19,7 +19,9 @@ import {
 import { isNativeApp } from "@/lib/native/capacitor";
 import { watchDesktopDownloads } from "@/lib/native/tauri";
 import { notify } from "@/lib/notify";
+import { FACE_REQUIRED_EVENT } from "@/lib/api";
 import AppBootScreen, { BrandedLoader } from "@/components/ui/AppBootScreen";
+import FaceLockScreen from "@/components/face/FaceLockScreen";
 
 type Ctx = {
   user: SessionUser | null;
@@ -32,7 +34,9 @@ export function useAuth() {
   return useContext(AuthCtx);
 }
 
-const PUBLIC_PATHS = new Set(["/login", "/forgot-password"]);
+// Sign-in screens: /login for everyone, /admin for admin accounts only.
+const PUBLIC_PATHS = new Set(["/login", "/admin", "/forgot-password"]);
+const SIGN_IN_PATHS = new Set(["/login", "/admin"]);
 
 // Dev/demo bypass. Mirrors backend DISABLE_AUTH. When set, never redirect to
 // /login and fall back to a hardcoded admin if /me happens to fail.
@@ -65,6 +69,9 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
   // The session check couldn't reach the server (deploy restart, network blip).
   const [reconnecting, setReconnecting] = useState(false);
   const retryDelay = useRef(1000);
+  // Face unlock: this session must pass today's face check (or the password)
+  // before anything else mounts. Absent faceLock (old backend) = unlocked.
+  const faceLocked = !DISABLE_AUTH && !!user?.faceLock?.locked;
 
   async function reload(): Promise<void> {
     try {
@@ -109,15 +116,36 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
     reload();
   }, []);
 
-  // Disconnect on sign-out. Connection lifecycle for the signed-in case is
-  // owned by RealtimeProvider — it connects/reconnects, tracks state, and
-  // makes the socket available via context. Keeping disconnect here makes
-  // sign-out idempotent regardless of which page the user was on.
+  // A 403 `face_required` from any API call, or the socket being refused or
+  // dropped with `face_required` (lib/api.ts, lib/socket.ts): the day's check
+  // is due again. Re-read the session; it comes back locked and the lock
+  // screen replaces the app. Never a sign-out. Bursts collapse into one call.
+  const faceReloading = useRef(false);
   useEffect(() => {
-    if (!user) {
+    async function onFaceRequired() {
+      if (faceReloading.current) return;
+      faceReloading.current = true;
+      try {
+        await reload();
+      } finally {
+        faceReloading.current = false;
+      }
+    }
+    window.addEventListener(FACE_REQUIRED_EVENT, onFaceRequired);
+    return () => window.removeEventListener(FACE_REQUIRED_EVENT, onFaceRequired);
+  }, []);
+
+  // Disconnect on sign-out, and while face-locked (the server refuses a
+  // locked session's socket anyway; a fresh one connects after the unlock).
+  // Connection lifecycle for the signed-in case is owned by RealtimeProvider —
+  // it connects/reconnects, tracks state, and makes the socket available via
+  // context. Keeping disconnect here makes sign-out idempotent regardless of
+  // which page the user was on.
+  useEffect(() => {
+    if (!user || faceLocked) {
       disconnectSocket();
     }
-  }, [user?.id]);
+  }, [user?.id, faceLocked]);
 
   // PWA + Web Push lifecycle. After any successful login:
   //   1. Register the service worker (idempotent — no-op on subsequent calls).
@@ -127,7 +155,7 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
   // Failures are swallowed: a missing service worker / lapsed key / OS push
   // outage must not block the user from using the inbox.
   useEffect(() => {
-    if (!user) return;
+    if (!user || faceLocked) return;
     registerServiceWorker()
       .then(() => autoResubscribeIfGranted())
       .catch(() => {});
@@ -139,17 +167,17 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
       initNativePushListeners().catch(() => {});
       registerNativePushQuietly().catch(() => {});
     }
-  }, [user?.id]);
+  }, [user?.id, faceLocked]);
 
   // Report real input so coworkers see this person as offline after
   // PRESENCE_IDLE_MS without it, and online again on the next input. The
   // Online/Offline toggle and notifications are untouched.
   useEffect(() => {
-    if (!user) return;
+    if (!user || faceLocked) return;
     return startActivityReporting(() => {
       getSocket().emit("presence:activity", { idleMs: 0 });
     });
-  }, [user?.id]);
+  }, [user?.id, faceLocked]);
 
   // Windows app 1.0.0 saves downloads silently; tell the user where they go.
   useEffect(
@@ -203,12 +231,12 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!ready) return;
     if (DISABLE_AUTH) {
-      if (path === "/login") router.replace("/employees");
+      if (SIGN_IN_PATHS.has(path || "")) router.replace("/employees");
       return;
     }
     if (!user && !PUBLIC_PATHS.has(path || "")) {
       router.replace("/login");
-    } else if (user && path === "/login") {
+    } else if (user && SIGN_IN_PATHS.has(path || "")) {
       router.replace("/employees");
     }
   }, [ready, user, path, router]);
@@ -223,6 +251,16 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
 
   if (!DISABLE_AUTH && !user && !PUBLIC_PATHS.has(path || "")) {
     return null;
+  }
+
+  // No app tree (and so no RealtimeProvider socket, company session or
+  // notification polling) until today's face check is passed.
+  if (faceLocked && user) {
+    return (
+      <AuthCtx.Provider value={{ user, reload }}>
+        <FaceLockScreen user={user} reload={reload} />
+      </AuthCtx.Provider>
+    );
   }
 
   return (

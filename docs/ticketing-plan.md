@@ -213,7 +213,7 @@ Errors are logged (`ticket_engine_tick_failed`) and the next tick retries from t
 
 - Per-employee row → **timeline**: their `ticket_events` newest first (who assigned, changed or closed what, and when).
 - Phase 1–2 queries run live; volumes are small and the indexes above cover them. If they get slow, Phase 3 adds a nightly `ticket_agent_daily` aggregate, the same idea as `agent_sla_daily`.
-- The existing **Agent Performance** admin page stays as is. Activity links to it for the inbox SLA view.
+- The old **Agent Performance** admin page (inbox SLA view) was removed on request on 2026-11-17, so Activity has nothing to link to there.
 
 ## 7. API (`/api/ticketing`)
 

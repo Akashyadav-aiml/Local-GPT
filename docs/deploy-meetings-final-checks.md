@@ -28,7 +28,7 @@ You need:
 
 ## C. Portal and WhatsApp
 
-- [ ] Sign in at `https://chat.4xbo.com`. Every sidebar item opens without an error page: 4XBO Chat, Employees, Notifications, System Health, Agent Performance, Issues, Sync & Recovery, Forex News, Download Apps, and **Meetings** (at the bottom).
+- [ ] Sign in at `https://chat.4xbo.com`. Every sidebar item opens without an error page: 4XBO Chat, Employees, Notifications, System Health, Issues, Sync & Recovery, Forex News, Download Apps, and **Meetings** (at the bottom).
 - [ ] 4XBO Chat shows the chats, and the header does **not** say "Disconnected". Send a WhatsApp message to the company number: it appears in the inbox within seconds.
 - [ ] If WhatsApp is disconnected: open `/admin/whatsapp-status`, scan the QR (phone → WhatsApp → Linked devices → Link a device), then run Sync & Recovery → **Recover**.
 

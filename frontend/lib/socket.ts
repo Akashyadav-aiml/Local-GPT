@@ -1,5 +1,5 @@
 import { io, Socket } from "socket.io-client";
-import { API } from "./api";
+import { API, notifyFaceRequired } from "./api";
 import { msSinceInput } from "./user-activity";
 
 // Dedicated socket URL lets us point to a different origin in production
@@ -37,6 +37,18 @@ export function getSocket(): Socket {
       // server doesn't treat an automatic reconnect of an idle tab as the user
       // coming back (backend/src/presence/idle.js).
       auth: (cb) => cb({ idleMs: msSinceInput() }),
+    });
+    // Face unlock, same path as a 403 `face_required` from REST: AuthGate
+    // reloads /api/auth/me and swaps in the lock screen, which drops this
+    // socket; a fresh one connects after the unlock.
+    //  - `face:required`: a connected session just became locked (day reset
+    //    after 30 min idle); the server disconnects it right after, and
+    //    Socket.IO doesn't reconnect after a server-side disconnect.
+    //  - `connect_error` "face_required": the handshake of a locked session is
+    //    refused (a middleware error, which Socket.IO doesn't retry either).
+    socket.on("face:required", () => notifyFaceRequired());
+    socket.on("connect_error", (err) => {
+      if (err?.message === "face_required") notifyFaceRequired();
     });
   }
   return socket;

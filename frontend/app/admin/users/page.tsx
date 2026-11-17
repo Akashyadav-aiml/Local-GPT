@@ -1,10 +1,15 @@
 "use client";
 import { useEffect, useState } from "react";
-import { KeyRound, Copy, X, Check } from "lucide-react";
+import { KeyRound, Copy, X, Check, ScanFace } from "lucide-react";
 import { useAuth } from "@/components/AuthGate";
 import { useConfirm } from "@/components/ConfirmDialog";
+import { Skeleton } from "@/components/ui/Skeleton";
 import { getJSON, patchJSON, postJSON } from "@/lib/api";
+import { faceErrorText, faceUnlockOn, listFaceAdminUsers, resetUserFace, setFaceRequiredForAll } from "@/lib/face";
+import { notify } from "@/lib/notify";
 import type { AuthUser, Role } from "@/lib/types";
+
+type FaceAdmin = { requiredForAll: boolean; enrolled: Map<number, boolean> };
 
 type ResetResult = {
   ok: true;
@@ -20,6 +25,10 @@ export default function UsersAdminPage() {
   const [busyId, setBusyId] = useState<number | null>(null);
   const [reset, setReset] = useState<ResetResult | null>(null);
   const [confirm, confirmDialog] = useConfirm();
+  // Face unlock columns/switch only exist while the backend has it on (not in password-only mode).
+  const faceOn = faceUnlockOn(user?.faceLock);
+  const [face, setFace] = useState<FaceAdmin | null>(null);
+  const [faceBusy, setFaceBusy] = useState(false);
 
   async function load() {
     setErr(null);
@@ -31,9 +40,22 @@ export default function UsersAdminPage() {
     }
   }
 
+  async function loadFace() {
+    try {
+      const r = await listFaceAdminUsers();
+      setFace({ requiredForAll: r.requiredForAll, enrolled: new Map(r.users.map((u) => [u.id, u.enrolled])) });
+    } catch (e) {
+      setErr(faceErrorText(e));
+    }
+  }
+
   useEffect(() => {
     load();
   }, []);
+
+  useEffect(() => {
+    if (faceOn && user?.role === "admin") void loadFace();
+  }, [faceOn, user?.role]);
 
   if (user && user.role !== "admin") return <div className="max-w-2xl mx-auto px-6 py-8 text-text-accent">Admin only.</div>;
 
@@ -97,10 +119,88 @@ export default function UsersAdminPage() {
     }
   }
 
+  async function resetFace(u: AuthUser) {
+    const ok = await confirm({
+      title: `Reset Face unlock for ${u.username}?`,
+      body: "They'll need to set up Face unlock again; until then they unlock with their password.",
+      confirmLabel: "Reset face",
+    });
+    if (!ok) return;
+    setBusyId(u.id);
+    setErr(null);
+    try {
+      await resetUserFace(u.id);
+      notify.success("Face reset");
+      await loadFace();
+    } catch (e) {
+      setErr(faceErrorText(e));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function toggleRequired(next: boolean) {
+    if (next) {
+      const ok = await confirm({
+        title: "Require Face unlock for everyone?",
+        body: "Everyone gets the daily face check. People who haven't set up Face unlock are asked to set it up; their password still works.",
+        confirmLabel: "Require",
+      });
+      if (!ok) return;
+    }
+    setFaceBusy(true);
+    setErr(null);
+    try {
+      const r = await setFaceRequiredForAll(next);
+      setFace((f) => (f ? { ...f, requiredForAll: r.requiredForAll } : f));
+      notify.success(r.requiredForAll ? "Face unlock required" : "Face unlock optional");
+    } catch (e) {
+      setErr(faceErrorText(e));
+    } finally {
+      setFaceBusy(false);
+    }
+  }
+
   return (
     <div className="max-w-4xl mx-auto px-6 py-8">
       <h1 className="text-2xl font-semibold text-text-primary tracking-tight mb-6">Portal users</h1>
       {err && <div className="text-sm text-text-accent bg-[var(--gold-hover)] border border-border-subtle rounded-md p-3 mb-4">{err}</div>}
+
+      {faceOn && (
+        <div className="bg-bg-surface rounded-lg border border-border-subtle px-5 py-4 mb-4 flex items-start gap-3">
+          <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-bg-elevated text-text-accent">
+            <ScanFace size={18} />
+          </span>
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-semibold text-text-primary">Require Face unlock for everyone</p>
+            <p className="mt-0.5 text-sm text-text-tertiary">
+              Off: only people who set it up get the daily face check. On: everyone does, and anyone not set up is
+              asked to set it up. The password always works.
+            </p>
+          </div>
+          {face ? (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={face.requiredForAll}
+              aria-label="Require Face unlock for everyone"
+              disabled={faceBusy}
+              onClick={() => toggleRequired(!face.requiredForAll)}
+              className={`relative mt-1 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                face.requiredForAll ? "bg-status-online" : "bg-bg-elevated border border-border-subtle"
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-bg-base shadow transition-transform ${
+                  face.requiredForAll ? "translate-x-6" : "translate-x-1"
+                }`}
+              />
+            </button>
+          ) : (
+            <Skeleton className="mt-1 h-6 w-11 rounded-full shrink-0" />
+          )}
+        </div>
+      )}
 
       <div className="bg-bg-surface rounded-lg border border-border-subtle overflow-x-auto">
         <table className="w-full text-sm min-w-[640px]">
@@ -109,6 +209,9 @@ export default function UsersAdminPage() {
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Username</th>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Role</th>
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Status</th>
+              {faceOn && (
+                <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Face unlock</th>
+              )}
               <th className="text-left px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Last login</th>
               <th className="text-right px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-text-secondary">Actions</th>
             </tr>
@@ -130,9 +233,30 @@ export default function UsersAdminPage() {
                   </select>
                 </td>
                 <td className="px-4 py-2.5 text-text-tertiary">{u.enabled ? "Enabled" : "Disabled"}</td>
+                {faceOn && (
+                  <td className="px-4 py-2.5 text-text-tertiary">
+                    {!face ? (
+                      <Skeleton className="h-4 w-20" />
+                    ) : face.enrolled.get(u.id) ? (
+                      <span className="text-text-secondary">Set up</span>
+                    ) : (
+                      "Not set up"
+                    )}
+                  </td>
+                )}
                 <td className="px-4 py-2.5 text-text-tertiary">{u.last_login_at ? new Date(u.last_login_at).toLocaleString() : <span className="text-text-disabled">—</span>}</td>
                 <td className="px-4 py-2.5 text-right">
                   <div className="inline-flex gap-2">
+                    {faceOn && face?.enrolled.get(u.id) && (
+                      <button
+                        onClick={() => resetFace(u)}
+                        disabled={busyId === u.id}
+                        className="text-xs px-2 py-1 border border-border-subtle text-text-secondary rounded-md hover:bg-bg-elevated hover:text-text-primary disabled:opacity-60 transition-colors inline-flex items-center gap-1"
+                        title="Reset face"
+                      >
+                        <ScanFace size={12} /> Reset face
+                      </button>
+                    )}
                     {u.enabled && (
                       <button
                         onClick={() => resetPassword(u)}
@@ -157,7 +281,7 @@ export default function UsersAdminPage() {
               </tr>
             ))}
             {list.length === 0 && (
-              <tr><td colSpan={5} className="text-center py-8 text-text-tertiary">No users.</td></tr>
+              <tr><td colSpan={faceOn ? 6 : 5} className="text-center py-8 text-text-tertiary">No users.</td></tr>
             )}
           </tbody>
         </table>

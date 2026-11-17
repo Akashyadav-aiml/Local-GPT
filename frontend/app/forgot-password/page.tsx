@@ -35,7 +35,7 @@ export default function ForgotPasswordPage() {
     try {
       await recoverPassword(username.trim(), secret, pw);
       setOk(true);
-      setTimeout(() => router.replace("/login"), 1800);
+      setTimeout(() => router.replace("/admin"), 1800);
     } catch (e: any) {
       setErr(e?.body?.error || e?.message || "recovery failed");
     } finally {
@@ -51,7 +51,7 @@ export default function ForgotPasswordPage() {
     <div className="min-h-screen flex items-center justify-center px-6">
       <div className="w-full max-w-sm">
         <Link
-          href="/login"
+          href="/admin"
           className="inline-flex items-center gap-1 text-xs text-text-tertiary hover:text-text-primary mb-3 transition-colors"
         >
           <ArrowLeft size={12} /> Back to sign in

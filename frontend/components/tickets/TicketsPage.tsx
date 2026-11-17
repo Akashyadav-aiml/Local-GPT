@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { CheckCircle2, Inbox, Plus, SearchX, Ticket as TicketIcon } from "lucide-react";
+import { toast } from "sonner";
 
 import { NewTicketDialog } from "@/components/tickets/NewTicketDialog";
 import { dayStartOf } from "@/components/tickets/TicketBits";
@@ -24,10 +25,12 @@ import { useSocketEvent } from "@/lib/realtime";
 import {
   OPEN_TICKET_NOTES_EVENT,
   TICKETS_CHANGED_EVENT,
+  announceTicketsChanged,
   getTicketCounts,
   getTicketingConfig,
   getTicketFilterOptions,
   listTickets,
+  updateTicket,
   type Ticket,
   type TicketFilterOptions,
   type TicketPriority,
@@ -265,6 +268,20 @@ export default function TicketsPage() {
     return () => window.removeEventListener(TICKETS_CHANGED_EVENT, reloadSoon);
   }, [reloadSoon]);
 
+  // The table's Assigned to picker. The row updates at once; the refetch that
+  // announceTicketsChanged triggers (and other tabs' ticketing:changed) confirms it.
+  const assign = useCallback(async (t: Ticket, userId: number | null) => {
+    const toastId = `ticket-${t.id}`;
+    try {
+      const { ticket } = await updateTicket(t.id, { assigneeUserId: userId });
+      setTickets((cur) => cur?.map((x) => (x.id === t.id ? { ...x, assignee: ticket.assignee } : x)) ?? cur);
+      toast.success(ticket.assignee ? `${t.key} assigned to ${ticket.assignee.name}` : `${t.key} unassigned`, { id: toastId });
+      announceTicketsChanged();
+    } catch (e) {
+      toast.error(apiFailure(e, "Couldn't assign the ticket.").message, { id: toastId });
+    }
+  }, []);
+
   if (enabled === false) {
     return (
       <div className="max-w-2xl mx-auto px-6 py-10 text-sm text-text-secondary">
@@ -418,6 +435,8 @@ export default function TicketsPage() {
         ) : (
           <TicketTable
             tickets={tickets}
+            canAssign={canWrite}
+            onAssign={assign}
             onOpen={(id) => {
               setOpenOnNotes(false);
               setOpenId(id);

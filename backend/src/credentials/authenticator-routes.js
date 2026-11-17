@@ -9,11 +9,12 @@
 //   PATCH  /:aid                rename / change account or section; secret or uri replaces the key
 //   DELETE /:aid                any vault user: soft delete (audited `otp_delete`; there is no restore)
 //   POST   /:aid/audit          browser-reported copy { action: "copy" }
+//   POST   /:aid/share          the setup key as { uri, qr, secret } + the entry, for a phone app (audited `otp_share`)
 //   POST   /sections            any vault user: new section { name }
 //   PATCH  /sections/:sid       any vault user: rename { name }
 //   DELETE /sections/:sid       any vault user: only while it holds no live account (409 section_not_empty)
 //
-// The setup key is never returned. Request bodies are never logged.
+// Only /:aid/share returns a setup key. Request bodies are never logged.
 
 import express from "express";
 
@@ -30,6 +31,7 @@ import {
   deleteSection,
   getAuthenticatorCodes,
   renameSection,
+  shareAuthenticator,
   updateAuthenticator,
 } from "./authenticators.js";
 import { recordAudit } from "./db.js";
@@ -40,6 +42,9 @@ const router = express.Router();
 // The page refetches about once per code period (30 s) plus on tab focus.
 const codesLimit = rateLimit({ capacity: 20, refillPerSec: 1 / 3, scope: "cred-otp" });
 const auditLimit = rateLimit({ capacity: 60, refillPerSec: 1, scope: "cred-audit" });
+// Setting up a phone takes a handful of shares; this stops one login from
+// pulling every key in a burst.
+const shareLimit = rateLimit({ capacity: 20, refillPerSec: 1 / 15, scope: "cred-otp-share" });
 
 const ctx = (req) => ({ actor: { id: req.user.id, username: req.user.username }, ip: clientIp(req) });
 
@@ -144,6 +149,21 @@ router.post(
     const { actor, ip } = ctx(req);
     await recordAudit(pool, { actor, ip, action, authenticatorId: id });
     res.status(204).end();
+  })
+);
+
+// POST, not GET: it writes an audit row and returns a key, so it needs the
+// CSRF token and must never be prefetched or cached (the router is no-store).
+router.post(
+  "/:aid/share",
+  requireCsrf(),
+  shareLimit,
+  asyncRoute(async (req, res) => {
+    const id = parseId(req.params.aid, "authenticator id");
+    const { actor, ip } = ctx(req);
+    const out = await shareAuthenticator(actor, ip, id);
+    if (!out) throw notFound();
+    res.json(out);
   })
 );
 

@@ -102,6 +102,15 @@ module.exports = {
           "emoji-line":  "var(--wa-emoji-line)",
           composer:      "var(--wa-composer)",
         },
+
+        // Face unlock scanner HUD — scoped to components/face/*.
+        face: {
+          scan:    "var(--face-scan)",
+          soft:    "var(--face-scan-soft)",
+          faint:   "var(--face-scan-faint)",
+          hud:     "var(--face-hud-bg)",
+          tint:    "var(--face-hud-tint)",
+        },
       },
       fontFamily: {
         sans: [

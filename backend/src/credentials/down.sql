@@ -15,6 +15,12 @@
 --   DROP TABLE IF EXISTS credential_authenticators;
 --   DROP TABLE IF EXISTS credential_authenticator_sections;
 --   COMMIT;
+--
+-- Reverting only Share (the `otp_share` action, 2026-11-15) hits the same
+-- CHECK. Keep the rows by relabelling them before the older code boots:
+--   UPDATE credential_audit_logs
+--      SET action = 'otp_copy', detail = coalesce(detail, '{}'::jsonb) || '{"shared": true}'
+--    WHERE action = 'otp_share';
 BEGIN;
 DROP TABLE IF EXISTS credential_vault_sessions;
 DROP TABLE IF EXISTS credential_vault_accounts;

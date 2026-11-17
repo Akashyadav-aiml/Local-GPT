@@ -52,6 +52,7 @@ export const AUDIT_ACTIONS = [
   "otp_restore", // no longer written (restore was removed); kept so old rows stay valid
   "otp_view",
   "otp_copy",
+  "otp_share", // the key left as a QR code + text (shareAuthenticator)
   "otp_section_create",
   "otp_section_update",
   "otp_section_delete",
@@ -174,7 +175,8 @@ export async function initCredentialsSchema() {
   await pool.query(`CREATE INDEX IF NOT EXISTS ix_credential_audit_user ON credential_audit_logs(user_id, id DESC)`);
 
   // Shared authenticator keys. The secret is the base32 key, encrypted with
-  // AAD `authenticator:<id>`; nothing but getAuthenticatorCodes() reads it.
+  // AAD `authenticator:<id>`; only getAuthenticatorCodes() (codes) and
+  // shareAuthenticator() (the key, audited) in authenticators.js read it.
   await pool.query(`
     CREATE TABLE IF NOT EXISTS credential_authenticators (
       id                  SERIAL PRIMARY KEY,

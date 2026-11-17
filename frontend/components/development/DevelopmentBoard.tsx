@@ -3,10 +3,11 @@
 /**
  * Development (sidebar label; route /development): the mobile app's task board.
  * Four columns (To do, In progress, Testing, Done); drag a card to another
- * column to move it, or open it to edit every field. Tasks group into
- * projects the users make themselves; each project is a filter chip. Everyone
- * signed in sees, adds, edits and moves cards and manages projects; whoever
- * added a card, or an admin, may delete it.
+ * column to move it, or open it to edit every field. The board shows one
+ * project at a time: every section is a project the users made themselves
+ * (no built-in sections), and every new task goes into one. Everyone signed
+ * in sees, adds, edits and moves cards and manages projects; whoever added a
+ * card, or an admin, may delete it.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -16,7 +17,7 @@ import { useAuth } from "@/components/AuthGate";
 import { useConfirm } from "@/components/ConfirmDialog";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { Skeleton } from "@/components/ui/Skeleton";
-import { Pill, ago, dayStartOf, fullTime } from "@/components/tickets/TicketBits";
+import { ago, dayStartOf, fullTime } from "@/components/tickets/TicketBits";
 import { TicketDateRange, dayKey, rangeFor, type CustomDays, type RangePreset } from "@/components/tickets/TicketDateRange";
 import { initials } from "@/components/issues/shared";
 import { notify } from "@/lib/notify";
@@ -58,8 +59,11 @@ const FIELD =
 const LABEL = "block text-xs font-medium text-text-secondary mb-1";
 const ERROR_BOX = "text-sm text-text-accent bg-[var(--gold-hover)] border border-border-subtle rounded-lg p-3 mb-3";
 
-// A project id, every task, or the tasks in no project.
-type ProjectFilter = "all" | "none" | number;
+// The section on screen: a project id, or "none" for tasks in no project. Only
+// tasks from before projects were required have none; that chip shows only
+// while some exist, so they can be opened and moved into a project.
+type Section = number | "none";
+const SECTION_KEY = "dev-board-section:v1";
 type Person = { id: number; name: string };
 
 const errText = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
@@ -72,7 +76,8 @@ export default function DevelopmentBoard() {
   // null until the roster has loaded (the Assignee field shows a skeleton meanwhile).
   const [people, setPeople] = useState<Person[] | null>(null);
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<ProjectFilter>("all");
+  // The section the user picked (remembered in this browser); `active` below is what shows.
+  const [picked, setPicked] = useState<Section | null>(null);
   // Date the task was added: All by default; Custom starts on the last 7 days.
   const [preset, setPreset] = useState<RangePreset>("all");
   const [custom, setCustom] = useState<CustomDays>(() => {
@@ -126,10 +131,20 @@ export default function DevelopmentBoard() {
       .catch(() => setPeople([]));
   }, []);
 
-  // A chip whose project was deleted (here or by someone else) falls back to All.
   useEffect(() => {
-    if (typeof filter === "number" && !projects.some((p) => p.id === filter)) setFilter("all");
-  }, [filter, projects]);
+    const saved = localStorage.getItem(SECTION_KEY);
+    if (saved === "none") setPicked("none");
+    else if (saved && Number.isInteger(Number(saved))) setPicked(Number(saved));
+  }, []);
+
+  const setSection = useCallback((s: Section) => {
+    setPicked(s);
+    try {
+      localStorage.setItem(SECTION_KEY, String(s));
+    } catch {
+      // Storage full or blocked: the choice just isn't remembered.
+    }
+  }, []);
 
   // Live task counts per project, from the cards on screen.
   const counts = useMemo(() => {
@@ -137,12 +152,22 @@ export default function DevelopmentBoard() {
     for (const t of tasks ?? []) m.set(t.projectId, (m.get(t.projectId) ?? 0) + 1);
     return m;
   }, [tasks]);
+  const unassigned = counts.get(null) ?? 0;
+
+  // The picked section while it still exists, else the first project (a deleted
+  // project here or elsewhere falls back the same way); null = no projects yet.
+  const active = useMemo<Section | null>(() => {
+    if (picked === "none" && unassigned > 0) return "none";
+    if (typeof picked === "number" && projects.some((p) => p.id === picked)) return picked;
+    return projects[0]?.id ?? (unassigned > 0 ? "none" : null);
+  }, [picked, projects, unassigned]);
 
   const columns = useMemo(() => {
     const q = query.trim().toLowerCase();
     const by = Object.fromEntries(TASK_STATUSES.map((s) => [s, [] as MobileTask[]])) as Record<TaskStatus, MobileTask[]>;
+    const sectionProjectId = active === "none" ? null : active;
     for (const t of tasks ?? []) {
-      if (filter === "none" ? t.projectId !== null : filter !== "all" && t.projectId !== filter) continue;
+      if (active === null || t.projectId !== sectionProjectId) continue;
       if ((range.from != null && t.createdAt < range.from) || (range.to != null && t.createdAt >= range.to)) continue;
       if (
         q &&
@@ -155,7 +180,7 @@ export default function DevelopmentBoard() {
     }
     for (const s of TASK_STATUSES) by[s].sort((a, b) => b.updatedAt - a.updatedAt);
     return by;
-  }, [tasks, query, filter, range]);
+  }, [tasks, query, active, range]);
 
   async function move(id: number, status: TaskStatus) {
     const prev = tasks;
@@ -176,6 +201,8 @@ export default function DevelopmentBoard() {
       if (!cur) return [saved];
       return cur.some((t) => t.id === saved.id) ? cur.map((t) => (t.id === saved.id ? saved : t)) : [saved, ...cur];
     });
+    // A task saved into another project (changed in the form): follow it there.
+    setSection(saved.projectId ?? "none");
     setEditing(null);
   }
 
@@ -184,19 +211,17 @@ export default function DevelopmentBoard() {
     setEditing(null);
   }
 
-  // Rename shows on the cards at once; the next refresh would too.
   function onProjectsChanged(next: MobileProject[]) {
     setProjects(next);
-    const names = new Map(next.map((p) => [p.id, p.name]));
-    setTasks((cur) => cur?.map((t) => (t.projectId === null ? t : { ...t, projectName: names.get(t.projectId) ?? null })) ?? cur);
   }
 
-  const total = tasks?.length ?? 0;
-  const noProject = counts.get(null) ?? 0;
   const newTask = (status: TaskStatus) => setEditing({ task: null, status });
-  // Progress of what's on screen, so a project chip shows that project's progress.
+  // Size and progress of the section on screen (before search and date filters).
+  const sectionTotal = active === null ? 0 : counts.get(active === "none" ? null : active) ?? 0;
   const shown = TASK_STATUSES.reduce((n, s) => n + columns[s].length, 0);
   const donePct = shown ? Math.round((columns.done.length / shown) * 100) : 0;
+  // No project yet: the board asks for one first, since every task goes into a project.
+  const needsProject = !!tasks && projects.length === 0 && unassigned === 0;
 
   return (
     <div className="h-full flex flex-col">
@@ -212,7 +237,7 @@ export default function DevelopmentBoard() {
                 <span className="truncate">Tasks for the mobile app</span>
                 {tasks ? (
                   <span className="shrink-0">
-                    · {total} task{total === 1 ? "" : "s"}
+                    · {sectionTotal} task{sectionTotal === 1 ? "" : "s"}
                   </span>
                 ) : (
                   <Skeleton className="h-3 w-12 shrink-0" />
@@ -241,13 +266,15 @@ export default function DevelopmentBoard() {
                 </div>
               </div>
             )}
-            <button
-              type="button"
-              onClick={() => newTask("todo")}
-              className="inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3.5 py-2 rounded-lg text-sm shadow-sm transition-opacity"
-            >
-              <Plus size={15} /> New task
-            </button>
+            {!needsProject && (
+              <button
+                type="button"
+                onClick={() => newTask("todo")}
+                className="inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3.5 py-2 rounded-lg text-sm shadow-sm transition-opacity"
+              >
+                <Plus size={15} /> New task
+              </button>
+            )}
           </div>
         </div>
 
@@ -270,26 +297,28 @@ export default function DevelopmentBoard() {
             </div>
           ) : (
             <div className="flex items-center gap-1.5 flex-wrap" role="group" aria-label="Projects">
-              <button type="button" onClick={() => setFilter("all")} aria-pressed={filter === "all"} className={clsx(CHIP, filter === "all" ? CHIP_ON : CHIP_OFF)}>
-                All
-                <span className="opacity-70">{total}</span>
-              </button>
               {projects.map((p) => (
                 <button
                   key={p.id}
                   type="button"
-                  onClick={() => setFilter(p.id)}
-                  aria-pressed={filter === p.id}
-                  className={clsx(CHIP, filter === p.id ? CHIP_ON : CHIP_OFF)}
+                  onClick={() => setSection(p.id)}
+                  aria-pressed={active === p.id}
+                  className={clsx(CHIP, active === p.id ? CHIP_ON : CHIP_OFF)}
                 >
                   {p.name}
                   <span className="opacity-70">{counts.get(p.id) ?? 0}</span>
                 </button>
               ))}
-              {projects.length > 0 && noProject > 0 && (
-                <button type="button" onClick={() => setFilter("none")} aria-pressed={filter === "none"} className={clsx(CHIP, filter === "none" ? CHIP_ON : CHIP_OFF)}>
+              {unassigned > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSection("none")}
+                  aria-pressed={active === "none"}
+                  title="Tasks in no project: open one and pick its project"
+                  className={clsx(CHIP, active === "none" ? CHIP_ON : CHIP_OFF)}
+                >
                   No project
-                  <span className="opacity-70">{noProject}</span>
+                  <span className="opacity-70">{unassigned}</span>
                 </button>
               )}
               <button
@@ -323,18 +352,18 @@ export default function DevelopmentBoard() {
         <div className="h-full flex flex-col p-4 md:p-6">
           {error && <div className={ERROR_BOX}>{error}</div>}
 
-          {tasks && total === 0 ? (
+          {needsProject ? (
             <EmptyState
-              icon={Smartphone}
-              title="No tasks yet"
-              description="Add the first task for the mobile app: a feature, a bug fix or a release step."
+              icon={FolderPlus}
+              title="Create a project first"
+              description="Tasks live in projects you create, such as RMS. Each project gets its own board."
               action={
                 <button
                   type="button"
-                  onClick={() => newTask("todo")}
+                  onClick={() => setManaging(true)}
                   className="inline-flex items-center gap-1.5 bg-text-accent hover:opacity-90 text-bg-base font-semibold px-3 py-2 rounded-lg text-sm transition-opacity"
                 >
-                  <Plus size={15} /> New task
+                  <FolderPlus size={15} /> New project
                 </button>
               }
             />
@@ -412,7 +441,7 @@ export default function DevelopmentBoard() {
                         )}
                       >
                         <Inbox size={18} aria-hidden />
-                        {query || filter !== "all" || preset !== "all" ? "No matching tasks" : "Drop a task here"}
+                        {query || preset !== "all" ? "No matching tasks" : "Drop a task here"}
                       </div>
                     )}
                   </div>
@@ -427,7 +456,7 @@ export default function DevelopmentBoard() {
         <TaskModal
           task={editing.task}
           initialStatus={editing.status}
-          initialProjectId={typeof filter === "number" ? filter : null}
+          initialProjectId={typeof active === "number" ? active : null}
           projects={projects}
           people={people}
           canDelete={!!editing.task && (user?.role === "admin" || editing.task.createdByUserId === user?.id)}
@@ -442,7 +471,7 @@ export default function DevelopmentBoard() {
           projects={projects}
           counts={counts}
           onChange={onProjectsChanged}
-          onCreated={(p) => setFilter(p.id)}
+          onCreated={(p) => setSection(p.id)}
           onClose={() => setManaging(false)}
         />
       )}
@@ -462,14 +491,8 @@ function TaskCard({ task, onOpen }: { task: MobileTask; onOpen: () => void }) {
       onClick={onOpen}
       className="w-full text-left rounded-xl border border-border-subtle bg-bg-surface p-3.5 shadow-sm hover:shadow-md hover:-translate-y-px hover:border-text-tertiary/40 transition-[box-shadow,transform,border-color] duration-150 cursor-grab active:cursor-grabbing active:shadow-sm active:translate-y-0"
     >
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-mono font-medium text-text-tertiary">{task.ref}</span>
-        {task.projectName && (
-          <Pill tone="accent" className="max-w-[60%] truncate">
-            {task.projectName}
-          </Pill>
-        )}
-      </div>
+      {/* No project badge: the section the card sits in already names it. */}
+      <div className="text-[11px] font-mono font-medium text-text-tertiary">{task.ref}</div>
       <div className="mt-1.5 text-sm font-semibold leading-snug text-text-primary break-words line-clamp-3">{task.title}</div>
       {task.description && <p className="mt-1 text-xs leading-relaxed text-text-tertiary break-words line-clamp-2">{task.description}</p>}
       <div className="mt-3.5 flex items-center justify-between gap-2">
@@ -617,7 +640,8 @@ function TaskModal({
   const [err, setErr] = useState<string | null>(null);
   const { ask, confirmDialog, open } = useStackedConfirm();
   const set = <K extends keyof TaskInput>(k: K, v: TaskInput[K]) => setForm((f) => ({ ...f, [k]: v }));
-  const canSave = form.title.trim().length > 0 && !busy;
+  // Every task goes into a project (a task from before that rule must get one on its next save).
+  const canSave = form.title.trim().length > 0 && form.projectId != null && !busy;
 
   // Someone else may assign a person who isn't in this browser's roster yet.
   const assignees =
@@ -720,26 +744,33 @@ function TaskModal({
               <Skeleton className="h-[38px] w-full rounded-lg" />
             )}
           </div>
-          {projects.length > 0 && (
-            <div className="col-span-2">
-              <label className={LABEL} htmlFor="mt-project">
-                Project
-              </label>
+          <div className="col-span-2">
+            <label className={LABEL} htmlFor="mt-project">
+              Project
+            </label>
+            {projects.length > 0 ? (
               <select
                 id="mt-project"
                 value={form.projectId ?? ""}
                 onChange={(e) => set("projectId", e.target.value ? Number(e.target.value) : null)}
+                required
                 className={FIELD}
               >
-                <option value="">No project</option>
+                {form.projectId == null && (
+                  <option value="" disabled>
+                    Pick a project
+                  </option>
+                )}
                 {projects.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name}
                   </option>
                 ))}
               </select>
-            </div>
-          )}
+            ) : (
+              <p className="text-xs text-text-tertiary">Create a project first (Projects, next to the search).</p>
+            )}
+          </div>
         </div>
 
         {task && (

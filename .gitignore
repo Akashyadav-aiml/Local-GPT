@@ -25,6 +25,7 @@ build/
 # Backend runtime state (per PROJECT.md)
 backend/auth/
 backend/media/
+backend/media-telegram/
 backend/uploads/
 backend/dlq/
 backend/data.json
