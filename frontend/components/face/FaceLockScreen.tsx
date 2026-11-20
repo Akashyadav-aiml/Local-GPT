@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
-import { Loader2, ScanFace } from "lucide-react";
+import { AlertCircle, Eye, EyeOff, Loader2, ScanFace } from "lucide-react";
+import { LampScene } from "@/components/auth/LampScene";
 import { useConfirm } from "@/components/ConfirmDialog";
 import { BrandLogo } from "@/components/ui/BrandLogo";
 import { FaceCapture } from "@/components/face/FaceCapture";
@@ -77,6 +78,47 @@ export default function FaceLockScreen({
     subtitle = `Signed in as ${name}.`;
   }
 
+  // The password unlock (the daily lock today) uses the sign-in page's lamp room.
+  if (mode === "password") {
+    return (
+      <>
+        <LampScene action="unlock">
+          <div className="mb-6 flex flex-col items-center gap-3 text-center">
+            <BrandLogo className="h-9 w-9" alt="" />
+            <div>
+              <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
+              <p className="lamp-muted mt-1 text-[13px]">{subtitle}</p>
+            </div>
+          </div>
+          <PasswordUnlock note={note} onUnlocked={() => void reload()} />
+          <div className="mt-5 flex items-center justify-center gap-4 text-[13px]">
+            {available && !setup && (
+              <button
+                type="button"
+                onClick={() => {
+                  setNote(null);
+                  setMode("face");
+                }}
+                className="lamp-link font-medium transition-colors"
+              >
+                Use face instead
+              </button>
+            )}
+            {setup && (
+              <button type="button" onClick={() => setMode("setup")} className="lamp-link font-medium transition-colors">
+                Back
+              </button>
+            )}
+            <button type="button" onClick={onSignOut} className="lamp-muted transition-colors hover:text-white">
+              Sign out
+            </button>
+          </div>
+        </LampScene>
+        {confirmDialog}
+      </>
+    );
+  }
+
   return (
     <div className="min-h-screen w-full bg-bg-base flex flex-col items-center justify-center px-4 py-10">
       <div className="w-full max-w-sm">
@@ -98,10 +140,6 @@ export default function FaceLockScreen({
               onSuccess={() => void reload()}
               onFallback={toPassword}
             />
-          )}
-
-          {mode === "password" && (
-            <PasswordUnlock note={note} onUnlocked={() => void reload()} />
           )}
 
           {mode === "setup" && (
@@ -156,27 +194,6 @@ export default function FaceLockScreen({
               Use password instead
             </button>
           )}
-          {mode === "password" && available && !setup && (
-            <button
-              type="button"
-              onClick={() => {
-                setNote(null);
-                setMode("face");
-              }}
-              className="font-medium text-text-accent hover:underline"
-            >
-              Use face instead
-            </button>
-          )}
-          {mode === "password" && setup && (
-            <button
-              type="button"
-              onClick={() => setMode("setup")}
-              className="font-medium text-text-accent hover:underline"
-            >
-              Back
-            </button>
-          )}
           <button type="button" onClick={onSignOut} className="text-text-tertiary hover:text-text-primary">
             Sign out
           </button>
@@ -189,6 +206,7 @@ export default function FaceLockScreen({
 
 function PasswordUnlock({ note, onUnlocked }: { note: string | null; onUnlocked: () => void }) {
   const [password, setPassword] = useState("");
+  const [showPw, setShowPw] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -210,27 +228,43 @@ function PasswordUnlock({ note, onUnlocked }: { note: string | null; onUnlocked:
   }
 
   return (
-    <form onSubmit={onSubmit} className="space-y-4">
-      {note && <p className="text-sm text-text-secondary">{note}</p>}
-      <div className="space-y-1.5">
-        <label htmlFor="face-unlock-password" className="block text-sm font-medium text-text-primary">
+    <form onSubmit={onSubmit} className="space-y-3.5" aria-label="Unlock">
+      {note && <p className="lamp-muted text-[13px]">{note}</p>}
+      <div className="space-y-2">
+        <label htmlFor="face-unlock-password" className="sr-only">
           Password
         </label>
-        <input
-          id="face-unlock-password"
-          type="password"
-          autoComplete="current-password"
-          autoFocus
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          className="h-10 w-full rounded-md border border-border-subtle bg-bg-base px-3 text-sm text-text-primary outline-none focus:shadow-focus"
-        />
-        {err && <p className="text-xs text-status-offline">{err}</p>}
+        <div className="relative">
+          <input
+            id="face-unlock-password"
+            type={showPw ? "text" : "password"}
+            autoComplete="current-password"
+            placeholder="Password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="lamp-input h-11 w-full rounded-lg px-3.5 pr-11 text-[15px] outline-none transition-[border-color,box-shadow] duration-200"
+          />
+          <button
+            type="button"
+            onClick={() => setShowPw((v) => !v)}
+            className="lamp-muted absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 transition-colors hover:text-white"
+            aria-label={showPw ? "Hide password" : "Show password"}
+            tabIndex={-1}
+          >
+            {showPw ? <EyeOff size={17} /> : <Eye size={17} />}
+          </button>
+        </div>
+        {err && (
+          <p role="alert" className="lamp-error flex items-start gap-2 text-sm">
+            <AlertCircle size={16} className="mt-0.5 shrink-0" aria-hidden />
+            {err}
+          </p>
+        )}
       </div>
       <button
         type="submit"
         disabled={busy}
-        className="flex h-10 w-full items-center justify-center gap-2 rounded-md bg-text-accent text-sm font-semibold text-bg-base hover:opacity-90 transition-opacity disabled:opacity-60"
+        className="lamp-btn !mt-5 flex h-11 w-full items-center justify-center gap-2 rounded-lg text-[13px] font-bold uppercase tracking-[0.12em] transition-[filter,opacity] duration-200 disabled:opacity-60"
       >
         {busy && <Loader2 size={16} className="animate-spin" aria-hidden />}
         {busy ? "Unlocking…" : "Unlock"}

@@ -495,6 +495,8 @@ select:focus-visible {
 .lamp-input::placeholder { color: #6b6b74; }
 .lamp-input:focus { border-color: var(--text-accent); box-shadow: var(--focus-ring); }
 .lamp-muted { color: var(--lamp-muted); }
+/* The global h1–h6 rule sets a theme colour; the room stays dark in light theme too. */
+.lamp-scene :is(h1, h2, h3) { color: var(--lamp-ink); }
 .lamp-link { color: var(--text-accent); }
 .lamp-link:hover { opacity: 0.85; }
 .lamp-error { color: #f87171; }
