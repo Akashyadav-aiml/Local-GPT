@@ -19,10 +19,9 @@ import { mediaUrl } from "@/lib/api";
 import { listPresence, type PresenceRow } from "@/lib/presence";
 import type { TicketPerson } from "@/lib/ticketing";
 
-type Person = { id: number; name: string; detail: string; photoUrl: string | null; online: boolean; search: string };
+type Person = { id: number; name: string; photoUrl: string | null; online: boolean; search: string };
 type Option = { key: string; person: Person | null };
 
-const ROLE_LABEL: Record<PresenceRow["role"], string> = { admin: "Admin", operator: "Employee", viewer: "Viewer" };
 const WIDTH = 296;
 const GAP = 6;
 const LIST_MAX_H = 320;
@@ -37,7 +36,7 @@ function toPerson(r: PresenceRow): Person {
   return {
     id: r.user_id,
     name,
-    detail: [r.job_title, r.department_name].filter(Boolean).join(" · ") || ROLE_LABEL[r.role],
+    // Name only: no role/job line under it (asked for 2026-11-17).
     photoUrl: r.photo_url,
     online: r.status === "online",
     search: [name, r.username, r.job_title, r.department_name].filter(Boolean).join(" ").toLowerCase(),
@@ -347,13 +346,7 @@ function Popover({
                       aria-hidden
                     />
                   </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-medium text-text-primary truncate">{o.person.name}</span>
-                    <span className="block text-[11px] text-text-tertiary truncate">
-                      {o.person.detail}
-                      {o.person.online ? " · online" : ""}
-                    </span>
-                  </span>
+                  <span className="min-w-0 flex-1 text-sm font-medium text-text-primary truncate">{o.person.name}</span>
                   {selected && <Check size={15} className="shrink-0 text-text-accent" aria-hidden />}
                 </>
               ) : (
