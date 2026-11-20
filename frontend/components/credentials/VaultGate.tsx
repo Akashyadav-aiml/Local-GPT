@@ -2,11 +2,14 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import clsx from "clsx";
 import { AlertTriangle, Check, Copy, KeyRound, Loader2, RefreshCw, ShieldCheck, Smartphone } from "lucide-react";
-import { notify } from "@/lib/notify";
 import { apiErrorCode, vaultEnroll, vaultQuickUnlock, vaultVerify, type VaultEnrollStep } from "@/lib/credentials";
-import { CodeInput } from "./CodeInput";
+import { CodeInput, type CodePhase } from "./CodeInput";
 import { useVault } from "./VaultProvider";
 import { secondaryButton } from "./Modal";
+
+const MIN_SPIN_MS = 1100;
+const SUCCESS_HOLD_MS = 1300;
+const wait = (ms: number) => new Promise<void>((r) => window.setTimeout(r, Math.max(0, ms)));
 
 // quick = code only (authenticator set up); enroll = QR code + first code.
 type Step = { kind: "loading" } | { kind: "quick" } | ({ kind: "enroll" } & VaultEnrollStep);
@@ -76,6 +79,7 @@ function SignIn({
   const [step, setStep] = useState<Step>(enrolled ? { kind: "quick" } : { kind: "loading" });
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState<CodePhase>("idle");
   const [error, setError] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -117,12 +121,20 @@ function SignIn({
     }
     setBusy(true);
     setError(null);
+    setPhase("verifying");
+    const startedAt = Date.now();
+    // Let the ring turn for a moment, even when the server answers instantly.
+    const spinFloor = () => wait(MIN_SPIN_MS - (Date.now() - startedAt));
     try {
       if (step.kind === "quick") await vaultQuickUnlock(value);
       else await vaultVerify(step.challengeId, value);
-      notify.success("Unlocked", { description: `For ${ttlLabel}` });
+      await spinFloor();
+      setPhase("success");
+      await wait(SUCCESS_HOLD_MS);
       await onUnlocked();
     } catch (err) {
+      await spinFloor();
+      setPhase("error");
       setCode("");
       const reason = apiErrorCode(err);
       setError(reason === "invalid_code" ? "Wrong code. Try the new one in your app." : err instanceof Error ? err.message : "Couldn’t verify");
@@ -137,21 +149,29 @@ function SignIn({
 
   const setup = step.kind !== "quick";
   const ready = code.length === 6 && !busy;
+  const done = phase === "success";
 
   return (
     <div className="w-full max-w-md rounded-2xl border border-border-subtle bg-bg-surface px-6 py-8 sm:px-9 sm:py-10">
       <div className="flex flex-col items-center text-center">
-        <span className="inline-flex h-12 w-12 items-center justify-center rounded-xl border border-border-subtle bg-bg-elevated text-text-accent">
-          {setup ? <Smartphone size={22} aria-hidden /> : <ShieldCheck size={22} aria-hidden />}
+        <span
+          className={clsx(
+            "inline-flex h-12 w-12 items-center justify-center rounded-xl border bg-bg-elevated transition-colors duration-300",
+            done ? "border-status-online/50 text-status-online" : "border-border-subtle text-text-accent",
+          )}
+        >
+          {done ? <ShieldCheck size={22} aria-hidden /> : setup ? <Smartphone size={22} aria-hidden /> : <ShieldCheck size={22} aria-hidden />}
         </span>
         <p className="mt-4 text-[13px] font-medium text-text-tertiary">Credentials vault</p>
-        <h1 className="mt-1 text-2xl font-semibold leading-tight tracking-tight text-text-primary">
-          {setup ? "Set up authenticator" : "Enter your code"}
+        <h1 className="mt-1 text-2xl font-semibold leading-tight tracking-tight text-text-primary" aria-live="polite">
+          {done ? "Verified successfully" : phase === "verifying" ? "Verifying…" : setup ? "Set up authenticator" : "Enter your code"}
         </h1>
         <p className="mt-2 max-w-xs text-sm text-text-tertiary">
-          {setup
-            ? "Scan this code with Google Authenticator, Microsoft Authenticator or Authy."
-            : `From your authenticator app. Stays unlocked for ${ttlLabel}.`}
+          {done
+            ? `Vault unlocked for ${ttlLabel}.`
+            : setup
+              ? "Scan this code with Google Authenticator, Microsoft Authenticator or Authy."
+              : `From your authenticator app. Stays unlocked for ${ttlLabel}.`}
         </p>
       </div>
 
@@ -251,10 +271,12 @@ function SignIn({
               onChange={(v) => {
                 setCode(v);
                 if (error) setError(null);
+                if (phase === "error") setPhase("idle");
               }}
               onComplete={(v) => void submitCode(v)}
               invalid={!!error}
               describedBy={error ? errorId : undefined}
+              phase={phase}
             />
             <p
               id={errorId}
@@ -271,13 +293,19 @@ function SignIn({
             disabled={!ready}
             className={clsx(
               "inline-flex w-full h-11 items-center justify-center gap-2 rounded-lg text-[15px] font-semibold transition-colors",
-              ready || busy
-                ? "bg-text-accent text-bg-base hover:opacity-90"
-                : "cursor-not-allowed border border-border-subtle bg-bg-elevated text-text-disabled",
+              done
+                ? "bg-status-online text-bg-base"
+                : ready || busy
+                  ? "bg-text-accent text-bg-base hover:opacity-90"
+                  : "cursor-not-allowed border border-border-subtle bg-bg-elevated text-text-disabled",
             )}
           >
-            {busy && <Loader2 size={15} className="animate-spin" aria-hidden />}
-            {busy ? "Checking…" : setup ? "Verify" : "Unlock"}
+            {done ? (
+              <Check size={16} strokeWidth={3} aria-hidden />
+            ) : (
+              busy && <Loader2 size={15} className="animate-spin" aria-hidden />
+            )}
+            {done ? "Verified & secured" : busy ? "Checking…" : setup ? "Verify" : "Unlock"}
           </button>
 
         </form>

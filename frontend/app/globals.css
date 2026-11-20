@@ -450,3 +450,59 @@ select:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   .face-scan-line { animation: none; opacity: 0; }
 }
+
+/* Lamp sign-in (components/auth/LoginForm.tsx): a dark room where pulling the
+   lamp's string lights the room and reveals the form. The scene is dark in
+   both themes on purpose, so its colours live here, not in theme tokens. */
+.lamp-scene {
+  --lamp-warm: 255, 214, 128;
+  --lamp-ink: #e7e7ea;
+  --lamp-muted: #8b8b93;
+  background: radial-gradient(ellipse at 30% 40%, #121116 0%, #050507 70%);
+  color: var(--lamp-ink);
+}
+.lamp-room-glow {
+  background: radial-gradient(ellipse 60% 70% at 28% 55%, rgba(var(--lamp-warm), 0.16), transparent 70%);
+}
+.lamp-hint { color: rgba(255, 255, 255, 0.28); }
+.lamp-metal { background: linear-gradient(to bottom, #2b2b30, #0e0e11); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06); }
+.lamp-bulb {
+  background: rgba(255, 244, 214, 1);
+  box-shadow: 0 0 18px 6px rgba(var(--lamp-warm), 0.7), 0 0 60px 20px rgba(var(--lamp-warm), 0.35);
+}
+.lamp-cone {
+  clip-path: polygon(42% 0, 58% 0, 100% 100%, 0 100%);
+  background: linear-gradient(to bottom, rgba(var(--lamp-warm), 0.55), rgba(var(--lamp-warm), 0.12) 70%, transparent);
+  filter: blur(6px);
+}
+.lamp-floor { background: radial-gradient(ellipse at center, rgba(var(--lamp-warm), 0.35), transparent 70%); }
+.lamp-cord { background: rgba(255, 255, 255, 0.35); }
+.lamp-knob {
+  background: linear-gradient(to bottom, #f5d27a, #b8892e);
+  box-shadow: 0 0 10px rgba(var(--lamp-warm), 0.45);
+}
+.lamp-card {
+  background: rgba(26, 26, 31, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow: 0 30px 80px -20px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(0, 0, 0, 0.4);
+  backdrop-filter: blur(12px);
+}
+.lamp-input {
+  background: #121216;
+  color: var(--lamp-ink);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+.lamp-input::placeholder { color: #6b6b74; }
+.lamp-input:focus { border-color: var(--text-accent); box-shadow: var(--focus-ring); }
+.lamp-muted { color: var(--lamp-muted); }
+.lamp-link { color: var(--text-accent); }
+.lamp-link:hover { opacity: 0.85; }
+.lamp-error { color: #f87171; }
+/* Primary action in the portal's accent, like every other primary button
+   (`bg-text-accent text-bg-base`). */
+.lamp-btn {
+  background: var(--text-accent);
+  color: var(--bg-base);
+  box-shadow: 0 8px 24px -8px color-mix(in srgb, var(--text-accent) 55%, transparent);
+}
+.lamp-btn:hover:not(:disabled) { opacity: 0.9; }
