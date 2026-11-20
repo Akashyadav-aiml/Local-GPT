@@ -3811,6 +3811,9 @@ function Bubble({
     if (typeof window === "undefined" || !window.matchMedia) return false;
     return window.matchMedia("(hover: none)").matches;
   }, []);
+  const swipeRef = useRef<{ x: number; y: number; dx: number; on: boolean | null } | null>(null);
+  const swipeRowRef = useRef<HTMLDivElement>(null);
+  const swipeIconRef = useRef<HTMLDivElement>(null);
 
   // Deleted-for-everyone: do NOT hide the message. Keep it fully visible
   // (content, media, reactions, sender attribution) and instead flag it with a
@@ -4304,10 +4307,9 @@ function Bubble({
       )}
     </div>
   );
-  if (me || !isGroup) return column;
   // Group chats: WhatsApp puts the sender's photo beside the first bubble of
   // their run and keeps the later bubbles in the same column.
-  return (
+  const row = me || !isGroup ? column : (
     <div
       className="flex items-start gap-1.5"
       style={{ "--wa-sender": senderColorVar(m.sender) } as React.CSSProperties}
@@ -4326,7 +4328,75 @@ function Bubble({
       {column}
     </div>
   );
+  if (!onReply || !isTouch) return row;
+  // Swipe right to reply, as in WhatsApp's phone app (touch only). The row
+  // follows the finger through refs (no re-render per move) and snaps back.
+  // The transform is cleared at rest: a transformed ancestor would trap the
+  // bubble's `fixed inset-0` tap-away overlay inside the row.
+  const move = (dx: number, animate: boolean) => {
+    const el = swipeRowRef.current;
+    const icon = swipeIconRef.current;
+    if (!el || !icon) return;
+    el.style.transition = animate ? "transform 180ms ease-out" : "";
+    el.style.transform = dx ? `translateX(${dx}px)` : "";
+    icon.style.opacity = String(Math.min(dx / SWIPE_REPLY_PX, 1));
+    icon.style.transform = `translateY(-50%) scale(${dx >= SWIPE_REPLY_PX ? 1 : 0.7})`;
+  };
+  const end = () => {
+    const s = swipeRef.current;
+    swipeRef.current = null;
+    if (!s?.on) return;
+    if (s.dx >= SWIPE_REPLY_PX) {
+      navigator.vibrate?.(15);
+      onReply();
+    }
+    move(0, true);
+  };
+  return (
+    <div
+      className="relative touch-pan-y"
+      onTouchStart={(e) => {
+        const t = e.touches[0];
+        swipeRef.current = e.touches.length === 1 ? { x: t.clientX, y: t.clientY, dx: 0, on: null } : null;
+      }}
+      onTouchMove={(e) => {
+        const s = swipeRef.current;
+        if (!s) return;
+        const t = e.touches[0];
+        const dx = t.clientX - s.x;
+        const dy = t.clientY - s.y;
+        if (s.on === null) {
+          if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+          // Decide once: a mostly-horizontal rightward drag is a swipe,
+          // anything else stays a normal scroll.
+          s.on = dx > 0 && Math.abs(dx) > Math.abs(dy) * 1.5;
+          if (!s.on) {
+            swipeRef.current = null;
+            return;
+          }
+        }
+        s.dx = Math.min(Math.max(dx, 0), SWIPE_MAX_PX);
+        move(s.dx, false);
+      }}
+      onTouchEnd={end}
+      onTouchCancel={end}
+    >
+      <div
+        ref={swipeIconRef}
+        aria-hidden
+        className="pointer-events-none absolute left-1 top-1/2 flex h-8 w-8 items-center justify-center rounded-full bg-wa-panel text-wa-text-muted shadow-[var(--wa-bubble-shadow)]"
+        style={{ opacity: 0, transform: "translateY(-50%) scale(0.7)", transition: "transform 120ms" }}
+      >
+        <Reply size={16} />
+      </div>
+      <div ref={swipeRowRef}>{row}</div>
+    </div>
+  );
 }
+
+/** Drag distance (px) that triggers swipe-to-reply, and how far the row can move. */
+const SWIPE_REPLY_PX = 64;
+const SWIPE_MAX_PX = 96;
 
 /**
  * Renders a message body inline with mention tokens replaced by their
