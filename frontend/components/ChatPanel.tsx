@@ -611,7 +611,7 @@ export default function ChatPanel({
           mediaDownloaded: false,
           senderRole: user?.role,
           senderId: user?.id,
-          senderName: user?.username,
+          senderName: user?.displayName || user?.username,
           quoted: reply
             ? {
                 id: reply.id,
@@ -844,30 +844,57 @@ export default function ChatPanel({
   >(new Map());
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
-  // --- Clipboard paste attachments (additive) -------------------------------
-  // One or more pasted images/PDFs/docs staged in the composer until the user
-  // hits Enter / Send. A multi-file clipboard paste stages every supported file
-  // (WhatsApp-style). Sending reuses the existing send/media pipeline unchanged,
-  // one upload per file (the composer text becomes the caption on the FIRST
-  // file only), so there is NO API or message-flow change. Each entry gets a
-  // stable `id` (list key + per-item remove) and an `url` object URL for the
-  // image thumbnail (null for non-images), always revoked on remove / send /
-  // chat-switch / unmount to avoid leaks.
+  // --- Staged attachments (WhatsApp-style preview) ---------------------------
+  // Files picked with the paperclip's "Photos & videos" / "Document", pasted
+  // from the clipboard or added with the gallery's "+" wait here until the user
+  // hits Enter / Send. Each file has its OWN caption, as on WhatsApp: the
+  // composer edits the caption of the file shown large (`activePasted`), and
+  // switching thumbnails stores that text in the file's `caption` and loads the
+  // next file's (selectPasted). Sending reuses the existing /send/media pipeline,
+  // one upload per file with its own caption, so there is NO API change. Each
+  // entry gets a stable `id` (list key + per-item remove) and an `url` object URL
+  // for the image/video preview (null otherwise), always revoked on remove /
+  // send / chat-switch / unmount to avoid leaks.
   type PastedAttachment = {
     id: string;
     file: File;
     url: string | null;
     isImage: boolean;
+    isVideo: boolean;
+    /** Stored caption; the active file's live caption is the composer text. */
+    caption: string;
   };
   const [pastedAttachments, setPastedAttachments] = useState<PastedAttachment[]>(
     []
   );
-  // Which staged paste is the large preview in the WhatsApp-style gallery.
+  // Which staged file is the large preview in the WhatsApp-style gallery.
   // A plain derive (find by id, fallback to first) keeps it valid as items
   // are added/removed — no effect needed.
   const [activePasteId, setActivePasteId] = useState<string | null>(null);
+  const activePasted =
+    pastedAttachments.find((a) => a.id === activePasteId) ?? pastedAttachments[0] ?? null;
+  // While files are staged the panel is WhatsApp's media preview: the composer
+  // turns into the caption box under the preview, with the thumbnails and the
+  // send button below it.
+  const staging = pastedAttachments.length > 0;
+  // Esc closes the preview, as on WhatsApp Web. Claimed on `document` with
+  // preventDefault so the widget's window-level Esc doesn't also close the
+  // chat; an Esc already used (e.g. by the mention list) is left alone.
+  useEffect(() => {
+    if (!staging) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      setPastedAttachments((cur) => {
+        for (const a of cur) if (a.url) URL.revokeObjectURL(a.url);
+        return [];
+      });
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [staging]);
   // Hidden multi-file input behind the gallery's "add more" (+) tile — stages
-  // more files into the SAME batch (does not send, unlike the paperclip).
+  // more files into the SAME batch.
   const pasteAddRef = useRef<HTMLInputElement>(null);
   // Mirror of every live preview object URL so the unmount cleanup can revoke
   // them all without depending on state (stale in the unmount closure).
@@ -1338,7 +1365,7 @@ export default function ChatPanel({
       // than `username`) lands on the next refetch via mergeBatch.
       senderRole: user?.role,
       senderId: user?.id,
-      senderName: user?.username,
+      senderName: user?.displayName || user?.username,
       ...(optimisticMentions.length ? { mentions: optimisticMentions } : {}),
       quoted: replyingTo
         ? {
@@ -1678,7 +1705,7 @@ export default function ChatPanel({
     uploads[id]?.abort?.();
   }
 
-  // Core single-file upload used by BOTH the paperclip send and the staged-paste
+  // Core single-file upload used by BOTH the audio picker send and the staged
   // send. Adds an optimistic bubble and posts to the existing /send/media route.
   // `caption` rides only where the caller wants it; `tsOffset` staggers the
   // optimistic timestamp so a batch of files keeps paste order (compareMessages
@@ -1725,7 +1752,7 @@ export default function ChatPanel({
       mediaDownloaded: false,
       senderRole: user?.role,
       senderId: user?.id,
-      senderName: user?.username,
+      senderName: user?.displayName || user?.username,
       quoted: reply
         ? {
             id: reply.id,
@@ -1806,7 +1833,7 @@ export default function ChatPanel({
     }
   }
 
-  // Paperclip single-file send (immediate, no staging) — behavior preserved.
+  // Audio picker single-file send (immediate, no preview, as on WhatsApp).
   async function sendFile(file: File) {
     if (!isAllowedFile(file)) {
       alert("That file could not be read.");
@@ -1835,13 +1862,38 @@ export default function ChatPanel({
     }
   }
 
-  // Remove one staged paste (per-chip X button) by id; revoke its preview URL.
+  // Show another staged file large: store the composer text as the current
+  // file's caption and load the chosen file's caption into the composer.
+  function selectPasted(id: string) {
+    const cur = activePasted;
+    const next = pastedAttachments.find((a) => a.id === id);
+    if (!cur || !next || cur.id === id) return;
+    const typed = text;
+    setPastedAttachments((list) =>
+      list.map((a) => (a.id === cur.id ? { ...a, caption: typed } : a))
+    );
+    setActivePasteId(id);
+    setText(next.caption);
+    setMentionTok(null);
+    taRef.current?.focus();
+  }
+
+  // Remove one staged file (per-thumbnail X button) by id; revoke its preview
+  // URL. Removing the file shown large shows its neighbour and that file's
+  // caption instead.
   function clearPastedAttachment(id: string) {
-    setPastedAttachments((cur) => {
-      const hit = cur.find((a) => a.id === id);
-      if (hit?.url) URL.revokeObjectURL(hit.url);
-      return cur.filter((a) => a.id !== id);
-    });
+    const idx = pastedAttachments.findIndex((a) => a.id === id);
+    if (idx < 0) return;
+    const removed = pastedAttachments[idx];
+    if (removed.url) URL.revokeObjectURL(removed.url);
+    const rest = pastedAttachments.filter((a) => a.id !== id);
+    if (activePasted?.id === id && rest.length) {
+      const next = rest[Math.min(idx, rest.length - 1)];
+      setActivePasteId(next.id);
+      setText(next.caption);
+      setMentionTok(null);
+    }
+    setPastedAttachments(rest);
   }
 
   // Clear the whole staged batch (gallery close X); revoke every preview URL.
@@ -1852,13 +1904,14 @@ export default function ChatPanel({
     });
   }
 
-  // Turn a clipboard blob into a staged attachment appended to the list. Reuses
-  // isAllowedFile so the same allow-list/limits as the paperclip apply;
+  // Turn a picked / pasted file into a staged attachment appended to the list.
+  // Reuses isAllowedFile so the same allow-list/limits as the paperclip apply;
   // screenshots arrive unnamed, so synthesize a unique filename. Returns true
   // when it staged something.
   function stagePastedFile(blob: File): boolean {
     const type = blob.type || "";
     const isImage = type.startsWith("image/");
+    const isVideo = type.startsWith("video/");
     const id = `paste-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     let file = blob;
     if (!file.name) {
@@ -1868,9 +1921,25 @@ export default function ChatPanel({
     if (!isAllowedFile(file)) return false;
     setPastedAttachments((cur) => [
       ...cur,
-      { id, file, url: isImage ? URL.createObjectURL(file) : null, isImage },
+      {
+        id,
+        file,
+        url: isImage || isVideo ? URL.createObjectURL(file) : null,
+        isImage,
+        isVideo,
+        caption: "",
+      },
     ]);
     return true;
+  }
+
+  // Stage every file from a picker's change event (paperclip "Photos & videos",
+  // "Document", the gallery's "+") and focus the composer for the caption.
+  function stagePickedFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = e.target.files;
+    if (files) for (const f of Array.from(files)) stagePastedFile(f);
+    e.target.value = "";
+    taRef.current?.focus();
   }
 
   // Composer paste handler. Stages EVERY supported file on the clipboard (a
@@ -1890,27 +1959,24 @@ export default function ChatPanel({
     }
   }
 
-  // Send every staged paste sequentially through the shared uploadOneFile path.
-  // The composer text becomes the caption on the FIRST file only (WhatsApp-style);
-  // ts is staggered so the bubbles keep paste order. `sending` is managed once
-  // around the whole batch.
+  // Send every staged file sequentially through the shared uploadOneFile path,
+  // each with its own caption and tags; the reply rides on the first file, as
+  // on WhatsApp. ts is staggered so the bubbles keep the gallery's order.
+  // `sending` is managed once around the whole batch.
   async function sendStagedAttachments(
-    list: PastedAttachment[],
-    caption: string,
-    mentions: CaptionMention[],
+    items: { file: File; caption: string; mentions: CaptionMention[] }[],
     reply: Message | null
   ) {
     notifyTyping(false);
     setSending(true);
     try {
-      for (let i = 0; i < list.length; i++) {
-        // Caption, tags and the reply ride on the first file, as on WhatsApp.
+      for (let i = 0; i < items.length; i++) {
         await uploadOneFile(
-          list[i].file,
-          i === 0 ? caption : "",
+          items[i].file,
+          items[i].caption,
           i,
           undefined,
-          i === 0 ? mentions : [],
+          items[i].mentions,
           i === 0 ? reply : null
         );
       }
@@ -1919,24 +1985,28 @@ export default function ChatPanel({
     }
   }
 
-  // Unified send for Enter / Send button. With staged pastes it routes through
-  // uploadOneFile (caption = composer text on the first file); otherwise the
-  // existing sendText(). The staged previews are cleared optimistically (mirrors
-  // how the text input clears on send); uploadOneFile's own try/catch handles
-  // per-file upload failures.
+  // Unified send for Enter / Send button. With staged files it routes through
+  // uploadOneFile (the file shown large takes the composer text as its caption,
+  // the others their stored captions); otherwise the existing sendText(). The
+  // staged previews are cleared optimistically (mirrors how the text input
+  // clears on send); uploadOneFile's own try/catch handles per-file failures.
   function sendComposer() {
     if (sending) return;
     const staged = pastedAttachments;
     if (staged.length) {
+      const activeId = activePasted?.id;
+      const items = staged.map((a) => {
+        const caption = (a.id === activeId ? text : a.caption).trim();
+        return { file: a.file, caption, mentions: captionMentions(caption) };
+      });
       setPastedAttachments([]);
+      setActivePasteId(null);
       for (const a of staged) if (a.url) URL.revokeObjectURL(a.url);
-      const caption = text.trim();
-      const mentions = captionMentions(caption);
       setText("");
       setReplyTo(null);
       setMentionTracked([]);
       setMentionTok(null);
-      sendStagedAttachments(staged, caption, mentions, replyTo);
+      sendStagedAttachments(items, replyTo);
       return;
     }
     sendText();
@@ -2341,13 +2411,11 @@ export default function ChatPanel({
         )}
       </div>
 
-      {pastedAttachments.length > 0 && (() => {
-        const active =
-          pastedAttachments.find((a) => a.id === activePasteId) ??
-          pastedAttachments[0];
+      {staging && (() => {
+        const active = activePasted ?? pastedAttachments[0];
         return (
           <div className="flex-1 min-h-0 flex flex-col bg-wa-chat wa-chat-bg">
-            <div className="flex items-center justify-between px-4 py-2 border-b border-wa-divider bg-wa-header">
+            <div className="flex items-center gap-2 px-4 py-2 border-b border-wa-divider bg-wa-header">
               <button
                 type="button"
                 onClick={clearAllPastedAttachments}
@@ -2357,11 +2425,10 @@ export default function ChatPanel({
               >
                 <X size={20} />
               </button>
-              <span className="text-[13px] text-wa-text-muted">
-                {pastedAttachments.length}{" "}
-                {pastedAttachments.length === 1 ? "file" : "files"}
+              <span className="flex-1 min-w-0 text-center text-[14px] text-wa-text truncate">
+                {active.file.name}
               </span>
-              <span className="w-9" />
+              <span className="w-9 shrink-0" />
             </div>
             <div className="flex-1 min-h-0 flex items-center justify-center p-4">
               {active.isImage && active.url ? (
@@ -2370,6 +2437,13 @@ export default function ChatPanel({
                   src={active.url}
                   alt={active.file.name}
                   className="max-h-full max-w-full object-contain rounded-lg"
+                />
+              ) : active.isVideo && active.url ? (
+                <video
+                  key={active.id}
+                  src={active.url}
+                  controls
+                  className="max-h-full max-w-full rounded-lg"
                 />
               ) : (
                 <div className="flex flex-col items-center gap-3 text-wa-text-muted">
@@ -2386,59 +2460,11 @@ export default function ChatPanel({
                 </div>
               )}
             </div>
-            <div className="flex items-center gap-2 px-4 py-3 overflow-x-auto border-t border-wa-divider bg-wa-header">
-              {pastedAttachments.map((att) => (
-                <div key={att.id} className="relative shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setActivePasteId(att.id)}
-                    className={clsx(
-                      "block h-14 w-14 rounded-md overflow-hidden border-2",
-                      att.id === active.id
-                        ? "border-[var(--wa-primary)]"
-                        : "border-transparent"
-                    )}
-                    title={att.file.name}
-                  >
-                    {att.isImage && att.url ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
-                        src={att.url}
-                        alt={att.file.name}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div className="h-full w-full bg-wa-panel flex items-center justify-center">
-                        <FileText size={20} className="text-wa-text-muted" />
-                      </div>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => clearPastedAttachment(att.id)}
-                    className="absolute -top-1.5 -right-1.5 h-5 w-5 rounded-full bg-wa-panel border border-wa-divider text-wa-text-muted hover:text-wa-text flex items-center justify-center text-xs leading-none"
-                    aria-label={`remove ${att.file.name}`}
-                    title="remove"
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-              <button
-                type="button"
-                onClick={() => pasteAddRef.current?.click()}
-                className="shrink-0 h-14 w-14 rounded-md border-2 border-dashed border-wa-divider text-wa-text-muted hover:text-wa-text hover:border-wa-out flex items-center justify-center"
-                aria-label="add more"
-                title="add more"
-              >
-                <Plus size={22} />
-              </button>
-            </div>
           </div>
         );
       })()}
 
-      <TypingIndicatorRow users={typingUsers} />
+      {!staging && <TypingIndicatorRow users={typingUsers} />}
 
       {/*
         Sticky composer. Sits at the bottom of the chat-thread flex column;
@@ -2479,11 +2505,17 @@ export default function ChatPanel({
           reply's quote sits INSIDE that box, above the text line, as in
           WhatsApp: the person's name (no "Replying to"), their message, and
           the X at the quote's right edge. */}
-      <div className="wa-chat-bg flex items-end px-2 sm:px-4 pt-1.5 pb-[max(env(safe-area-inset-bottom),0.625rem)]">
+      <div
+        className={clsx(
+          "wa-chat-bg flex items-end px-2 sm:px-4 pt-1.5",
+          staging ? "justify-center pb-2" : "pb-[max(env(safe-area-inset-bottom),0.625rem)]"
+        )}
+      >
         <div
           className={clsx(
             "relative flex-1 min-w-0 flex flex-col bg-wa-composer shadow-[var(--wa-bubble-shadow)] p-1",
-            replyTo ? "rounded-[20px]" : "rounded-[26px]"
+            replyTo ? "rounded-[20px]" : "rounded-[26px]",
+            staging && "max-w-2xl"
           )}
         >
         {replyTo && (
@@ -2511,6 +2543,9 @@ export default function ChatPanel({
           </div>
         )}
         <div className="flex items-end gap-0.5">
+        {/* The media preview's caption box has no attach menu (its "+" tile
+            adds files), as on WhatsApp. */}
+        {!staging && (
         <div className="relative shrink-0">
           <button
             onClick={() => setAttachMenuOpen((v) => !v)}
@@ -2567,6 +2602,7 @@ export default function ChatPanel({
             </>
           )}
         </div>
+        )}
         <div className="relative shrink-0">
           {emojiOpen && (
             <EmojiPicker
@@ -2592,22 +2628,18 @@ export default function ChatPanel({
         <input
           ref={fileRef}
           type="file"
+          multiple
           className="hidden"
           accept={ACCEPT_MEDIA}
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) sendFile(f);
-          }}
+          onChange={stagePickedFiles}
         />
         <input
           ref={docRef}
           type="file"
+          multiple
           className="hidden"
           accept={ACCEPT_DOCS}
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) sendFile(f);
-          }}
+          onChange={stagePickedFiles}
         />
         <input
           ref={audioRef}
@@ -2625,11 +2657,7 @@ export default function ChatPanel({
           multiple
           className="hidden"
           accept={ACCEPT_FILES}
-          onChange={(e) => {
-            const files = e.target.files;
-            if (files) for (const f of Array.from(files)) stagePastedFile(f);
-            e.target.value = "";
-          }}
+          onChange={stagePickedFiles}
         />
         {recState === "recording" || recState === "uploading" ? (
           // WhatsApp-style recording strip — replaces text input + send while
@@ -2751,7 +2779,7 @@ export default function ChatPanel({
                 }
               }}
               rows={1}
-              placeholder="Type a message"
+              placeholder={pastedAttachments.length ? "Add a caption" : "Type a message"}
               aria-label="message"
               role="textbox"
               aria-autocomplete="list"
@@ -2895,10 +2923,10 @@ export default function ChatPanel({
             )}
           </div>
         )}
-        {recState === "idle" && (text.trim().length > 0 || pastedAttachments.length > 0) && (
+        {recState === "idle" && !staging && text.trim().length > 0 && (
         <button
           onClick={sendComposer}
-          disabled={sending || (!text.trim() && pastedAttachments.length === 0)}
+          disabled={sending || !text.trim()}
           // `--wa-primary` resolves to WhatsApp green (#00A884) in light
           // mode and the same deep teal in dark, so the send affordance
           // reads as a real CTA in both themes. `--wa-primary-fg` is
@@ -2914,6 +2942,83 @@ export default function ChatPanel({
         </div>
         </div>
       </div>
+      {staging && (
+        // Media preview footer, as on WhatsApp Web: the staged files' thumbnails
+        // (tap to show one large and edit its caption, × to drop it), the "+"
+        // tile, and the green send button with the file count.
+        <div className="flex items-center gap-3 px-4 pt-2 pb-[max(env(safe-area-inset-bottom),0.75rem)] border-t border-wa-divider bg-wa-header">
+          <div className="flex-1 min-w-0 flex items-center justify-center gap-2 overflow-x-auto pt-1.5">
+            {pastedAttachments.map((att) => (
+              <div key={att.id} className="group/thumb relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => selectPasted(att.id)}
+                  className={clsx(
+                    "block h-14 w-14 rounded-md overflow-hidden border-2",
+                    att.id === activePasted?.id
+                      ? "border-[var(--wa-primary)]"
+                      : "border-transparent"
+                  )}
+                  title={att.caption && att.id !== activePasted?.id ? att.caption : att.file.name}
+                  aria-label={`show ${att.file.name}`}
+                  aria-pressed={att.id === activePasted?.id}
+                >
+                  {att.isImage && att.url ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={att.url}
+                      alt={att.file.name}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : att.isVideo && att.url ? (
+                    <video
+                      src={att.url}
+                      muted
+                      preload="metadata"
+                      className="h-full w-full object-cover pointer-events-none"
+                    />
+                  ) : (
+                    <div className="h-full w-full bg-wa-panel flex items-center justify-center">
+                      <FileText size={20} className="text-wa-text-muted" />
+                    </div>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => clearPastedAttachment(att.id)}
+                  className="absolute -top-1.5 -right-1.5 h-5 w-5 rounded-full bg-wa-panel border border-wa-divider text-wa-text-muted hover:text-wa-text flex items-center justify-center text-xs leading-none transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/thumb:opacity-100 [@media(hover:hover)]:focus-visible:opacity-100"
+                  aria-label={`remove ${att.file.name}`}
+                  title="remove"
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              onClick={() => pasteAddRef.current?.click()}
+              className="shrink-0 h-14 w-14 rounded-md border-2 border-dashed border-wa-divider text-wa-text-muted hover:text-wa-text hover:border-wa-out flex items-center justify-center"
+              aria-label="add more"
+              title="add more"
+            >
+              <Plus size={22} />
+            </button>
+          </div>
+          <button
+            onClick={sendComposer}
+            disabled={sending}
+            className="relative w-14 h-14 shrink-0 rounded-full bg-[var(--wa-primary)] text-[var(--wa-primary-fg)] flex items-center justify-center hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
+            title="send"
+            aria-label={`send ${pastedAttachments.length} ${pastedAttachments.length === 1 ? "file" : "files"}`}
+            type="button"
+          >
+            <Send size={22} />
+            <span className="absolute -top-1 -right-1 min-w-5 h-5 px-1 rounded-full bg-[var(--wa-primary-fg)] text-[var(--wa-primary)] text-[11px] font-semibold leading-5 text-center shadow">
+              {pastedAttachments.length}
+            </span>
+          </button>
+        </div>
+      )}
       {forwardTarget && (
         <ForwardModal
           source={forwardTarget}
