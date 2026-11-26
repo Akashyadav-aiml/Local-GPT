@@ -870,6 +870,8 @@ export default function WhatsAppWidget() {
         open={contactInfoOpen && !!activeChat}
         onClose={() => setContactInfoOpen(false)}
         onOpenMemberChat={openMemberChat}
+        // "Groups in common" row → that group's chat (the switch closes the drawer).
+        onOpenGroup={setActiveChatId}
         onOpenStarred={() => {
           setContactInfoOpen(false);
           openStarred("chat");

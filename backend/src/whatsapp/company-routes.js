@@ -17,6 +17,7 @@ import {
   getCompanySession,
   recentSyncLogs,
   getGroupMetadata,
+  getCommonGroups,
   setContactPhone,
 } from "./db.js";
 import { listRecentConnectionEvents } from "./events.js";
@@ -1492,6 +1493,23 @@ router.get(
     const info = await getContactInfo(sess.id, req.params.chatId);
     if (!info) return res.status(404).json({ error: "chat not found" });
     res.json(info);
+  })
+);
+
+// "Groups in common" for a 1:1 chat's Contact info: which groups this person
+// is in, so an agent can tell which client a private message comes from.
+// Read-only, every authenticated user (like /info). Group chats and non-phone
+// ids get an empty list.
+router.get(
+  "/contacts/:chatId/groups",
+  requireAuth(),
+  loadCompanySession,
+  asyncRoute(async (req, res) => {
+    const sess = req.companySession;
+    if (!sess) return res.status(503).json({ error: "no company session" });
+    const chatId = req.params.chatId;
+    if (!/^\d{6,15}@s\.whatsapp\.net$/.test(chatId)) return res.json({ groups: [] });
+    res.json({ groups: await getCommonGroups(sess.id, chatId) });
   })
 );
 

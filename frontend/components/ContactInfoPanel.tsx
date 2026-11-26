@@ -12,6 +12,7 @@
  * Sections:
  *   1. Identity (avatar + name + phone)
  *   2. Quick actions (rename, label, pin, mute, important)
+ *   2.5 Groups in common (1:1 chats: which client groups this person is in)
  *   3. Media, Links and Docs (count + 12 recent thumbnails)
  *   4. Notes (uses /api/wa/company/collab/notes/:chatId)
  *   5. Chat details (created, last message, unread)
@@ -165,6 +166,19 @@ type GroupInfo = {
   cachedAt: number;
 };
 
+/** A group this person shares with the company account (GET /contacts/:chatId/groups). */
+type CommonGroup = {
+  groupId: string;
+  name: string | null;
+  avatarUrl: string | null;
+  memberCount: number;
+  /** This person is an admin of the group. */
+  isAdmin: boolean;
+};
+
+// Rows shown before "See all"; a client's staff are usually in one or two groups.
+const COMMON_GROUPS_PREVIEW = 5;
+
 export default function ContactInfoPanel({
   chatId,
   open,
@@ -173,6 +187,7 @@ export default function ContactInfoPanel({
   fallbackAvatarUrl = null,
   onOpenMemberChat,
   onOpenStarred,
+  onOpenGroup,
 }: {
   chatId: string | null;
   open: boolean;
@@ -185,6 +200,8 @@ export default function ContactInfoPanel({
   onOpenMemberChat?: (jid: string, showInfo: boolean) => void;
   /** "Starred messages" row: show this user's starred messages in the chat. */
   onOpenStarred?: () => void;
+  /** A row under "Groups in common" tapped → open that group chat. */
+  onOpenGroup?: (groupId: string) => void;
 }) {
   const [info, setInfo] = useState<ContactInfo | null>(null);
   const [groupInfo, setGroupInfo] = useState<GroupInfo | null>(null);
@@ -202,6 +219,9 @@ export default function ContactInfoPanel({
   const [savingMember, setSavingMember] = useState(false);
   // Group member whose Message / View menu is open (keyed by participant jid).
   const [memberMenuJid, setMemberMenuJid] = useState<string | null>(null);
+  // "Groups in common" for a 1:1 chat: null while loading, "error" on failure.
+  const [commonGroups, setCommonGroups] = useState<CommonGroup[] | "error" | null>(null);
+  const [showAllGroups, setShowAllGroups] = useState(false);
 
   // Esc closes the member menu, not the drawer: the widget's window-level Esc
   // closes the drawer unless something claimed the key first.
@@ -229,6 +249,22 @@ export default function ContactInfoPanel({
     setMemberQuery("");
     setEditingMemberJid(null);
     setMemberMenuJid(null);
+    setCommonGroups(null);
+    setShowAllGroups(false);
+    // Which groups this person is in, so an agent can tell which client a
+    // private message comes from. Postgres only, no WhatsApp traffic, and
+    // independent of /info so one failing doesn't leave the other loading.
+    if (!chatId.endsWith("@g.us")) {
+      getJSON<{ groups: CommonGroup[] }>(
+        `/api/wa/company/contacts/${encodeURIComponent(chatId)}/groups`
+      )
+        .then(({ groups }) => {
+          if (chatIdRef.current === chatId) setCommonGroups(groups);
+        })
+        .catch(() => {
+          if (chatIdRef.current === chatId) setCommonGroups("error");
+        });
+    }
     try {
       const i = await getJSON<ContactInfo>(
         `/api/wa/company/contacts/${encodeURIComponent(chatId)}/info`
@@ -576,6 +612,16 @@ export default function ContactInfoPanel({
                 </section>
               )}
 
+              {/* ---- Groups in common (1:1 chats) ---- */}
+              {!isGroup && (
+                <CommonGroupsSection
+                  groups={commonGroups}
+                  showAll={showAllGroups}
+                  onShowAll={() => setShowAllGroups(true)}
+                  onOpen={onOpenGroup}
+                />
+              )}
+
               {/* ---- Group description ---- */}
               {info?.isGroup && (
                 <section className="px-4 py-4 border-b border-wa-divider">
@@ -851,6 +897,95 @@ export default function ContactInfoPanel({
         </>
       )}
     </AnimatePresence>
+  );
+}
+
+// ---------- Groups in common ----------
+// The groups a 1:1 contact shares with the company account, as in WhatsApp's
+// Contact info: tells an agent which client a private message comes from.
+// A row opens that group chat.
+
+function CommonGroupsSection({
+  groups,
+  showAll,
+  onShowAll,
+  onOpen,
+}: {
+  groups: CommonGroup[] | "error" | null;
+  showAll: boolean;
+  onShowAll: () => void;
+  onOpen?: (groupId: string) => void;
+}) {
+  const list = Array.isArray(groups) ? groups : [];
+  const shown = showAll ? list : list.slice(0, COMMON_GROUPS_PREVIEW);
+  return (
+    <section className="px-4 py-4 border-b border-wa-divider">
+      <div className="flex items-baseline justify-between mb-2">
+        <div className="text-[13px] font-semibold text-wa-text">Groups in common</div>
+        {list.length > 0 && <div className="text-[12px] text-wa-text-muted">{list.length}</div>}
+      </div>
+      {groups === null && (
+        <ul className="space-y-1 py-1">
+          {Array.from({ length: 2 }).map((_, i) => (
+            <li key={i} className="flex items-center gap-3 px-1 py-1">
+              <Skeleton className="w-9 h-9 rounded-full shrink-0" />
+              <div className="flex-1 min-w-0 space-y-1">
+                <Skeleton className="h-3 w-36" />
+                <Skeleton className="h-2.5 w-16" />
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {groups === "error" && (
+        <div className="text-[12px] text-wa-text-muted">Couldn&apos;t load groups. Reopen to try again.</div>
+      )}
+      {Array.isArray(groups) && groups.length === 0 && (
+        <div className="text-[12px] text-wa-text-muted flex items-center gap-2">
+          <Users size={14} />
+          No groups in common
+        </div>
+      )}
+      {shown.length > 0 && (
+        <ul className="space-y-0.5">
+          {shown.map((g) => {
+            const name = g.name || "Group";
+            return (
+              <li key={g.groupId}>
+                <button
+                  type="button"
+                  disabled={!onOpen}
+                  onClick={() => onOpen?.(g.groupId)}
+                  className="w-full flex items-center gap-3 py-1.5 px-1 rounded-md text-left hover:bg-wa-hover disabled:hover:bg-transparent transition-colors"
+                >
+                  <Avatar src={g.avatarUrl} alt={name} initials={chatInitials(name)} isGroup size={36} />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[14px] text-wa-text truncate">{name}</div>
+                    <div className="text-[11.5px] text-wa-text-muted truncate">
+                      {g.memberCount} {g.memberCount === 1 ? "member" : "members"}
+                    </div>
+                  </div>
+                  {g.isAdmin && (
+                    <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded shrink-0 bg-wa-header text-wa-text-muted">
+                      Admin
+                    </span>
+                  )}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {!showAll && list.length > COMMON_GROUPS_PREVIEW && (
+        <button
+          type="button"
+          onClick={onShowAll}
+          className="mt-1 w-full h-9 rounded-md text-[13px] font-medium text-[var(--wa-primary)] hover:bg-wa-hover transition-colors"
+        >
+          See all {list.length}
+        </button>
+      )}
+    </section>
   );
 }
 

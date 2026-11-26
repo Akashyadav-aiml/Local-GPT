@@ -219,6 +219,54 @@ export async function getGroupMetadata(sessionId, groupId) {
   };
 }
 
+/**
+ * Groups a person shares with the company account ("Groups in common" in a
+ * 1:1 chat's Contact info). Matches the person's phone JID against each
+ * stored roster entry's `pn` / `jid`, plus every privacy LID whose contact row
+ * carries the same phone (setContactPhone), so LID-addressed members without
+ * a `pn` still count. Only groups that have a chat row are returned, so every
+ * row opens. Reads Postgres only; no WhatsApp traffic.
+ */
+export async function getCommonGroups(sessionId, pnJid) {
+  if (SKIP_DB || !sessionId || !pnJid) return [];
+  const digits = String(pnJid).split("@")[0].replace(/\D/g, "");
+  if (!digits) return [];
+  const { rows } = await pool.query(
+    `WITH me AS (
+       SELECT $2::text AS jid
+       UNION
+       SELECT jid FROM contacts
+        WHERE session_id = $1 AND jid LIKE '%@lid'
+          AND regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') = $3
+     )
+     SELECT gm.group_id,
+            COALESCE(NULLIF(c.name, ''), gm.name) AS name,
+            c.avatar_url,
+            jsonb_array_length(gm.participants) AS member_count,
+            EXISTS (
+              SELECT 1 FROM jsonb_array_elements(gm.participants) p
+               WHERE (p->>'pn' IN (SELECT jid FROM me) OR p->>'jid' IN (SELECT jid FROM me))
+                 AND COALESCE((p->>'isAdmin')::boolean, false)
+            ) AS is_admin
+       FROM group_metadata gm
+       JOIN chats c ON c.session_id = gm.session_id AND c.id = gm.group_id
+      WHERE gm.session_id = $1
+        AND EXISTS (
+              SELECT 1 FROM jsonb_array_elements(gm.participants) p
+               WHERE p->>'pn' IN (SELECT jid FROM me) OR p->>'jid' IN (SELECT jid FROM me)
+            )
+      ORDER BY c.last_ts DESC NULLS LAST, 2`,
+    [sessionId, pnJid, digits]
+  );
+  return rows.map((r) => ({
+    groupId: r.group_id,
+    name: r.name || null,
+    avatarUrl: r.avatar_url || null,
+    memberCount: Number(r.member_count) || 0,
+    isAdmin: r.is_admin === true,
+  }));
+}
+
 export async function startSyncLog(sessionId, trigger) {
   if (SKIP_DB || !sessionId) return null;
   const { rows } = await pool.query(
