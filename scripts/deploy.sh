@@ -125,6 +125,13 @@ if changed '^ecosystem\.config\.cjs$'; then
   echo "      pm2 startOrReload ecosystem.config.cjs"
 fi
 
+# Download Apps (/apps): publish the installers in releases/ unless the page
+# already offers them. Idempotent, so it runs on every deploy; a failure here
+# leaves the running app alone and only warns.
+echo "== Download Apps: publishing releases/"
+run bash scripts/publish-app-file.sh --releases ||
+  echo "WARNING: publishing releases/ to Download Apps failed; rerun: bash scripts/publish-app-file.sh --releases" >&2
+
 [ "$DRY" = 1 ] || rm -f "$PENDING"
 echo "Deployed $OLD -> $NEW"
 echo "Check: pm2 logs whatsapp-backend --lines 100   (boot_* phases, then wa_connected)"

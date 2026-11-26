@@ -3,11 +3,17 @@
 #
 #   scripts/publish-app-file.sh windows /tmp/4XBO-Support_1.0.0_x64-setup.exe 1.0.0
 #   scripts/publish-app-file.sh android /tmp/4xbo-support-1.0.0.apk 1.0.0
+#   scripts/publish-app-file.sh --releases   # publish what releases/ holds
 #
 # The files are NOT part of the Next build: nginx serves them from
 # $DEST at /app-files/, gated by auth_request -> /api/auth/me, and
 # manifest.json tells the page what exists. So publishing a new build is a
-# copy + a manifest edit — no rebuild, no restart, no deploy.
+# copy + a manifest edit — no rebuild, no restart.
+#
+# --releases publishes the newest releases/*.exe (windows) and releases/*.apk
+# (android), taking the version from the file name, unless the manifest
+# already lists that file. scripts/deploy.sh runs it on every deploy, so
+# committing a new installer to releases/ and deploying is enough.
 #
 # Build them elsewhere: the Windows installer needs a Windows host (Tauri +
 # MSVC + WebView2), the APK needs the Android SDK AND your signing keystore.
@@ -15,8 +21,30 @@
 # upgrade what your users already have — always sign with the same key.
 set -euo pipefail
 
-DEST=/var/www/4xbo-downloads
+DEST="${APP_FILES_DIR:-/var/www/4xbo-downloads}"
 MANIFEST="$DEST/manifest.json"
+
+if [ "${1:-}" = "--releases" ]; then
+  REPO="$(cd "$(dirname "$0")/.." && pwd)"
+  shopt -s nullglob
+  for spec in "windows:exe" "android:apk"; do
+    platform="${spec%%:*}"
+    files=("$REPO"/releases/*."${spec#*:}")
+    if [ ${#files[@]} -eq 0 ]; then
+      echo "$platform: nothing in releases/"
+      continue
+    fi
+    file="$(printf '%s\n' "${files[@]##*/}" | sort -V | tail -n1)"
+    listed="$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get(sys.argv[2]) or {}).get("file",""))' "$MANIFEST" "$platform" 2>/dev/null | tr -d '\r' || true)"
+    if [ "$listed" = "$file" ] && [ -f "$DEST/$file" ]; then
+      echo "$platform: $file already published"
+      continue
+    fi
+    version="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<<"$file" | head -n1 || true)"
+    bash "$REPO/scripts/publish-app-file.sh" "$platform" "$REPO/releases/$file" "$version"
+  done
+  exit 0
+fi
 
 PLATFORM="${1:-}"
 SRC="${2:-}"
