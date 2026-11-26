@@ -12,6 +12,8 @@
     "test": "node --env-file-if-exists=.env --test test/*.test.js"
   },
   "dependencies": {
+    "@slack/socket-mode": "^3.2.0",
+    "@slack/web-api": "^8.5.0",
     "@whiskeysockets/baileys": "^7.0.0-rc13",
     "bcrypt": "^6.0.0",
     "bcryptjs": "^2.4.3",

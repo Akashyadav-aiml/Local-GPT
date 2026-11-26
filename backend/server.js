@@ -89,6 +89,10 @@ import { initTelegramSchema } from "./src/telegram/db.js";
 import telegramRouter from "./src/telegram/routes.js";
 import { telegramService } from "./src/telegram/service.js";
 import { setTelegramIO, joinTelegramRoom } from "./src/telegram/realtime.js";
+import { initSlackSchema } from "./src/slack/db.js";
+import slackRouter from "./src/slack/routes.js";
+import { slackService } from "./src/slack/service.js";
+import { setSlackIO, joinSlackRoom } from "./src/slack/realtime.js";
 import pushRouter from "./src/notifications/push-routes.js";
 import { initPushSchema, validatePushBootEnv } from "./src/notifications/push.js";
 import { initFcmSchema, initFcm, validateFcmBootEnv } from "./src/notifications/fcm.js";
@@ -262,6 +266,8 @@ sessionManager.setIO(io);
 startFaceSocketSweep(io);
 // Telegram inbox: its own room ("tg:inbox") and events; never the wa:* rooms.
 setTelegramIO(io);
+// Slack inbox: its own room ("slack:inbox") and events; never the wa:*/tg:* rooms.
+setSlackIO(io);
 
 // ---------- presence ----------
 const userSockets = new Map();
@@ -410,6 +416,12 @@ else app.get("/api/ticketing/config", (_req, res) => res.json({ enabled: false, 
 // events, never imports WhatsApp / notification / presence code. With
 // TELEGRAM_ENABLED off only /config answers ({ enabled: false }).
 app.use("/api/telegram", telegramRouter);
+
+// Slack inbox: the company Slack workspace, connected by bot + app tokens
+// (entered on the Slack page or in .env). Self-contained: own slack_* tables,
+// own Socket.IO room and events, never imports WhatsApp / Telegram /
+// notification / presence code. With SLACK_ENABLED off only /config answers.
+app.use("/api/slack", slackRouter);
 
 // Convenience: the user's "active" session is whichever one they choose in
 // the UI — the server doesn't pick one for them. The client sends sessionId
@@ -756,6 +768,7 @@ io.on("connection", async (socket) => {
   socket.join(`user:${userId}`);
   if (isAdmin) socket.join("role:admin");
   joinTelegramRoom(socket);
+  joinSlackRoom(socket);
   // Track which WA session rooms this socket has joined so we can leave them
   // cleanly on a session switch. Map<sessionId, true>.
   socket.data.waRooms = new Set();
@@ -1121,6 +1134,7 @@ async function gracefulShutdown(signal) {
     await new Promise((r) => io.close(r));
     await sessionManager.shutdown();
     await telegramService.shutdown();
+    await slackService.shutdown();
     if (pool) await pool.end().catch(() => {});
     logger.info("shutdown_clean_exit");
     clearTimeout(hardKill);
@@ -1190,6 +1204,8 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
     logger.info("boot_ticketing_schema_ready");
     await initTelegramSchema();
     logger.info("boot_telegram_schema_ready");
+    await initSlackSchema();
+    logger.info("boot_slack_schema_ready");
     // Validate the Forex-News scheduler clock now that the schema is ready. Logs
     // news_timezone_ok, or news_timezone_unresolved (loud) and switches the
     // auto-broadcast gate to a fixed UTC+4 fallback so a degraded Node/ICU on the
@@ -1502,4 +1518,7 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
   // Telegram inbox: reconnect the paired company account (no-op when off or
   // never paired). Runs in the background and never throws.
   telegramService.boot();
+  // Slack inbox: connect the workspace when the feature is on and tokens are
+  // configured (no-op otherwise). Runs in the background and never throws.
+  slackService.boot();
 })();
