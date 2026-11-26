@@ -305,7 +305,7 @@ export default function TicketsPage() {
     (tab === "done" ? `${EMPTY.done} ${rangePhrase(preset, custom)}.` : EMPTY[tab]) + (filtered ? " Try clearing the filters." : "");
 
   return (
-    <div className="h-full overflow-y-auto bg-bg-base">
+    <div className="h-full overflow-y-auto bg-bg-base rms-canvas">
       <div className="max-w-7xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-4">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="min-w-0 flex items-center gap-3">
@@ -347,7 +347,7 @@ export default function TicketsPage() {
 
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="max-w-full overflow-x-auto">
-            <div role="tablist" aria-label="Tickets" className="inline-flex p-1 rounded-lg bg-bg-surface border border-border-subtle">
+            <div role="tablist" aria-label="Tickets" className="inline-flex p-1 rounded-lg border rms-card">
               {TABS.map((t) => {
                 const n = summary?.tabs[t.tab];
                 const active = tab === t.tab;
@@ -419,7 +419,7 @@ export default function TicketsPage() {
         {!tickets || (shownKey !== viewKey && !error) ? (
           !error && <TicketTableSkeleton />
         ) : tickets.length === 0 ? (
-          <div className="rounded-xl bg-bg-surface border border-border-subtle px-6 py-12 flex flex-col items-center gap-3 text-center text-sm text-text-tertiary">
+          <div className="rounded-xl border rms-card px-6 py-12 flex flex-col items-center gap-3 text-center text-sm text-text-tertiary">
             <span
               className={clsx(
                 "w-11 h-11 rounded-xl border flex items-center justify-center",

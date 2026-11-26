@@ -225,7 +225,7 @@ export default function DevelopmentBoard() {
 
   return (
     <div className="h-full flex flex-col">
-      <div className="shrink-0 border-b border-border-subtle bg-bg-surface px-4 md:px-6 py-4">
+      <div className="shrink-0 border-b rms-surface px-4 md:px-6 py-4">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-3.5 min-w-0">
             <div className="w-11 h-11 rounded-xl bg-text-accent/10 ring-1 ring-text-accent/20 flex items-center justify-center shrink-0">
@@ -285,7 +285,7 @@ export default function DevelopmentBoard() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               aria-label="Search tasks"
-              className={clsx(FIELD, "pl-9")}
+              className={clsx(FIELD, "pl-9 rms-field")}
             />
           </label>
           {/* First load: the chips depend on the projects, so they wait as skeletons. */}
@@ -348,7 +348,7 @@ export default function DevelopmentBoard() {
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-auto bg-bg-base">
+      <div className="flex-1 min-h-0 overflow-auto bg-bg-base rms-canvas">
         <div className="h-full flex flex-col p-4 md:p-6">
           {error && <div className={ERROR_BOX}>{error}</div>}
 
@@ -389,11 +389,12 @@ export default function DevelopmentBoard() {
                     if (id) void move(id, status);
                   }}
                   className={clsx(
-                    // A lane: a faint wash of the text colour over the page, so white cards stand out in light and dark.
+                    // A lane: a faint gold wash over the page with a gold hairline (RMS4XBO colours), so the cream
+                    // cards stand out in light and dark.
                     "flex flex-col min-h-0 rounded-2xl border overflow-hidden transition-colors",
                     dropTarget === status
                       ? "border-text-accent/60 bg-text-accent/[0.06]"
-                      : "border-border-subtle bg-[color-mix(in_srgb,var(--text-primary)_3%,var(--bg-base))]",
+                      : "rms-line bg-[color-mix(in_srgb,var(--text-accent)_4%,var(--bg-base))]",
                   )}
                 >
                   <div aria-hidden className={clsx("h-1 shrink-0", STATUS_DOT[status])} />
@@ -420,7 +421,7 @@ export default function DevelopmentBoard() {
                   <div className="flex-1 min-h-0 overflow-y-auto px-2.5 pb-2.5 space-y-2.5">
                     {!tasks &&
                       [0, 1].map((i) => (
-                        <div key={i} className="rounded-xl border border-border-subtle bg-bg-surface p-3.5">
+                        <div key={i} className="rounded-xl border rms-card p-3.5">
                           <Skeleton className="h-3 w-16" />
                           <Skeleton className="mt-2.5 h-4 w-40" />
                           <div className="mt-4 flex items-center gap-2">
@@ -489,7 +490,7 @@ function TaskCard({ task, onOpen }: { task: MobileTask; onOpen: () => void }) {
         e.dataTransfer.effectAllowed = "move";
       }}
       onClick={onOpen}
-      className="w-full text-left rounded-xl border border-border-subtle bg-bg-surface p-3.5 shadow-sm hover:shadow-md hover:-translate-y-px hover:border-text-tertiary/40 transition-[box-shadow,transform,border-color] duration-150 cursor-grab active:cursor-grabbing active:shadow-sm active:translate-y-0"
+      className="w-full text-left rounded-xl border rms-card p-3.5 hover:-translate-y-px hover:border-text-tertiary/40 transition-[box-shadow,transform,border-color] duration-150 cursor-grab active:cursor-grabbing active:translate-y-0"
     >
       {/* No project badge: the section the card sits in already names it. */}
       <div className="text-[11px] font-mono font-medium text-text-tertiary">{task.ref}</div>

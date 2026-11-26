@@ -60,18 +60,18 @@ export function TicketStats({
             title={`Show ${t.label.toLowerCase()}`}
             style={{ "--tone": t.tone } as CSSProperties}
             className={clsx(
-              "relative overflow-hidden rounded-xl border pl-5 pr-4 py-3 min-w-0 text-left transition-colors",
-              "border-[color-mix(in_srgb,var(--tone)_28%,transparent)] hover:border-[color-mix(in_srgb,var(--tone)_55%,transparent)]",
-              alert
-                ? "bg-[linear-gradient(135deg,color-mix(in_srgb,var(--tone)_24%,var(--bg-surface)),color-mix(in_srgb,var(--tone)_8%,var(--bg-surface)))]"
-                : "bg-[linear-gradient(135deg,color-mix(in_srgb,var(--tone)_13%,var(--bg-surface)),var(--bg-surface)_70%)]",
-              on && "ring-2 ring-[color-mix(in_srgb,var(--tone)_60%,transparent)]"
+              // Colours only (RMS4XBO): the cream card with its gold hairline and glow; the tile's colour stays in
+              // the left bar, the label, the icon and the hover border. The pressed tile is an outline, not a
+              // ring: a ring is a box-shadow, which the card's glow would replace.
+              "relative overflow-hidden rounded-xl border rms-card pl-5 pr-4 py-3 min-w-0 text-left transition-colors",
+              "hover:border-[color-mix(in_srgb,var(--tone)_55%,transparent)]",
+              on && "outline outline-2 outline-[color-mix(in_srgb,var(--tone)_60%,transparent)]"
             )}
           >
             <span className="absolute inset-y-0 left-0 w-1 bg-[color:var(--tone)]" aria-hidden />
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
-                <div className="text-xs font-medium leading-snug text-text-tertiary">{t.label}</div>
+                <div className={clsx("text-xs font-medium leading-snug", TONED_TEXT)}>{t.label}</div>
                 {n != null ? (
                   <div
                     className={clsx(

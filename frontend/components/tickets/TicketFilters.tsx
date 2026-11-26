@@ -13,7 +13,7 @@ import {
 } from "@/lib/ticketing";
 
 const SELECT =
-  "min-w-0 text-sm rounded-md bg-bg-surface border border-border-subtle text-text-primary px-2.5 py-2 outline-none focus:border-text-accent";
+  "min-w-0 text-sm rounded-md border rms-field text-text-primary px-2.5 py-2 outline-none focus:border-text-accent";
 
 /**
  * Search + priority / tag (client) / source / opened-by filters, plus
@@ -63,7 +63,7 @@ export function TicketFilters({
           onChange={(e) => onSearch(e.target.value)}
           placeholder="Search ticket no, client, MT5 login, subject"
           aria-label="Search tickets"
-          className="w-full text-sm rounded-md bg-bg-surface border border-border-subtle text-text-primary pl-8 pr-8 py-2 outline-none focus:border-text-accent placeholder:text-text-disabled [&::-webkit-search-cancel-button]:hidden"
+          className="w-full text-sm rounded-md border rms-field text-text-primary pl-8 pr-8 py-2 outline-none focus:border-text-accent placeholder:text-text-disabled [&::-webkit-search-cancel-button]:hidden"
         />
         {search && (
           <button

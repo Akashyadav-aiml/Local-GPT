@@ -57,8 +57,25 @@ const FOR_ME_EDGE = "shadow-[inset_3px_0_0_var(--text-accent)]";
 const TH = "px-3 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-text-tertiary whitespace-nowrap";
 const TD = "px-3 py-3 align-middle";
 
+// Layout follows the LIST's own width, not the viewport: the sidebar and
+// browser zoom eat the space, and a fixed table with percentage columns used
+// to squeeze Subject to nothing (its header then spilled over Tag). Every
+// column but Subject has a fixed width, so Subject keeps the rest:
+//   < 57rem   cards (TABLE_ON hides the table, CARDS_ON shows the cards)
+//   57–70rem  table without Notes and Opened by (both are in the drawer)
+//   ≥ 70rem   full table
+// Fixed columns add up to 716px (920px with Notes and Opened by), so Subject
+// never drops below ~200px. Arbitrary container variants (Tailwind 3.4 has no
+// container plugin here); the wrapper sets `container-type`. Change a column
+// width and these breakpoints together, or Subject shrinks again.
+const LIST_CONTAINER = "[container-type:inline-size]";
+const TABLE_ON = "hidden [@container(min-width:57rem)]:block";
+const CARDS_ON = "[@container(min-width:57rem)]:hidden";
+const WIDE_ONLY = "hidden [@container(min-width:70rem)]:table-cell";
+
 /**
- * The ticket list: a table from md up, stacked cards below. Rows keep the
+ * The ticket list: a table when the list is wide enough, stacked cards when
+ * not (see the layout note above). Rows keep the
  * server's order. A click anywhere on a row (or its key button) opens it; the
  * Assigned to cell opens its own employee picker (writers, tickets not done).
  */
@@ -77,32 +94,23 @@ export function TicketTable({
   const selfDigits = useSelfDigits();
   const subjectOf = (t: Ticket) => prettifyMediaMarker(renderMentionedText(t.subject, t.mentions, selfDigits));
   return (
-    <>
-      <div className="hidden md:block rounded-xl bg-bg-surface border border-border-subtle overflow-hidden">
+    <div className={LIST_CONTAINER}>
+      <div className={clsx(TABLE_ON, "rounded-xl border rms-card overflow-hidden")}>
         <table className="w-full text-sm table-fixed">
-          <colgroup>
-            <col className="w-[150px]" />
-            <col />
-            <col className="w-[16%]" />
-            <col className="w-[88px]" />
-            <col className="w-[104px]" />
-            <col className="w-[150px]" />
-            <col className="w-[13%]" />
-            <col className="w-[16%]" />
-          </colgroup>
-          <thead className="bg-bg-elevated border-b border-border-subtle">
+          <thead className="border-b rms-head">
             <tr>
-              <th className={TH}>Ticket</th>
-              <th className={TH}>Subject and client</th>
-              <th className={TH}>Tag</th>
-              <th className={TH}>Notes</th>
-              <th className={TH}>Priority</th>
-              <th className={TH}>Status</th>
-              <th className={TH}>Opened by</th>
-              <th className={TH}>Assigned to</th>
+              {/* table-fixed takes the widths from these header cells. */}
+              <th className={clsx(TH, "w-[168px]")}>Ticket</th>
+              <th className={TH}>Message</th>
+              <th className={clsx(TH, "w-[132px]")}>Tag</th>
+              <th className={clsx(TH, "w-[72px]", WIDE_ONLY)}>Notes</th>
+              <th className={clsx(TH, "w-[104px]")}>Priority</th>
+              <th className={clsx(TH, "w-[152px]")}>Status</th>
+              <th className={clsx(TH, "w-[132px]", WIDE_ONLY)}>Opened by</th>
+              <th className={clsx(TH, "w-[160px]")}>Assigned to</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-border-subtle">
+          <tbody className="divide-y rms-divide">
             {tickets.map((t) => (
               <tr
                 key={t.id}
@@ -135,7 +143,7 @@ export function TicketTable({
                     {t.tag ? <TagPill tag={t.tag} /> : <span className="text-text-tertiary">—</span>}
                   </div>
                 </td>
-                <td className={clsx(TD, "whitespace-nowrap")}>
+                <td className={clsx(TD, "whitespace-nowrap", WIDE_ONLY)}>
                   <NoteCount count={t.noteCount} />
                 </td>
                 <td className={TD}>
@@ -144,7 +152,7 @@ export function TicketTable({
                 <td className={TD}>
                   <StatusPill ticket={t} />
                 </td>
-                <td className={TD}>
+                <td className={clsx(TD, WIDE_ONLY)}>
                   <div className="truncate text-text-secondary">{t.openedBy?.name ?? "—"}</div>
                 </td>
                 <td className={TD}>
@@ -160,14 +168,15 @@ export function TicketTable({
         </table>
       </div>
 
-      <ul className="md:hidden space-y-2">
+      <ul className={clsx(CARDS_ON, "space-y-2")}>
         {tickets.map((t) => (
           <li key={t.id}>
             <button
               type="button"
               onClick={() => onOpen(t.id)}
               className={clsx(
-                "w-full text-left rounded-xl bg-bg-surface border border-border-subtle px-3.5 py-3 transition-colors",
+                // rms-surface, not rms-card: the card's glow would replace FOR_ME_EDGE's inset bar.
+                "w-full text-left rounded-xl border rms-surface px-3.5 py-3 transition-colors",
                 (t.forMe?.assigned || t.forMe?.mentioned) && FOR_ME_EDGE,
                 HOVER_WASH
               )}
@@ -197,18 +206,18 @@ export function TicketTable({
           </li>
         ))}
       </ul>
-    </>
+    </div>
   );
 }
 
 /** Loading placeholder matching the table / card layout. */
 export function TicketTableSkeleton() {
   return (
-    <div aria-hidden>
-      <div className="hidden md:block rounded-xl bg-bg-surface border border-border-subtle overflow-hidden">
-        <div className="h-10 bg-bg-elevated border-b border-border-subtle" />
+    <div aria-hidden className={LIST_CONTAINER}>
+      <div className={clsx(TABLE_ON, "rounded-xl border rms-card overflow-hidden")}>
+        <div className="h-10 border-b rms-head" />
         {[0, 1, 2, 3, 4].map((i) => (
-          <div key={i} className="flex gap-4 px-3 py-4 border-b border-border-subtle last:border-b-0">
+          <div key={i} className="flex gap-4 px-3 py-4 border-b rms-line last:border-b-0">
             <div className="h-4 w-16 rounded bg-bg-elevated animate-pulse" />
             <div className="h-4 flex-1 rounded bg-bg-elevated animate-pulse" />
             <div className="h-4 w-20 rounded bg-bg-elevated animate-pulse" />
@@ -216,9 +225,9 @@ export function TicketTableSkeleton() {
           </div>
         ))}
       </div>
-      <div className="md:hidden space-y-2">
+      <div className={clsx(CARDS_ON, "space-y-2")}>
         {[0, 1, 2].map((i) => (
-          <div key={i} className="h-28 rounded-xl bg-bg-surface border border-border-subtle animate-pulse" />
+          <div key={i} className="h-28 rounded-xl border rms-card animate-pulse" />
         ))}
       </div>
     </div>

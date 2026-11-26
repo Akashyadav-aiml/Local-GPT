@@ -118,7 +118,7 @@ export function AssigneePicker({
 
   if (!canAssign) {
     return assignee ? (
-      <span className={clsx("inline-flex items-center gap-2 min-w-0", className)}>
+      <span className={clsx("inline-flex items-center gap-2 max-w-full min-w-0", className)}>
         <PersonAvatar name={assignee.name} size={22} />
         <span className="truncate text-text-secondary">{assignee.name}</span>
       </span>
